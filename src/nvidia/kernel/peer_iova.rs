@@ -8,6 +8,9 @@ use core::ptr;
 use nv_rs_core::rmapi::peer_iova::{PeerIovaTable, PeerWindow, PeerWindowMapper};
 
 unsafe extern "C" {
+    fn nv_rs_pci_retain_removed_dma(pci: *mut c_void);
+    fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_map_peer_mmio(local: *mut c_void, owner: *mut c_void, phys: u64, size: u64, dma: *mut u64) -> i32;
     fn nv_rs_pci_unmap_peer_mmio(local: *mut c_void, dma: u64, size: u64);
 }
@@ -48,6 +51,8 @@ impl PeerWindowMapper for DmaApi {
     }
 
     fn keep(&mut self, w: &PeerWindow, iova: u64) {
+        // SAFETY: the accessing GPU still owns this lease during teardown.
+        unsafe { nv_rs_pci_retain_removed_dma(w.local_dev as *mut c_void) };
         crate::ga10x_gsp::error(
             w.local_dev as *mut c_void,
             b"P2P: peer BAR1 IOMMU mapping kept, the GPU's DMA was not confirmed stopped (gpu, peer, iova, size)\0",
@@ -58,10 +63,14 @@ impl PeerWindowMapper for DmaApi {
         );
     }
 
+    fn put_retained(&mut self, w: &PeerWindow) {
+        // SAFETY: keep acquired one reference for this mapping, now unmapped.
+        unsafe { nv_rs_pci_put(w.local_dev as *mut c_void) };
+    }
+
     fn unmap(&mut self, w: &PeerWindow, iova: u64) {
         let local = w.local_dev as *mut c_void;
-        // SAFETY: the table gives a mapping up no later than its accessing GPU ends ([`local_ends`]), while that GPU's
-        // lease is still held.
+        // SAFETY: the GPU's lease or the reference acquired by keep covers this unmap.
         unsafe { nv_rs_pci_unmap_peer_mmio(local, iova, w.size) };
         crate::ga10x_gsp::note(
             local,
@@ -112,7 +121,7 @@ fn bar1_bus_addr_with(local: u32, owner: u32, vram_off: u64, len: u64, translati
 
 /// GPU `gpu` ends (its slot leaves `ACTIVE`), before its lease goes: the windows it accessed leave its IOMMU domain
 /// when its DMA was confirmed stopped (`dma_stopped`), since nothing of its page tables is in use then. Otherwise they
-/// stay mapped for good, like its other DMA mappings, so that the IOMMU gives none of their IOVAs to another mapping a
+/// stay mapped until a confirmed drain, so that the IOMMU gives none of their IOVAs to another mapping a
 /// stray access of its would then reach. The mappings of its own BAR1 in other GPUs' domains stay while it only ends,
 /// for page tables of theirs that may still point there.
 pub(crate) fn local_ends(gpu: u32, dma_stopped: bool) {
@@ -126,7 +135,18 @@ pub(crate) fn owner_removed(gpu: u32) {
     table().retire_owner(gpu);
 }
 
-/// Module unload, after every GPU ended: nothing may stay mapped.
+pub(crate) fn owner_probe(gpu: u32, pci: usize) -> u64 {
+    table().owner_probe(gpu, pci).unwrap_or_else(ga10x::next_probe)
+}
+
+pub(crate) fn retry_retained(gpu: u32) -> bool {
+    table().retry_retained(&mut DmaApi, gpu, |pci| {
+        // SAFETY: the retained mapping holds this PCI lease until after unmap.
+        unsafe { nv_rs_pci_drain_removed_dma(pci as *mut c_void) == 0 }
+    })
+}
+
+/// Module unload releases only windows without outstanding DMA.
 pub(crate) fn release_all() {
     table().release_all(&mut DmaApi);
 }
@@ -137,6 +157,8 @@ mod tests {
 
     unsafe extern "C" {
         safe fn nv_rs_test_peer_mmio_reset(fail: i32);
+        safe fn nv_rs_test_peer_dma_drain(result: i32);
+        safe fn nv_rs_test_peer_dma_refs() -> u32;
         safe fn nv_rs_test_peer_mmio_counts(maps: *mut u32, unmaps: *mut u32, last_dev: *mut u64, last_addr: *mut u64);
     }
 
@@ -204,6 +226,11 @@ mod tests {
             local_ends(B, true);
             assert_eq!(counts(), (2, 1, 0xb000, IOVA));
             assert_eq!(table().len(), 1);
+            for _ in 0..65 {
+                ga10x::get(B).unwrap().probe = owner_probe(B, 0xb000);
+                assert_eq!(bar1_bus_addr_with(A, B, 0, 0x1000, true), Some(IOVA));
+            }
+            assert_eq!(counts().0, 2);
             // B is removed: A's page tables may still use its window, so the mapping stays, but gives no new address
             owner_removed(B);
             assert_eq!(counts(), (2, 1, 0xb000, IOVA));
@@ -211,13 +238,16 @@ mod tests {
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_none());
             // B probed again, same handle, ID and BAR: the new probe's window gets a mapping of its own, the retired one
             // still none
-            ga10x::get(B).unwrap().probe += 1;
+            let old = ga10x::get(B).unwrap().probe;
+            let new = owner_probe(B, 0xb000);
+            assert_ne!(old, new);
+            ga10x::get(B).unwrap().probe = new;
             assert_eq!(bar1_bus_addr_with(A, B, 0, 0x1000, true), Some(IOVA));
             assert_eq!(counts(), (3, 1, 0xa000, PHYS + u64::from(B)));
             assert_eq!(table().len(), 2);
-            ga10x::get(B).unwrap().probe -= 1;
+            ga10x::get(B).unwrap().probe = old;
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_none());
-            ga10x::get(B).unwrap().probe += 1;
+            ga10x::get(B).unwrap().probe = new;
             // A's end unmaps both, on A's device
             local_ends(A, true);
             assert_eq!(counts(), (3, 3, 0xa000, IOVA));
@@ -234,9 +264,17 @@ mod tests {
             assert!(bar1_bus_addr_with(A, B, 0, 0x1000, true).is_some());
             local_ends(A, false);
             assert_eq!(counts().1, 0);
-            assert!(table().is_empty());
+            assert_eq!(table().len(), 1);
             release_all();
             assert_eq!(counts().1, 0);
+            assert_eq!(nv_rs_test_peer_dma_refs(), 1);
+            assert!(!ga10x::retry_retained_dma(A));
+            assert_eq!(counts().1, 0);
+            nv_rs_test_peer_dma_drain(0);
+            assert!(ga10x::retry_retained_dma(A));
+            assert_eq!(nv_rs_test_peer_dma_refs(), 0);
+            assert_eq!(counts().1, 1);
+            assert!(table().is_empty());
         });
     }
 

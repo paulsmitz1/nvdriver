@@ -1241,7 +1241,7 @@ impl nvlink_gsp::ProbeLog for NvlinkLog {
 }
 
 /// A new [`Ga10xGpu::probe`]: 1, 2, ... for the module's life (0 is a record no boot set up).
-fn next_probe() -> u64 {
+pub(crate) fn next_probe() -> u64 {
     static PROBES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     PROBES.fetch_add(1, Ordering::Relaxed) + 1
 }
@@ -8335,6 +8335,8 @@ fn boot(
         );
         return Err(ga10x_gsp::EOPNOTSUPP);
     }
+    // Reuse a live window's binding generation while the node lock protects the table.
+    let probe = crate::peer_iova::owner_probe(gpu_id, pci as usize);
     #[cfg(not(test))]
     drop(reserve_guard);
     // set once the boot reaches its first step that can start firmware on a falcon, or when teardown could not confirm
@@ -8362,7 +8364,7 @@ fn boot(
         let g = h.get();
         g.ev = ev.into_raw();
         g.gpu_id = gpu_id;
-        g.probe = next_probe();
+        g.probe = probe;
         g.pci = pci;
         g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
@@ -9106,7 +9108,7 @@ pub(crate) fn retry_retained_dma(gpu_id: u32) -> bool {
             drained &= s.gpu.load(Ordering::Relaxed).is_null();
         }
     }
-    drained
+    drained && crate::peer_iova::retry_retained(gpu_id)
 }
 
 /// Reports the PM/AER quarantine state for `gpu_id`'s GA10x slot.
@@ -9157,7 +9159,7 @@ pub(crate) fn end_all() {
             _ => {}
         }
     }
-    // each end above released its own; a GPU that did not end here (asleep, quarantined) leaves none behind either
+    // Retained windows still require a confirmed DMA stop.
     crate::peer_iova::release_all();
     // Suspend leaves the GPU unpublished with its capture retained; unload must still free it.
     ga10x_gsp::drop_all_retained_logs();

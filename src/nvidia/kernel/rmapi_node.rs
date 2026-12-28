@@ -17543,12 +17543,26 @@ fn a_pair_only_the_iommu_remap_reaches_has_no_pcie_p2p_for_stock_uvm() {
         assert!(!pcie_p2p_allowed(a, b));
         assert!(!pcie_p2p_allowed(b, a));
     }
-    // without the translating IOMMU the raw gate opens, and stock UVM gets the PCIe link as before
-    for id in ids {
-        node.gpus.set_translating_iommu(id, false);
-    }
-    // SAFETY: as above.
-    unsafe { assert!(pcie_p2p_allowed(a, b)) };
+    use nv_rs_core::uvm::interface_abi::{UvmGpuP2PCapsParams, UvmLinkType};
+    crate::uvm_interface_ffi::with_test_peer_devices(ids, |[dev_a, dev_b]| {
+        let query = || {
+            let mut caps = core::mem::MaybeUninit::<UvmGpuP2PCapsParams>::uninit();
+            // SAFETY: both devices are live and the output is initialized on success.
+            unsafe {
+                assert_eq!(
+                    crate::uvm_interface_ffi::nv_rs_uvm_iface_get_p2p_caps(dev_a, dev_b, caps.as_mut_ptr()),
+                    0
+                );
+                caps.assume_init().p2p_link
+            }
+        };
+        assert_eq!(query(), UvmLinkType::None as u32);
+        for id in ids {
+            // SAFETY: the test owns the node and the preceding query has returned.
+            unsafe { (*test_node.node).gpus.set_translating_iommu(id, false) };
+        }
+        assert_eq!(query(), UvmLinkType::Pcie as u32);
+    });
 }
 
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle, format_type)` maps the object there and returns the
@@ -24681,6 +24695,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_set_host_bridge(
 /// `node` was initialized; the caller holds the node mutex or is in `nv_rs_rmapi_node_init`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_set_force_p2p(node: *mut Node, force_p2p: u32) -> i32 {
+    // SAFETY: the initialized node lives through the call and the node mutex or exclusive initialization protects it.
     unsafe {
         if !valid(node) {
             return EINVAL;

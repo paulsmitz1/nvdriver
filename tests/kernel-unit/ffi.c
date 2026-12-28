@@ -2852,11 +2852,36 @@ void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
 /* The peer BAR1 IOMMU mapping (pci_adapter.c, SD-3566): hands out one fixed IOVA, or fails with the errno set by
  * nv_rs_test_peer_mmio_reset; counts calls and records the device and address of the last one. */
+/* The single-threaded bridge test owns the registry. */
+__attribute__((weak)) void nv_rs_rm_api_lock(void) {}
+__attribute__((weak)) void nv_rs_rm_api_unlock(void) {}
+
 static int peer_mmio_fail;
+static int peer_dma_drain;
+static unsigned int peer_dma_refs;
+void nv_rs_test_peer_dma_drain(int result) { peer_dma_drain = result; }
+unsigned int nv_rs_test_peer_dma_refs(void) { return peer_dma_refs; }
+void nv_rs_pci_retain_removed_dma(void *pci)
+{
+    (void)pci;
+    peer_dma_refs++;
+}
+int nv_rs_pci_drain_removed_dma(void *pci)
+{
+    (void)pci;
+    return peer_dma_drain;
+}
+void nv_rs_pci_put(void *pci)
+{
+    (void)pci;
+    peer_dma_refs--;
+}
 static u32 peer_mmio_maps, peer_mmio_unmaps;
 static u64 peer_mmio_last_dev, peer_mmio_last_addr;
 void nv_rs_test_peer_mmio_reset(int fail)
 {
+    peer_dma_drain = -1;
+    peer_dma_refs = 0;
     peer_mmio_fail = fail;
     peer_mmio_maps = peer_mmio_unmaps = 0;
     peer_mmio_last_dev = peer_mmio_last_addr = 0;

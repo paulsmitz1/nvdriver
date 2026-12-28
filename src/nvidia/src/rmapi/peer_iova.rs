@@ -52,6 +52,8 @@ pub struct PeerIovaMap {
     pub iova: Option<u64>,
     /// The owner was removed: no new address comes from the window, but the mapping stays until `local` ends.
     pub retired: bool,
+    /// The accessing GPU ended without a confirmed DMA stop and holds a PCI lease.
+    pub retained: bool,
 }
 
 /// Makes and removes the mappings; the kernel's goes through the Linux DMA API.
@@ -60,8 +62,9 @@ pub trait PeerWindowMapper {
     fn map(&mut self, window: &PeerWindow) -> Result<u64, i32>;
     /// Unmaps a mapping that `map` made.
     fn unmap(&mut self, window: &PeerWindow, iova: u64);
-    /// A mapping that `map` made stays mapped for good: its accessing GPU ended without its DMA confirmed stopped.
+    /// Hold the accessing device until DMA is confirmed stopped.
     fn keep(&mut self, _window: &PeerWindow, _iova: u64) {}
+    fn put_retained(&mut self, _window: &PeerWindow) {}
 }
 
 /// Windows the table holds at most; a window past them is refused (no P2P through it).
@@ -114,6 +117,7 @@ impl PeerIovaTable {
                     window: *window,
                     iova,
                     retired: false,
+                    retained: false,
                 });
                 iova?
             }
@@ -130,10 +134,7 @@ impl PeerIovaTable {
             .copied()
     }
 
-    /// Forgets every window `local` accesses: it ends. With its DMA confirmed stopped (`dma_stopped`) nothing of its
-    /// page tables is in use any more, and each mapping is unmapped; otherwise each stays mapped for good
-    /// ([`PeerWindowMapper::keep`]), so that no other mapping of `local` gets an IOVA a stray access of its may still
-    /// use. The number of mappings unmapped.
+    /// Unmap after a confirmed stop, or retain live mappings for the removal retry.
     pub fn release_local<M: PeerWindowMapper>(
         &mut self,
         mapper: &mut M,
@@ -148,15 +149,25 @@ impl PeerIovaTable {
             if map.window.local != local {
                 continue;
             }
-            *slot = None;
-            match map.iova {
-                Some(iova) if dma_stopped => {
-                    mapper.unmap(&map.window, iova);
-                    unmapped += 1;
+            if let Some(iova) = map.iova {
+                if !dma_stopped {
+                    if !map.retained {
+                        mapper.keep(&map.window, iova);
+                        *slot = Some(PeerIovaMap {
+                            retired: true,
+                            retained: true,
+                            ..map
+                        });
+                    }
+                    continue;
                 }
-                Some(iova) => mapper.keep(&map.window, iova),
-                None => {}
+                mapper.unmap(&map.window, iova);
+                if map.retained {
+                    mapper.put_retained(&map.window);
+                }
+                unmapped += 1;
             }
+            *slot = None;
         }
         unmapped
     }
@@ -179,7 +190,41 @@ impl PeerIovaTable {
         retired
     }
 
-    /// Unmaps and forgets every window (module unload).
+    /// Reuse the binding generation across clean restarts, including cached refusals.
+    pub fn owner_probe(&self, owner: u32, owner_dev: usize) -> Option<u64> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|map| !map.retired && map.window.owner == owner && map.window.owner_dev == owner_dev)
+            .map(|map| map.window.owner_probe)
+    }
+
+    /// Retry only retained mappings, leaving active GPUs alone.
+    pub fn retry_retained<M: PeerWindowMapper>(
+        &mut self,
+        mapper: &mut M,
+        local: u32,
+        mut drained: impl FnMut(usize) -> bool,
+    ) -> bool {
+        let mut complete = true;
+        for slot in &mut self.slots {
+            let Some(map) = *slot else {
+                continue;
+            };
+            if map.retained && map.window.local == local {
+                if !drained(map.window.local_dev) {
+                    complete = false;
+                    continue;
+                }
+                mapper.unmap(&map.window, map.iova.unwrap());
+                mapper.put_retained(&map.window);
+                *slot = None;
+            }
+        }
+        complete
+    }
+
+    /// Module unload leaves unconfirmed mappings pinned.
     pub fn release_all<M: PeerWindowMapper>(&mut self, mapper: &mut M) -> usize {
         self.release_where(mapper, |_| true)
     }
@@ -203,7 +248,7 @@ impl PeerIovaTable {
             let Some(map) = *slot else {
                 continue;
             };
-            if !matches(&map.window) {
+            if map.retained || !matches(&map.window) {
                 continue;
             }
             *slot = None;
@@ -461,13 +506,17 @@ mod tests {
         for w in [ab, ac] {
             assert!(table.bus_addr(&mut m, &w, true, 0, 0x1000).is_some());
         }
-        // a stray access of GPU 1 may still use them: they are not unmapped, and not held either
+        // A stray access of GPU 1 may still use them.
         assert_eq!(table.release_local(&mut m, 1, false), 0);
         assert!(m.0.unmaps.is_empty());
         assert_eq!(m.1, [(ab, 0x10_0000_0000), (ac, 0x20_0000_0000)]);
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 2);
         assert_eq!(table.release_all(&mut m), 0);
         assert!(m.0.unmaps.is_empty());
+        assert!(!table.retry_retained(&mut m, 1, |_| false));
+        assert!(table.retry_retained(&mut m, 1, |_| true));
+        assert_eq!(m.0.unmaps, m.1);
+        assert!(table.is_empty());
     }
 
     #[test]
