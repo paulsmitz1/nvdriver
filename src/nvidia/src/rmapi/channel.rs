@@ -9620,7 +9620,7 @@ mod unit_tests {
     }
 
     #[test]
-    fn a_gp100_keeps_a_retired_channel_until_its_group_left_the_engine() {
+    fn a_retired_channel_is_kept_until_its_group_left_the_engine() {
         let (client, group, channel) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc06f_0001u32);
         for signed in [true, false] {
             let mut table = Table::new();
@@ -9637,8 +9637,8 @@ mod unit_tests {
 
             // Another group submits the runlist while this one is still on the engine.
             table.reap_retired_channels(&mut eng, 0, 0);
-            assert_eq!(kept(&table), signed);
-            assert_eq!(eng.freed_buffers.is_empty(), signed);
+            // Every chip that confirms a preempt keeps the channel, not only a signed GP100.
+            assert!(kept(&table) && eng.freed_buffers.is_empty());
 
             // It left: now the channel goes, and with it the context of the group.
             eng.stuck_group = None;

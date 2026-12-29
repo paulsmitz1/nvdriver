@@ -7788,6 +7788,62 @@ impl LegacyActivationFailure {
     }
 }
 
+/// Registers an activated Maxwell or Pascal GPU with the UVM bridge. Apart from
+/// [`activate_legacy_runtime`], whose stack frame has no room for it.
+///
+/// # Safety
+/// As [`activate_legacy_runtime`], with the node lock held; `node` is the live node, `gpu_id` the GPU
+/// of `pci`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn register_legacy_with_uvm(
+    node: *mut Node,
+    pci: *mut core::ffi::c_void,
+    gpu_id: u32,
+    uuid: &[u8; 16],
+    (pci_device_id, arch, implementation): (u32, u32, u32),
+    pascal: bool,
+    vram_bytes: u64,
+    ecc: bool,
+    pma_window: (u64, u64),
+) {
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let family = ArchFamily::from_boot0_arch(arch).unwrap_or(if pascal {
+        ArchFamily::Pascal
+    } else {
+        ArchFamily::Maxwell2
+    });
+    // SAFETY: the caller's contract: the node and the live engines are only used under their lock,
+    // and `pci` is live.
+    unsafe {
+        let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
+        let nvlink_mask = (*node)
+            .gpus
+            .facts(gpu_id)
+            .map_or(0, |facts| facts.active_nvlink_mask);
+        let copy_runlists = (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+            .by_gpu_mut(gpu_id)
+            .and_then(|engine| engine.uvm_copy_runlists())
+            .unwrap_or([None; 9]);
+        crate::uvm_interface_ffi::register_live_legacy_gpu(
+            gpu_id,
+            *uuid,
+            pci_device_id,
+            vram_bytes,
+            family,
+            arch,
+            implementation,
+            ecc,
+            Some(copy_runlists),
+            nvlink_mask,
+            pdev_cookie,
+            bar0_vaddr,
+            pma_window,
+        );
+    }
+}
+
 /// Activates a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`) pre-GSP live engine
 /// using real hardware-probed `vram_bytes` (`_nv041678rm`: `0x1183a4 << 20`).
 ///
@@ -8047,36 +8103,15 @@ pub(crate) unsafe fn activate_legacy_runtime(
             !is_gp100,
         );
         flush_gpu_cache(node_ptr, gpu_id);
-        let legacy_family = nv_rs_core::gpu::chip_arch::ArchFamily::from_boot0_arch(legacy_arch)
-            .unwrap_or(if profile.id.is_pascal() {
-                nv_rs_core::gpu::chip_arch::ArchFamily::Pascal
-            } else {
-                nv_rs_core::gpu::chip_arch::ArchFamily::Maxwell2
-            });
-        let (legacy_pdev_cookie, legacy_bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
-        let legacy_nvlink_mask = (*node)
-            .gpus
-            .facts(gpu_id)
-            .map_or(0, |facts| facts.active_nvlink_mask);
-        let legacy_copy_runlists = Some(
-            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-                .by_gpu_mut(gpu_id)
-                .and_then(|engine| engine.uvm_copy_runlists())
-                .unwrap_or([None; 9]),
-        );
-        crate::uvm_interface_ffi::register_live_legacy_gpu(
+        register_legacy_with_uvm(
+            node_ptr,
+            pci,
             gpu_id,
-            legacy_uuid,
-            legacy_pci_dev_id,
+            &legacy_uuid,
+            (legacy_pci_dev_id, legacy_arch, legacy_impl),
+            profile.id.is_pascal(),
             total_vram,
-            legacy_family,
-            legacy_arch,
-            legacy_impl,
             legacy_ecc,
-            legacy_copy_runlists,
-            legacy_nvlink_mask,
-            legacy_pdev_cookie,
-            legacy_bar0_vaddr,
             (legacy_pma_base, legacy_pma_limit),
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
