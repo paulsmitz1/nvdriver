@@ -21,8 +21,8 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
-    GpuProperties, HmmSupport, KernelFile, ManagedUnmapReason, ModuleConfig, Protection, QuarantineOutcome,
-    RmUserObject, TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, HmmSupport, KernelFile, ManagedUnmapReason, ModuleConfig, Protection,
+    QuarantineOutcome, RmUserObject, TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
@@ -1102,7 +1102,9 @@ impl SysmemPageTree {
             // pageable pages with it (HMM H3b)
             r620_table::va_space_gone(self.gpu_id, self.va_space_key());
             // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
-            unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(self.gpu_id, self.va_space_key()) };
+            unsafe {
+                (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(self.gpu_id, self.va_space_key())
+            };
             // SAFETY: the caller holds `nv_rs_uvm_lock`, which ranks above `nv_rs_hmm_lock`.
             unsafe { nv_rs_uvm_hmm_tree_gone(self.gpu_id, self.va_space_key()) };
         }
@@ -1351,7 +1353,12 @@ impl SysmemPageTree {
         self.token = 0;
         if gpu_dma_retained(self.gpu_id) {
             self.hold = TreeHold::Kept;
-        } else if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
+        } else if root_in_use(
+            self.rm_space_id,
+            self.gpu_id,
+            self.root_phys,
+            !self.root_vid(),
+        ) {
             self.hold = TreeHold::PendingRootRetirement;
         } else if invalidate(self.gpu_id, self.root_phys).is_err() {
             self.hold = TreeHold::PendingInvalidation;
@@ -1395,7 +1402,12 @@ impl SysmemPageTree {
             self.hold,
             TreeHold::PendingUnset | TreeHold::PendingRootRetirement
         ) {
-            if root_in_use(self.rm_space_id, self.gpu_id, self.root_phys, !self.root_vid()) {
+            if root_in_use(
+                self.rm_space_id,
+                self.gpu_id,
+                self.root_phys,
+                !self.root_vid(),
+            ) {
                 return Err(status::BUSY_RETRY);
             }
             self.hold = TreeHold::PendingInvalidation;
@@ -1614,7 +1626,12 @@ impl SysmemPageTree {
     /// it split, `Ok(false)` when the entry holds no valid 2 MiB PTE, `Err(_)` when the split did not happen or did
     /// not complete (no memory, no invalidate in this context, an invalidate that timed out, a lost record): every
     /// page of the window then still translates as before the call.
-    fn split_2m_checked(&mut self, p0: usize, i0: u16, tlb: SplitTlb) -> Result<bool, SplitPrepErr> {
+    fn split_2m_checked(
+        &mut self,
+        p0: usize,
+        i0: u16,
+        tlb: SplitTlb,
+    ) -> Result<bool, SplitPrepErr> {
         let mut entry = Pde0Slot::new(self, p0, i0, tlb);
         match pde0_split::split_2m(&mut entry) {
             Split2m::NotNeeded => Ok(false),
@@ -2027,7 +2044,9 @@ impl SysmemPageTree {
         if page.cpu.is_null() {
             return None;
         }
-        Some(unsafe { ptr::read_volatile(page.cpu.cast::<u8>().add(offset as usize).cast::<u64>()) })
+        Some(unsafe {
+            ptr::read_volatile(page.cpu.cast::<u8>().add(offset as usize).cast::<u64>())
+        })
     }
 
     /// The table under `slot` of directory `parent` at `level` 0-3, allocated and pointed at if missing. A PDE0
@@ -2223,7 +2242,10 @@ impl SysmemPageTree {
     fn detach_tables(&mut self, p0: usize, slot: u16) -> bool {
         let tables = [self.find_child(p0, slot), self.find_big_child(p0, slot)];
         if tables.iter().all(Option::is_none)
-            || !tables.iter().flatten().all(|&table| self.pages.as_slice()[table].known_empty())
+            || !tables
+                .iter()
+                .flatten()
+                .all(|&table| self.pages.as_slice()[table].known_empty())
             || !self.detached_tables.reserve(tables.len())
             || !self.clear_pde0_2m_batch(p0, slot, 1)
         {
@@ -2232,7 +2254,11 @@ impl SysmemPageTree {
         self.children_mut(p0)[usize::from(slot)] = 0;
         if tables[1].is_some() {
             // SAFETY: `find_big_child` read this slot of the directory's array.
-            unsafe { *self.pages.as_slice()[p0].big_children.add(usize::from(slot)) = 0 };
+            unsafe {
+                *self.pages.as_slice()[p0]
+                    .big_children
+                    .add(usize::from(slot)) = 0
+            };
         }
         for table in tables.into_iter().flatten() {
             let _ = self.detached_tables.push(table as u32);
@@ -3167,7 +3193,11 @@ impl SysmemPageTree {
             return Ok(());
         };
         if pending.clear_small {
-            if !self.zero64_batch(pending.small_pt as usize, u32::from(pending.small_offset), 16) {
+            if !self.zero64_batch(
+                pending.small_pt as usize,
+                u32::from(pending.small_offset),
+                16,
+            ) {
                 return Err(status::NO_MEMORY);
             }
             pending.clear_small = false;
@@ -3324,7 +3354,10 @@ impl SysmemPageTree {
     }
 
     fn refuses_maps(&self) -> bool {
-        self.pdb_detached || self.quarantine_unset_pending || self.clear_refused || self.move_uncertain
+        self.pdb_detached
+            || self.quarantine_unset_pending
+            || self.clear_refused
+            || self.move_uncertain
     }
 }
 
@@ -3545,7 +3578,9 @@ impl Pde0Entry for Pde0Slot<'_> {
     }
 
     fn write_2m(&mut self, pte: u64) {
-        let written = self.tree.write64_batch_live(self.p0, self.offset(), &[pte, 0]);
+        let written = self
+            .tree
+            .write64_batch_live(self.p0, self.offset(), &[pte, 0]);
         self.landed &= written.is_ok();
         self.failed_2m_live = written.is_err_and(|landed| landed > 0);
     }
@@ -4132,11 +4167,12 @@ where
     if let SysmemDmaSource::Contiguous(dma_base) = source
         && tree.detach_tables_under_2m(base, dma_base, length)
     {
-        tree.flush_tlb_or_latch().map_err(|status| ExternalHostMapFailure {
-            status,
-            stage: c"table-tlb",
-            mapped_bytes: 0,
-        })?;
+        tree.flush_tlb_or_latch()
+            .map_err(|status| ExternalHostMapFailure {
+                status,
+                stage: c"table-tlb",
+                mapped_bytes: 0,
+            })?;
     }
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
     let tree_v3 = tree.v3;
@@ -4161,7 +4197,9 @@ where
                 if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
                     // The staged windows precede this one, so they are written first and a failure of that write is
                     // reported.
-                    batch_2m.flush(tree).map_err(|landed| batch_failed(committed, landed))?;
+                    batch_2m
+                        .flush(tree)
+                        .map_err(|landed| batch_failed(committed, landed))?;
                     return Err(ExternalHostMapFailure {
                         status: st,
                         stage: c"host-dma",
@@ -4192,7 +4230,9 @@ where
             cur += PAGE_2M;
             continue;
         }
-        batch_2m.flush(tree).map_err(|landed| batch_failed(committed, landed))?;
+        batch_2m
+            .flush(tree)
+            .map_err(|landed| batch_failed(committed, landed))?;
         map_external_sysmem_window_sub2m(
             tree,
             dma_buf,
@@ -4210,7 +4250,9 @@ where
         cur += (n as u64) * PAGE_4K;
     }
     let committed = cur - batch_2m.pending_bytes();
-    batch_2m.flush(tree).map_err(|landed| batch_failed(committed, landed))
+    batch_2m
+        .flush(tree)
+        .map_err(|landed| batch_failed(committed, landed))
 }
 
 #[cfg(test)]
@@ -4328,11 +4370,7 @@ fn flush_small_batch(
 ) -> Result<(), usize> {
     if let (Some(start), Some(sp)) = (batch_start.take(), small_pt) {
         return tree
-            .write64_batch_live(
-                sp,
-                ((page_in_pt + start) as u32) * 8,
-                &dma_buf[start..end],
-            )
+            .write64_batch_live(sp, ((page_in_pt + start) as u32) * 8, &dma_buf[start..end])
             .map_err(|landed| start + landed);
     }
     Ok(())
@@ -4365,9 +4403,8 @@ fn map_external_sysmem_runs(
         |page, count| {
             let mut dma_base = 0u64;
             // SAFETY: `&mut dma_base` is a valid, aligned out-pointer for this FFI call.
-            let rc = unsafe {
-                nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base)
-            };
+            let rc =
+                unsafe { nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base) };
             if rc == 0 {
                 Ok(dma_base)
             } else {
@@ -4446,12 +4483,16 @@ fn map_peer_bar1(
     Ok(())
 }
 
-/// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
+/// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`, with `extra_flags` in each PTE.
 /// On failure, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    extra_flags: u64,
+) -> bool {
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -4463,7 +4504,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                     Protection::ReadWriteAtomic,
                     true,
                     mmu_v2::PTE_KIND_PITCH,
-                )
+                ) | extra_flags
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -4500,7 +4541,8 @@ fn alloc_tree(
         pos
     } else {
         // SAFETY: `init_empty` initializes the whole slot, which `push_with` hands it valid, aligned and writable.
-        unsafe { trees.push_with(|dst| SysmemPageTree::init_empty(dst)) }.ok_or(status::NO_MEMORY)?
+        unsafe { trees.push_with(|dst| SysmemPageTree::init_empty(dst)) }
+            .ok_or(status::NO_MEMORY)?
     };
     trees.as_mut_slice()[pos]
         .init(token, gpu_id, rm_space_id)
@@ -4810,17 +4852,7 @@ fn map_external_vram_segment(
         let remain_pages = (seg_len - seg_off) / PAGE_4K;
         let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
         let n = (512 - page_in_pt).min(remain_pages) as usize;
-        match map_vram_4k_run(
-            tree,
-            va,
-            phys,
-            n,
-            is_peer_vram,
-            pid,
-            prot,
-            cached,
-            kind,
-        ) {
+        match map_vram_4k_run(tree, va, phys, n, is_peer_vram, pid, prot, cached, kind) {
             Ok(written) => seg_off += (written as u64) * PAGE_4K,
             Err(rollback_pages) => return Err(seg_off + (rollback_pages as u64) * PAGE_4K),
         }
@@ -4944,7 +4976,10 @@ fn external_object_bounds(
     let Some(backing) = (unsafe { rmapi_node::lookup_memory(memory.client, memory.object) }) else {
         return Err(status::INVALID_ARGUMENT);
     };
-    if offset.checked_add(length).is_none_or(|end| end > backing.size) {
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > backing.size)
+    {
         return Err(status::INVALID_ARGUMENT);
     }
     Ok(backing)
@@ -4971,7 +5006,14 @@ unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &
     let id_value = procfs::gpu_id_value(index);
     let retained = slots.retains(slot);
     let rc = unsafe {
-        nv_rs_uvm_procfs_add_gpu(slot as u32, id_value, gpu_id, uuid.as_ptr(), retained, names)
+        nv_rs_uvm_procfs_add_gpu(
+            slot as u32,
+            id_value,
+            gpu_id,
+            uuid.as_ptr(),
+            retained,
+            names,
+        )
     };
     if rc != 0 {
         return false;
@@ -5280,8 +5322,12 @@ impl KernelUvmBackend {
         let pages = (win_len / PAGE_4K) as usize;
         let start_page = win_off / PAGE_4K;
         let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
-        Self::peek_page_dma_batch(tree_gpu_id, token_or_vram, start_page, &mut dma_buf[..pages])
-            == 0
+        Self::peek_page_dma_batch(
+            tree_gpu_id,
+            token_or_vram,
+            start_page,
+            &mut dma_buf[..pages],
+        ) == 0
             && (0..pages)
                 .step_by(16)
                 .all(|k| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..pages], k))
@@ -5289,11 +5335,7 @@ impl KernelUvmBackend {
 }
 
 impl Backend for KernelUvmBackend {
-    fn table<T: 'static>(
-        &mut self,
-        len: usize,
-        fill: impl Fn() -> T,
-    ) -> Option<&'static mut [T]> {
+    fn table<T: 'static>(&mut self, len: usize, fill: impl Fn() -> T) -> Option<&'static mut [T]> {
         let bytes = len.checked_mul(mem::size_of::<T>())?;
         // SAFETY: a `GFP_KERNEL_ACCOUNT` allocation; UVM file operations hold mutexes only.
         let table = unsafe { nv_rs_uvm_kvzalloc(bytes) }.cast::<T>();
@@ -5410,12 +5452,7 @@ impl Backend for KernelUvmBackend {
             // SAFETY: caller holds `nv_rs_uvm_lock`; `tree` borrows `PAGE_TREES`, and nothing else borrows `SEM_POOLS`.
             let pools = unsafe { &mut *ptr::addr_of_mut!(SEM_POOLS) };
             let held = managed_teardown_blocked(tree);
-            tree.finish_va_space_removal(
-                st,
-                pools,
-                rm_root_in_use,
-                invalidate_semaphore_tlb,
-            );
+            tree.finish_va_space_removal(st, pools, rm_root_in_use, invalidate_semaphore_tlb);
             if held && !managed_teardown_blocked(tree) {
                 // A managed range may have waited for this hold alone (`managed_slot_held`), and
                 // its file may not send another ioctl for a long time.
@@ -5440,16 +5477,24 @@ impl Backend for KernelUvmBackend {
         // SAFETY: the ioctl holds `nv_rs_uvm_lock`, under which alone the trees change.
         let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
         let mut confirmed = true;
-        for tree in trees.iter().filter(|t| t.active && t.owner == owner && !t.vid_lost) {
+        for tree in trees
+            .iter()
+            .filter(|t| t.active && t.owner == owner && !t.vid_lost)
+        {
             // SAFETY: as above. The RM API node lock may not be held (`UVM_CREATE_EXTERNAL_RANGE`), and is not needed:
             // the callee takes `nv_rs_hmm_lock`, all that its PTE writes and TLB invalidate need
             // (`nv_rs_uvm_hmm_clear_pte`, `nv_rs_uvm_hmm_tlb_invalidate`).
-            confirmed &= unsafe { nv_rs_uvm_hmm_range_taken(tree.gpu_id, tree.va_space_key(), start, end) };
+            confirmed &=
+                unsafe { nv_rs_uvm_hmm_range_taken(tree.gpu_id, tree.va_space_key(), start, end) };
         }
         // a pageable translation there may still be live (its PTE clear or TLB invalidate unconfirmed): the range is
         // not created over it. nvidia_rs only (stock's uvm_hmm_va_block_reclaim unmaps through the block's tracker and
         // treats a failed unmap as a fatal GPU error); the invalidate's own timeout status
-        if confirmed { Ok(()) } else { Err(nv_rs_core::rmapi::status::TIMEOUT) }
+        if confirmed {
+            Ok(())
+        } else {
+            Err(nv_rs_core::rmapi::status::TIMEOUT)
+        }
     }
 
     fn hold_gpu_va_space(&mut self, gpu_va_space: u64) -> Result<(), Unavailable> {
@@ -5987,7 +6032,7 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
@@ -5997,7 +6042,7 @@ impl Backend for KernelUvmBackend {
         out.token = (u64::from(channel.client) << 32) | u64::from(channel.object);
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,
@@ -6124,7 +6169,8 @@ impl Backend for KernelUvmBackend {
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
                 let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                let extra_flags = unsafe { rmapi_node::global_ctx_buffers_pte_flags(gpu_id) };
+                if !map_global_ctx_buffers(tree, &globals, extra_flags) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
@@ -6425,7 +6471,14 @@ impl Backend for KernelUvmBackend {
             }
         }
         if failed {
-            rollback_managed_map_cpu_gpu(slot_idx, owner, base, allocated, ptr_array, mapped_any_gpu);
+            rollback_managed_map_cpu_gpu(
+                slot_idx,
+                owner,
+                base,
+                allocated,
+                ptr_array,
+                mapped_any_gpu,
+            );
             return Ok(status::NO_MEMORY);
         }
         // SAFETY: caller holds `nv_rs_uvm_lock`; `trees` and `MANAGED_RANGES` are disjoint.
@@ -6795,7 +6848,9 @@ fn next_closed_owner() -> u16 {
     let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
     let in_use = |id: u16| {
         ranges.iter().any(|slot| slot.closed_owner == id)
-            || trees.iter().any(|tree| tree.active && tree.closed_owner == id)
+            || trees
+                .iter()
+                .any(|tree| tree.active && tree.closed_owner == id)
     };
     let mut candidate = 0;
     for _ in 0..=u16::MAX as u32 {
@@ -7009,7 +7064,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // file again.
     let mut all_flushed = true;
     for (index, tree) in trees.iter_mut().enumerate() {
-        tree.drain_flush_failed = tree.owes_tlb_flush() && !managed_tlb_flushed(tree, rmapi_lock_held);
+        tree.drain_flush_failed =
+            tree.owes_tlb_flush() && !managed_tlb_flushed(tree, rmapi_lock_held);
         if tree.drain_flush_failed {
             // The debt stays on the tree: a hold on another tree of the file can take the range
             // that asked for this flush out of the next pass.
@@ -7018,9 +7074,9 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         } else if tree.flush_failure_known {
             // A removal that is still to be repeated owes the next flush too. If a success in between made its failure
             // new work, flushes that fail in turns would give the worker new tries for ever.
-            tree.flush_failure_known = ranges
-                .iter()
-                .any(|slot| slot.pending_free && slot.unmap_pending && slot.left_in_tree(index, tree));
+            tree.flush_failure_known = ranges.iter().any(|slot| {
+                slot.pending_free && slot.unmap_pending && slot.left_in_tree(index, tree)
+            });
         }
     }
     let mut any_pending_failed = false;
@@ -7136,7 +7192,11 @@ fn alloc_page_ptr_array(pages: usize) -> Option<*mut *mut c_void> {
     let bytes = pages.checked_mul(mem::size_of::<*mut c_void>())?;
     // SAFETY: `bytes` is non-zero and checked against overflow.
     let arr = unsafe { nv_rs_uvm_kvzalloc(bytes).cast::<*mut c_void>() };
-    if arr.is_null() { None } else { Some(arr) }
+    if arr.is_null() {
+        None
+    } else {
+        Some(arr)
+    }
 }
 
 /// # Safety
@@ -7168,10 +7228,7 @@ fn free_page_ptr_arrays(ptrs: &[*mut *mut c_void]) {
 
 /// Finds `count` (`<= 2`) distinct inactive `!active && !pending_free` indices in `table`,
 /// growing `table` with empty slots only if needed. Never publishes an active slot on failure.
-fn reserve_managed_slots(
-    table: &mut KernelVec<ManagedRange>,
-    count: usize,
-) -> Option<[usize; 2]> {
+fn reserve_managed_slots(table: &mut KernelVec<ManagedRange>, count: usize) -> Option<[usize; 2]> {
     let mut out = [0usize; 2];
     let mut found = 0usize;
     for (idx, e) in table.iter().enumerate() {
@@ -7332,9 +7389,8 @@ fn split_eager_managed_range(owner: usize, boundary: u64) -> bool {
 fn join_eager_managed_ranges(owner: usize, boundary: u64) {
     // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all `MANAGED_RANGES` mutations.
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
-    let live = |slot: &ManagedRange| {
-        slot.active && slot.owner == owner && !slot.cpu_pages.is_null()
-    };
+    let live =
+        |slot: &ManagedRange| slot.active && slot.owner == owner && !slot.cpu_pages.is_null();
     let Some(left_idx) = table
         .iter()
         .position(|slot| live(slot) && slot.end() == boundary)
@@ -7414,8 +7470,7 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
             // Single unsplit interior slot `[base, end_all)` split into three pieces:
             // `[base, start)`, `[start, end)`, and `[end, end_all)`. Pre-allocate all three
             // arrays and reserve both extra slots before publishing any mutation.
-            let Some((left_pages, tail_pages)) =
-                validate_split_pages(table.as_slice(), idx, start)
+            let Some((left_pages, tail_pages)) = validate_split_pages(table.as_slice(), idx, start)
             else {
                 return status::NO_MEMORY;
             };
@@ -7460,7 +7515,9 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
             // Up to two distinct straddling slots: pre-allocate all arrays and reserve all
             // extra slots before mutating either slot.
             let mut plans = [None, None];
-            for (slot, (idx_opt, boundary)) in [(s_opt, start), (e_opt, end)].into_iter().enumerate() {
+            for (slot, (idx_opt, boundary)) in
+                [(s_opt, start), (e_opt, end)].into_iter().enumerate()
+            {
                 let Some(idx) = idx_opt else {
                     continue;
                 };
@@ -7810,7 +7867,10 @@ pub(crate) unsafe fn r620_hmm_fault(
         va_space,
         page: address & !0xfff,
     };
-    let write = matches!(access, Access::Write | Access::AtomicWeak | Access::AtomicStrong);
+    let write = matches!(
+        access,
+        Access::Write | Access::AtomicWeak | Access::AtomicStrong
+    );
     // SAFETY: as above, under `nv_rs_uvm_lock`.
     let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
     // A CPU invalidation clears the PTE under `nv_rs_hmm_lock` without `nv_rs_uvm_lock`, so
@@ -7945,7 +8005,8 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot, gpu_id
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_hmm_tlb_invalidate(gpu_id: u32) -> bool {
-    crate::ga10x::get_hmm(gpu_id).is_some_and(|g| g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok())
+    crate::ga10x::get_hmm(gpu_id)
+        .is_some_and(|g| g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok())
 }
 
 /// A 2 MiB root of video memory for HMM device pages on `gpu_id` out of the RM video allocator (stock UVM's PMM
@@ -8014,7 +8075,9 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_bytes(gpu_id: u32) -> u64 {
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn hmm_push(
     gpu_id: u32,
-    f: impl FnOnce(&mut nv_rs_core::gpu::uvm_push::Push<crate::uvm_kchan::Slot<'_>>) -> nv_rs_core::gpu::uvm_push::Result<()>,
+    f: impl FnOnce(
+        &mut nv_rs_core::gpu::uvm_push::Push<crate::uvm_kchan::Slot<'_>>,
+    ) -> nv_rs_core::gpu::uvm_push::Result<()>,
 ) -> i32 {
     let Some(g) = crate::ga10x::get_hmm(gpu_id) else {
         return -19; // -ENODEV
@@ -8051,7 +8114,11 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_copy(
             Address::Physical(if video { Aperture::Vid } else { Aperture::Sys }, address)
         };
         // SAFETY: the caller holds the RM API node lock.
-        unsafe { hmm_push(gpu_id, |p| p.memcopy(at(dst, dst_video), at(src, src_video), size)) }
+        unsafe {
+            hmm_push(gpu_id, |p| {
+                p.memcopy(at(dst, dst_video), at(src, src_video), size)
+            })
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -8072,7 +8139,11 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_zero(gpu_id: u32, offset: u64, size: u64)
     {
         use nv_rs_core::gpu::uvm_push::{Address, Aperture};
         // SAFETY: the caller holds the RM API node lock.
-        unsafe { hmm_push(gpu_id, |p| p.memset_8(Address::Physical(Aperture::Vid, offset), 0, size)) }
+        unsafe {
+            hmm_push(gpu_id, |p| {
+                p.memset_8(Address::Physical(Aperture::Vid, offset), 0, size)
+            })
+        }
     }
     #[cfg(nv_rs_edu_guest)]
     {
@@ -8154,21 +8225,28 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_prepare(gpu_id: u32, va_space: u64, addre
 /// # Safety
 /// The caller holds `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn hmm_page_tree(gpu_id: u32, va_space: u64, page: u64) -> Option<&'static mut SysmemPageTree> {
+unsafe fn hmm_page_tree(
+    gpu_id: u32,
+    va_space: u64,
+    page: u64,
+) -> Option<&'static mut SysmemPageTree> {
     let key = nv_rs_core::uvm::hmm_faults::PageKey {
         gpu: gpu_id,
         va_space,
         page,
     };
     // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
-    if unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&key) } != Some(nv_rs_core::uvm::hmm_faults::State::Resolving) {
+    if unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&key) }
+        != Some(nv_rs_core::uvm::hmm_faults::State::Resolving)
+    {
         return None;
     }
     // SAFETY: the caller holds `nv_rs_uvm_lock`; an active tree's owner other than `KEPT_OWNER` is a live file (as in
     // `r620_hmm_fault`).
     let (tree, file) = unsafe { hmm_tree(gpu_id, va_space) }?;
     let file = unsafe { &*file };
-    file.pageable_fault(&environment(file), page).then_some(tree)
+    file.pageable_fault(&environment(file), page)
+        .then_some(tree)
 }
 
 /// The tree of the GPU VA space `va_space` on `gpu_id` and its owner's file, if both are live (see [`r620_hmm_fault`]).
@@ -8176,7 +8254,10 @@ unsafe fn hmm_page_tree(gpu_id: u32, va_space: u64, page: u64) -> Option<&'stati
 /// # Safety
 /// The caller holds `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-unsafe fn hmm_tree(gpu_id: u32, va_space: u64) -> Option<(&'static mut SysmemPageTree, *mut UvmFile)> {
+unsafe fn hmm_tree(
+    gpu_id: u32,
+    va_space: u64,
+) -> Option<(&'static mut SysmemPageTree, *mut UvmFile)> {
     // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let tree = trees
@@ -8225,7 +8306,10 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
             ptr::write(address, key.page);
             ptr::write(write, w);
             // `uvm_hmm_must_use_sysmem` (uvm_hmm.c:4027-4028): a VA space without pageable migrations keeps the page
-            ptr::write(migrations, (&*file).pageable_migrations(&environment(&*file)));
+            ptr::write(
+                migrations,
+                (&*file).pageable_migrations(&environment(&*file)),
+            );
             return true;
         }
         false
@@ -8297,7 +8381,14 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_resolved(
                     return false;
                 };
                 with_rmapi_lock(|| {
-                    if !tree.map_page_4k_at(key.page, dma, video, prot, video, SplitTlb::Unavailable) {
+                    if !tree.map_page_4k_at(
+                        key.page,
+                        dma,
+                        video,
+                        prot,
+                        video,
+                        SplitTlb::Unavailable,
+                    ) {
                         return false;
                     }
                     // the PTE is in the table from here on: its slot goes back even if the flush fails, so the
@@ -8429,7 +8520,8 @@ fn hmm_support() -> HmmSupport {
 fn gpu_services_pageable_faults(uuid: &[u8; 16]) -> bool {
     // SAFETY: the RM API node lock is held by both UVM ioctls that ask: the one that registers the GPU and
     // `UVM_PAGEABLE_MEM_ACCESS_ON_GPU` (`nv_rs_uvm_cmd_needs_rm_lock`).
-    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.is_some_and(|(_, gpu_id)| crate::uvm_r620::gpu_hmm(gpu_id))
+    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }
+        .is_some_and(|(_, gpu_id)| crate::uvm_r620::gpu_hmm(gpu_id))
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -8618,10 +8710,9 @@ fn owner_has_pending_deferred_flush(owner: usize, other_owner: usize) -> bool {
     // `MANAGED_RANGES`.
     unsafe {
         let trees = &*ptr::addr_of!(PAGE_TREES);
-        if trees
-            .iter()
-            .any(|t| t.owes_tlb_flush() && !t.removal_pending() && matches_owner(t.owner, t.closed_owner))
-        {
+        if trees.iter().any(|t| {
+            t.owes_tlb_flush() && !t.removal_pending() && matches_owner(t.owner, t.closed_owner)
+        }) {
             return true;
         }
         let ranges = &*ptr::addr_of!(MANAGED_RANGES);
@@ -8714,11 +8805,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         }
         let target_environment = other.as_deref().map(environment);
         let rc = if !rm_lock_held
-            && let Some(fast) = (&mut *file).try_ioctl_without_rm(
-                &env,
-                command,
-                slice,
-            ) {
+            && let Some(fast) = (&mut *file).try_ioctl_without_rm(&env, command, slice)
+        {
             match fast {
                 Ok(Some(rc)) => rc,
                 Ok(None) => 1,
@@ -8768,7 +8856,9 @@ pub unsafe extern "C" fn nv_rs_uvm_file_semaphore_serial(file: *mut UvmFile, add
     }
     // SAFETY: the caller holds `nv_rs_uvm_lock` (`# Safety`), which guards the pools.
     let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
-    table.semaphore(file as usize, addr).map_or(0, |(serial, _, _)| serial)
+    table
+        .semaphore(file as usize, addr)
+        .map_or(0, |(serial, _, _)| serial)
 }
 
 /// The `semaphore_release` of a `UVM_MIGRATE` over pageable memory ([OGKM 615] `uvm_migrate.c:1024-1031`), which the
@@ -8857,12 +8947,17 @@ fn managed_tools_access(
     if offset + bytes.len() > PAGE_4K as usize || range.cpu_pages.is_null() {
         return status::INVALID_ADDRESS;
     }
-    let page = unsafe { ptr::read(range.cpu_pages.add(((target - range.base) / PAGE_4K) as usize)) };
+    let page = unsafe {
+        ptr::read(
+            range
+                .cpu_pages
+                .add(((target - range.base) / PAGE_4K) as usize),
+        )
+    };
     if page.is_null() {
         return status::INVALID_ADDRESS;
     }
-    let backing =
-        unsafe { slice::from_raw_parts_mut(page.cast::<u8>().add(offset), bytes.len()) };
+    let backing = unsafe { slice::from_raw_parts_mut(page.cast::<u8>().add(offset), bytes.len()) };
     if is_write {
         nv_rs_core::le::idx::copy(backing, bytes);
     } else {
@@ -9269,7 +9364,10 @@ pub(crate) unsafe fn evict_mapped(short: nv_rs_core::rmapi::gpu::Shortfall) {
             }
             let mut freed = 0u64;
             for _ in 0..rmapi_node::MAPPED_MOVES_MAX {
-                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::move_mapped(short, pins, locate);
+                let step = |pins: &mut rmapi_node::MappedPins,
+                            locate: &dyn Fn(&[u32]) -> Option<u64>| {
+                    rmapi_node::move_mapped(short, pins, locate)
+                };
                 let Some(bytes) = move_mapped_one(short.gpu, step) else {
                     break;
                 };
@@ -9300,7 +9398,10 @@ pub(crate) unsafe fn return_mapped(gpu: u32) {
         with_rmapi_lock(|| {
             let mut returned = 0u64;
             while returned < MAPPED_RETURN_MAX {
-                let step = |pins: &mut rmapi_node::MappedPins, locate: &dyn Fn(&[u32]) -> Option<u64>| rmapi_node::return_mapped(gpu, pins, locate);
+                let step = |pins: &mut rmapi_node::MappedPins,
+                            locate: &dyn Fn(&[u32]) -> Option<u64>| {
+                    rmapi_node::return_mapped(gpu, pins, locate)
+                };
                 let Some(bytes) = move_mapped_one(gpu, step) else {
                     break;
                 };
@@ -9329,7 +9430,8 @@ unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
         }
         // SAFETY: a tree has its file as owner until the file's release, which holds both locks.
         let file = tree.owner as *mut UvmFile;
-        (unsafe { &*file }.space_of_pins(pins) == Some(tree.token)).then_some((file, tree.rm_space_id))
+        (unsafe { &*file }.space_of_pins(pins) == Some(tree.token))
+            .then_some((file, tree.rm_space_id))
     })
 }
 
@@ -9338,7 +9440,10 @@ unsafe fn space_of_pins(gpu: u32, pins: &[u32]) -> Option<(*mut UvmFile, u64)> {
 /// # Safety
 /// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn with_space_of_pins<T>(gpu: u32, f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T) -> T {
+pub(crate) unsafe fn with_space_of_pins<T>(
+    gpu: u32,
+    f: impl FnOnce(&dyn Fn(&[u32]) -> Option<u64>) -> T,
+) -> T {
     unsafe { with_rmapi_lock(|| f(&|pins| space_of_pins(gpu, pins).map(|(_, space)| space))) }
 }
 
@@ -9379,7 +9484,10 @@ unsafe fn move_mapped_one(
             rmapi_node::finish_mapped(&moved);
         } else {
             let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
-            for tree in trees.iter_mut().filter(|t| t.active && t.gpu_id == gpu && t.rm_space_id == moved.space) {
+            for tree in trees
+                .iter_mut()
+                .filter(|t| t.active && t.gpu_id == gpu && t.rm_space_id == moved.space)
+            {
                 tree.move_uncertain = true;
             }
             crate::ga10x_gsp::error(
@@ -9478,8 +9586,12 @@ pub unsafe extern "C" fn nv_rs_uvm_drain_deferred_frees() -> bool {
             let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
             let cursor = &mut *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR);
             let active_before = trees.iter().filter(|t| t.active).count();
-            let removal_pending =
-                retry_pending_tree_removals(trees.as_mut_slice(), pools, cursor, retry_tree_removal);
+            let removal_pending = retry_pending_tree_removals(
+                trees.as_mut_slice(),
+                pools,
+                cursor,
+                retry_tree_removal,
+            );
             if trees.iter().filter(|t| t.active).count() < active_before {
                 // Retiring a blocking tree can unblock pending managed backing even when
                 // the managed flush retry budget was exhausted on the first pass above.
@@ -9615,7 +9727,10 @@ pub unsafe extern "C" fn nv_rs_uvm_lost_trees_stopped(gpu_id: u32) {
     // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     let mut stopped = false;
-    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid_lost) {
+    for tree in trees
+        .iter_mut()
+        .filter(|tree| tree.active && tree.gpu_id == gpu_id && tree.vid_lost)
+    {
         stopped |= !mem::replace(&mut tree.stopped, true);
     }
     if stopped {
@@ -9634,13 +9749,16 @@ pub unsafe extern "C" fn nv_rs_uvm_gpu_has_va_space(gpu_id: u32) -> bool {
 }
 
 fn gpu_has_va_space(trees: &[SysmemPageTree], gpu_id: u32) -> bool {
-    trees
-        .iter()
-        .any(|tree| tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner))
+    trees.iter().any(|tree| {
+        tree.gpu_id == gpu_id && tree.owner != KEPT_OWNER && takes_owner_mappings(tree, tree.owner)
+    })
 }
 
 fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
-    for tree in trees.iter_mut().filter(|tree| tree.active && tree.gpu_id == gpu_id) {
+    for tree in trees
+        .iter_mut()
+        .filter(|tree| tree.active && tree.gpu_id == gpu_id)
+    {
         // also of a tree that was lost before: splitting a PTE can have given it a table of the next allocator
         tree.vid = None;
         if tree.vid_lost {
@@ -9654,7 +9772,9 @@ fn lose_vid_area(trees: &mut [SysmemPageTree], gpu_id: u32) {
         // stopped (`nv_rs_uvm_hmm_gpu_quiesced`, at the end of GA10x teardown), as the GPU may still translate to them.
         r620_table::va_space_gone(tree.gpu_id, tree.va_space_key());
         // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the deferred pages change.
-        unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(tree.gpu_id, tree.va_space_key()) };
+        unsafe {
+            (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(tree.gpu_id, tree.va_space_key())
+        };
         // SAFETY: the caller holds `nv_rs_uvm_lock`, which ranks above `nv_rs_hmm_lock`.
         unsafe { nv_rs_uvm_hmm_tree_lost(tree.gpu_id, tree.va_space_key()) };
         tree.vid_lost = true;
@@ -9762,7 +9882,11 @@ mod tests {
                 let env = environment(&file);
                 let open = nv_rs_core::profile::active().is_some() || file.open_module();
                 let config = ModuleConfig::from_bits(bits, open);
-                assert_eq!(env, Environment::stock(config).limited_to(hmm_support()), "bits {bits:#x}");
+                assert_eq!(
+                    env,
+                    Environment::stock(config).limited_to(hmm_support()),
+                    "bits {bits:#x}"
+                );
                 let mm = open
                     && bits & ModuleConfig::MMU_NOTIFIERS != 0
                     && bits & ModuleConfig::ENABLE_VA_SPACE_MM != 0;
@@ -9950,7 +10074,10 @@ mod tests {
         unsafe {
             let (add0, remove0) = procfs_calls();
             for i in 0..FULL {
-                assert_eq!(retain_parent_slot(i as u32, &[0x80 + i as u8; 16], present), Some(i));
+                assert_eq!(
+                    retain_parent_slot(i as u32, &[0x80 + i as u8; 16], present),
+                    Some(i)
+                );
             }
             let full = FULL as u32;
             assert_eq!(procfs_calls(), (add0 + full, remove0));
@@ -10155,7 +10282,10 @@ mod tests {
         let _hook = TlbInvalidateHookGuard::install(move || hook.borrow_mut().push(read()));
         TLB_MEMBARS.take();
         let res = f();
-        (res, TLB_MEMBARS.take().into_iter().zip(seen.take()).collect())
+        (
+            res,
+            TLB_MEMBARS.take().into_iter().zip(seen.take()).collect(),
+        )
     }
 
     struct PtAllocOomGuard(bool);
@@ -10218,7 +10348,10 @@ mod tests {
         assert!(pools.semaphore(OWNER + 1, sema).is_none());
         assert!(pools.semaphore(OWNER, base + 2 * PAGE_4K).is_none());
         assert!(pools.semaphore(OWNER, base + PAGE_4K - 2).is_none());
-        assert_eq!(release_semaphore(&pools, OWNER, sema, 7, Some(checked)), status::OK);
+        assert_eq!(
+            release_semaphore(&pools, OWNER, sema, 7, Some(checked)),
+            status::OK
+        );
         let word = |pools: &SemaphorePoolTable| {
             let (_, cpu, offset) = pools.semaphore(OWNER, sema).unwrap();
             unsafe { *cpu.cast::<u8>().add(offset as usize).cast::<u32>() }
@@ -10239,7 +10372,10 @@ mod tests {
             status::INVALID_ADDRESS
         );
         assert_eq!(word(&pools), before);
-        assert_eq!(release_semaphore(&pools, OWNER, sema, 9, Some(replacement)), status::OK);
+        assert_eq!(
+            release_semaphore(&pools, OWNER, sema, 9, Some(replacement)),
+            status::OK
+        );
         assert_eq!(word(&pools), 9);
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
@@ -10295,7 +10431,12 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
 
-            tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+            tree.finish_va_space_removal(
+                status::BUSY_RETRY,
+                &mut pools,
+                |_, _, _, _| unreachable!(),
+                |_, _| unreachable!(),
+            );
             assert_eq!(tree.token, 0x100_0000_0001);
             assert_eq!(tree.hold, TreeHold::PendingUnset);
             assert!(!takes_owner_mappings(&tree, 1));
@@ -10358,7 +10499,11 @@ mod tests {
             assert_eq!(pools.pools.as_slice()[index].tree_refs, 1);
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| Ok(()),
+                    &mut pools,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _| Ok(()),
                 ),
                 Ok(()),
             );
@@ -10422,12 +10567,21 @@ mod tests {
         let root = tree.root_phys;
         tree.gsp_backed = true;
         let current = |_| Some((9, None));
-        tree.finish_va_space_removal(status::INVALID_STATE, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::INVALID_STATE,
+            &mut pools,
+            |_, _, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
 
         for unrelated in [None, Some((10, None))] {
             assert_eq!(
                 tree.retry_failed_removal(
-                    &mut pools, |_| unrelated, |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+                    &mut pools,
+                    |_| unrelated,
+                    |_| unreachable!(),
+                    |_, _, _, _| unreachable!(),
+                    |_, _| unreachable!(),
                 ),
                 Err(status::BUSY_RETRY),
             );
@@ -10435,32 +10589,53 @@ mod tests {
             assert_eq!(tree.pages.len(), 1);
         }
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, current, |token| {
-                assert_eq!(token, 1);
-                status::INVALID_STATE
-            }, |_, _, _, _| unreachable!(), |_, _| unreachable!(),
-        ), Err(status::INVALID_STATE));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                current,
+                |token| {
+                    assert_eq!(token, 1);
+                    status::INVALID_STATE
+                },
+                |_, _, _, _| unreachable!(),
+                |_, _| unreachable!(),
+            ),
+            Err(status::INVALID_STATE)
+        );
         assert_eq!(tree.hold, TreeHold::PendingUnset);
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, current, |token| {
-                assert_eq!(token, 1);
-                status::OK
-            }, |_, _, _, _| true, |_, _| unreachable!(),
-        ), Err(status::BUSY_RETRY));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                current,
+                |token| {
+                    assert_eq!(token, 1);
+                    status::OK
+                },
+                |_, _, _, _| true,
+                |_, _| unreachable!(),
+            ),
+            Err(status::BUSY_RETRY)
+        );
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         assert!(tree.active);
         assert_eq!(tree.pages.len(), 1);
 
-        assert_eq!(tree.retry_failed_removal(
-            &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| false, |gpu, address| {
-                assert_eq!((gpu, address), (3, root));
-                Ok(())
-            },
-        ), Ok(()));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_, _, _, _| false,
+                |gpu, address| {
+                    assert_eq!((gpu, address), (3, root));
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
         assert!(!tree.active);
         assert!(tree.pages.is_empty());
     }
@@ -10498,7 +10673,11 @@ mod tests {
         assert_eq!(tree.pages.len(), 1);
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| false, |gpu, root| {
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_, _, _, _| false,
+                |gpu, root| {
                     assert_eq!((gpu, root), (3, 0x8000));
                     Ok(())
                 },
@@ -10527,7 +10706,12 @@ mod tests {
         tree.root_phys = ROOT;
         assert_eq!(tree.alloc_page(0), Some(0));
         add_reference(&mut pools, index, &mut tree);
-        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::BUSY_RETRY,
+            &mut pools,
+            |_, _, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
         assert!(tree.close_owner(&mut pools, |_, _| unreachable!()));
         assert_eq!(tree.owner, KEPT_OWNER);
         pools.release_file_pools(1);
@@ -10597,7 +10781,10 @@ mod tests {
         let page = tree.pages.as_slice()[0];
         assert!(!page.vid() && !page.cpu.is_null());
         assert!(!tree.root_vid());
-        assert_eq!(tree.pde(page.phys, page.vid()), mmu_v2::make_single_pde(page.phys, false));
+        assert_eq!(
+            tree.pde(page.phys, page.vid()),
+            mmu_v2::make_single_pde(page.phys, false)
+        );
         tree.destroy(&mut pools);
     }
 
@@ -10605,7 +10792,12 @@ mod tests {
     fn pending_unset_matches_the_root_aperture() {
         const TOKEN: u64 = 0x100_0000_0001;
         const ROOT: u64 = 0x8000;
-        for (root_vid, sysmem, unset) in [(true, false, 1), (true, true, 0), (false, true, 1), (false, false, 0)] {
+        for (root_vid, sysmem, unset) in [
+            (true, false, 1),
+            (true, true, 0),
+            (false, true, 1),
+            (false, false, 0),
+        ] {
             let mut pools = SemaphorePoolTable::new();
             let mut tree = SysmemPageTree::new();
             tree.active = true;
@@ -10621,7 +10813,14 @@ mod tests {
             assert_eq!(
                 tree.retry_failed_removal(
                     &mut pools,
-                    |_| Some((9, Some(PageDir { address: ROOT, entries: 512, sysmem }))),
+                    |_| Some((
+                        9,
+                        Some(PageDir {
+                            address: ROOT,
+                            entries: 512,
+                            sysmem
+                        })
+                    )),
                     |_| {
                         unsets += 1;
                         status::OK
@@ -10674,7 +10873,12 @@ mod tests {
             tree.root_phys = 0x8000;
             assert_eq!(tree.alloc_page(0), Some(0));
             add_reference(&mut pools, index, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(TIMEOUT));
+            tree.finish_va_space_removal(
+                status::OK,
+                &mut pools,
+                |_, _, _, _| false,
+                |_, _| Err(TIMEOUT),
+            );
 
             assert_eq!(
                 tree.close_owner(&mut pools, |gpu, root| {
@@ -10724,7 +10928,12 @@ mod tests {
             tree.active = true;
             tree.root_phys = (index as u64 + 1) * PAGE_4K;
             add_reference(&mut pools, pool, &mut tree);
-            tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(status::BUSY_RETRY));
+            tree.finish_va_space_removal(
+                status::OK,
+                &mut pools,
+                |_, _, _, _| false,
+                |_, _| Err(status::BUSY_RETRY),
+            );
             tree
         });
         pools.release_file_pools(1);
@@ -10802,7 +11011,12 @@ mod tests {
                 Err(TIMEOUT),
             );
         }
-        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| false, |_, _| Err(TIMEOUT));
+        tree.finish_va_space_removal(
+            status::OK,
+            &mut pools,
+            |_, _, _, _| false,
+            |_, _| Err(TIMEOUT),
+        );
         assert_eq!(tree.token, 0);
         assert!(!takes_owner_mappings(&tree, owner));
 
@@ -10984,7 +11198,12 @@ mod tests {
         }
 
         fn on<T>(gpu: u32, f: impl FnOnce(&mut Fake) -> Option<T>) -> Option<T> {
-            FAKE.with(|fake| fake.borrow_mut().as_mut().filter(|fake| fake.gpu == gpu).and_then(f))
+            FAKE.with(|fake| {
+                fake.borrow_mut()
+                    .as_mut()
+                    .filter(|fake| fake.gpu == gpu)
+                    .and_then(f)
+            })
         }
 
         /// The BAR1 window of a tree: it reaches whatever fake memory is installed for `gpu` now, as the real one
@@ -10995,7 +11214,10 @@ mod tests {
         }
 
         pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
-            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            assert!(
+                super::super::rmapi_lock_held(),
+                "allocator read without the RM API lock"
+            );
             on(gpu, |fake| {
                 let used = fake.used.iter().filter(|&&used| used).count() as u64 * 0x1000;
                 let area = fake.used.len() as u64 * 0x1000;
@@ -11005,17 +11227,27 @@ mod tests {
                 let index = fake.used.iter().position(|&used| !used)?;
                 fake.used[index] = true;
                 fake.words[index * WORDS..][..WORDS].fill(0);
-                Some((BASE + index as u64 * 0x1000, fake.generation, PtWindow { gpu }))
+                Some((
+                    BASE + index as u64 * 0x1000,
+                    fake.generation,
+                    PtWindow { gpu },
+                ))
             })
         }
 
         pub(crate) fn uvm_pt_generation(gpu: u32) -> Option<u32> {
-            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            assert!(
+                super::super::rmapi_lock_held(),
+                "allocator read without the RM API lock"
+            );
             on(gpu, |fake| Some(fake.generation))
         }
 
         pub(crate) fn uvm_pt_free(gpu: u32, pa: u64) {
-            assert!(super::super::rmapi_lock_held(), "allocator read without the RM API lock");
+            assert!(
+                super::super::rmapi_lock_held(),
+                "allocator read without the RM API lock"
+            );
             on(gpu, |fake| {
                 fake.used[((pa - BASE) >> 12) as usize] = false;
                 fake.frees.push(pa);
@@ -11135,7 +11367,11 @@ mod tests {
     /// The PDE under `slot` of directory `parent` (a PD0 slot keeps it in its upper 8 bytes).
     fn pde_of(tree: &SysmemPageTree, parent: usize, slot: usize) -> u64 {
         let page = tree.pages.as_slice()[parent];
-        let offset = if page.level == 3 { slot * 16 + 8 } else { slot * 8 };
+        let offset = if page.level == 3 {
+            slot * 16 + 8
+        } else {
+            slot * 8
+        };
         if page.vid() {
             fake_vid_mem::rd64(page.phys + offset as u64)
         } else {
@@ -11151,7 +11387,15 @@ mod tests {
         let mut tree = tree_with_root(GPU);
         assert!(tree.root_vid());
         let mapped = unsafe {
-            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            with_rmapi_lock(|| {
+                tree.map_page_4k(
+                    0x2_0000_0000,
+                    0x1234_5000,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                )
+            })
         };
         assert!(mapped);
         // Root and the next three tables fill half the area; the PTE table is the fallback.
@@ -11159,7 +11403,12 @@ mod tests {
         assert_eq!(vid, [true, true, true, true, false]);
         let mut links = 0;
         for parent in 0..tree.pages.len() {
-            for (slot, &child) in tree.children(parent).iter().enumerate().filter(|(_, child)| **child != 0) {
+            for (slot, &child) in tree
+                .children(parent)
+                .iter()
+                .enumerate()
+                .filter(|(_, child)| **child != 0)
+            {
                 let child = tree.pages.as_slice()[child as usize];
                 let pde = pde_of(&tree, parent, slot);
                 let aperture = if child.vid() {
@@ -11173,7 +11422,12 @@ mod tests {
             }
         }
         assert_eq!(links, 4);
-        let tables: std::vec::Vec<u64> = tree.pages.iter().filter(|page| page.vid()).map(|page| page.phys).collect();
+        let tables: std::vec::Vec<u64> = tree
+            .pages
+            .iter()
+            .filter(|page| page.vid())
+            .map(|page| page.phys)
+            .collect();
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
         fake_vid_mem::with(|fake| {
             assert_eq!(fake.frees, tables);
@@ -11322,7 +11576,9 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 16);
             let mut tree = tree_with_root(GPU);
             let mapped = unsafe {
-                with_rmapi_lock(|| tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+                with_rmapi_lock(|| {
+                    tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false)
+                })
             };
             assert!(mapped && tree.pages.iter().all(PtPage::vid));
             // An `.mmap` mapping: its new tables are in system memory, under the video memory ones.
@@ -11334,7 +11590,9 @@ mod tests {
         // Resume: a new allocator hands the same pages to someone else.
         let _vid = fake_vid_mem::install(GPU, 2, 16);
         fake_vid_mem::with(|fake| fake.words.fill(SENTINEL));
-        let map = |tree: &mut SysmemPageTree, va| tree.map_page_4k(va, 0x1234_6000, false, Protection::ReadWriteAtomic, false);
+        let map = |tree: &mut SysmemPageTree, va| {
+            tree.map_page_4k(va, 0x1234_6000, false, Protection::ReadWriteAtomic, false)
+        };
         assert!(!map(&mut tree, VA + PAGE_4K));
         // Its tables are all there in system memory, but the GPU walks a lost root.
         assert!(!map(&mut tree, VA2 + PAGE_4K));
@@ -11356,16 +11614,29 @@ mod tests {
     /// entry, so the completion finds no `Resolving` entry and writes nothing (`hmm_page_tree`). A newer tree that
     /// gets the same root key afterwards keeps its own deferred page when the lost tree is destroyed.
     #[test]
-    fn a_tree_losing_its_video_memory_drops_its_deferred_pages_and_its_destroy_leaves_the_key_alone() {
+    fn a_tree_losing_its_video_memory_drops_its_deferred_pages_and_its_destroy_leaves_the_key_alone(
+    ) {
         use nv_rs_core::uvm::hmm_faults::{PageKey, State};
         const GPU: u32 = 0x3d;
         let mut pools = SemaphorePoolTable::new();
         let _vid = fake_vid_mem::install(GPU, 1, 16);
         let mut tree = tree_with_root(GPU);
         assert!(unsafe {
-            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            with_rmapi_lock(|| {
+                tree.map_page_4k(
+                    0x2_0000_0000,
+                    0x1234_5000,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                )
+            })
         });
-        let key = PageKey { gpu: GPU, va_space: tree.va_space_key(), page: 0x7f00_0000_0000 };
+        let key = PageKey {
+            gpu: GPU,
+            va_space: tree.va_space_key(),
+            page: 0x7f00_0000_0000,
+        };
         let resolving = |key: PageKey| {
             // SAFETY: test only; the deferred pages of this GPU id are this test's own.
             let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
@@ -11382,11 +11653,19 @@ mod tests {
         resolving(key);
         unsafe { with_rmapi_lock(|| lose_vid_area(slice::from_mut(&mut tree), GPU)) };
         assert!(tree.vid_lost);
-        assert_eq!(state(&key), None, "the completion must find no entry to write for");
+        assert_eq!(
+            state(&key),
+            None,
+            "the completion must find no entry to write for"
+        );
         // a newer tree with the same root key has a page resolving
         resolving(key);
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
-        assert_eq!(state(&key), Some(State::Resolving), "the lost tree's destroy must not drop the newer tree's page");
+        assert_eq!(
+            state(&key),
+            Some(State::Resolving),
+            "the lost tree's destroy must not drop the newer tree's page"
+        );
         // SAFETY: test only, as above.
         unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).forget_va_space(GPU, key.va_space) };
     }
@@ -11395,7 +11674,8 @@ mod tests {
     /// memory, a successor tree gets the same root (a new allocator hands out the same pages), and the old completion
     /// then runs. It finds no `Resolving` entry, so it writes nothing: the successor's tables are unchanged.
     #[test]
-    fn an_old_completion_after_video_memory_loss_does_not_write_into_a_successor_with_the_same_root() {
+    fn an_old_completion_after_video_memory_loss_does_not_write_into_a_successor_with_the_same_root(
+    ) {
         use nv_rs_core::uvm::hmm_faults::{PageKey, State};
         const GPU: u32 = 0x3e;
         const PAGE: u64 = 0x7f00_0000_0000;
@@ -11404,12 +11684,18 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 16);
             let mut old = tree_with_root(GPU);
             assert!(unsafe {
-                with_rmapi_lock(|| old.map_page_4k(PAGE, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+                with_rmapi_lock(|| {
+                    old.map_page_4k(PAGE, 0x1234_5000, false, Protection::ReadWriteAtomic, false)
+                })
             });
             // the worker took the page and paused (dropped the UVM lock to resolve it)
             // SAFETY: test only; the deferred pages of this GPU id are this test's own.
             let deferred = unsafe { &mut *ptr::addr_of_mut!(HMM_DEFERRED) };
-            let key = PageKey { gpu: GPU, va_space: old.va_space_key(), page: PAGE };
+            let key = PageKey {
+                gpu: GPU,
+                va_space: old.va_space_key(),
+                page: PAGE,
+            };
             let _ = deferred.on_fault(key, true);
             while deferred.next_queued().is_some_and(|(k, _)| k != key) {}
             assert_eq!(deferred.state(&key), Some(State::Resolving));
@@ -11420,9 +11706,15 @@ mod tests {
         let _vid = fake_vid_mem::install(GPU, 2, 16);
         let mut successor = tree_with_root(GPU);
         let key = successor.va_space_key();
-        assert_eq!(key, old.va_space_key(), "the successor reuses the lost tree's root");
+        assert_eq!(
+            key,
+            old.va_space_key(),
+            "the successor reuses the lost tree's root"
+        );
         assert!(unsafe {
-            with_rmapi_lock(|| successor.map_page_4k(PAGE, 0x2468_a000, false, Protection::ReadWriteAtomic, false))
+            with_rmapi_lock(|| {
+                successor.map_page_4k(PAGE, 0x2468_a000, false, Protection::ReadWriteAtomic, false)
+            })
         });
         // SAFETY: test only; the trees are this test's own and the table is empty around it.
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -11431,13 +11723,37 @@ mod tests {
         let before = fake_vid_mem::with(|fake| fake.words.clone());
         // what stops it: the loss dropped the old page's entry, so no `Resolving` entry is left under the shared key
         // (`hmm_page_tree`'s first check; the host fixture's tree owner would also fail the later file check)
-        let old_key = PageKey { gpu: GPU, va_space: key, page: PAGE };
+        let old_key = PageKey {
+            gpu: GPU,
+            va_space: key,
+            page: PAGE,
+        };
         // SAFETY: test only, as above.
-        assert_eq!(unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&old_key) }, None);
+        assert_eq!(
+            unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&old_key) },
+            None
+        );
         // the old completion: a writable page at another address than the successor mapped
-        let res = unsafe { nv_rs_uvm_hmm_resolved(GPU, key, PAGE, true, 0x1357_9000, false, true, false, ptr::null_mut()) };
+        let res = unsafe {
+            nv_rs_uvm_hmm_resolved(
+                GPU,
+                key,
+                PAGE,
+                true,
+                0x1357_9000,
+                false,
+                true,
+                false,
+                ptr::null_mut(),
+            )
+        };
         assert_eq!(res, HMM_NOT_MAPPED);
-        fake_vid_mem::with(|fake| assert!(fake.words == before, "the successor's tables must be unchanged"));
+        fake_vid_mem::with(|fake| {
+            assert!(
+                fake.words == before,
+                "the successor's tables must be unchanged"
+            )
+        });
         unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
         trees.clear_and_free();
         unsafe { with_rmapi_lock(|| old.destroy(&mut pools)) };
@@ -11456,7 +11772,15 @@ mod tests {
         assert!(!unsafe { with_rmapi_lock(|| tree.write64(0, 0, 0)) });
         // A table from the new allocator moves the tree's area on; the root stays refused without the lock too.
         let mapped = unsafe {
-            with_rmapi_lock(|| tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            with_rmapi_lock(|| {
+                tree.map_page_4k(
+                    0x2_0000_0000,
+                    0x1234_5000,
+                    false,
+                    Protection::ReadWriteAtomic,
+                    false,
+                )
+            })
         };
         assert!(!mapped && tree.vid.is_some_and(|area| area.generation == 2));
         assert!(!tree.write64(0, 0, 0));
@@ -11477,7 +11801,10 @@ mod tests {
         assert_eq!(vid, [true, false, false, false, false]);
         let (i3, ..) = tree.indices(VA);
         let child = tree.pages.as_slice()[tree.find_child(0, i3).unwrap()];
-        assert_eq!(pde_of(&tree, 0, usize::from(i3)), mmu_v2::make_single_pde(child.phys, false));
+        assert_eq!(
+            pde_of(&tree, 0, usize::from(i3)),
+            mmu_v2::make_single_pde(child.phys, false)
+        );
         assert_ne!(read_pte(&tree, VA), 0);
         // `vm_ops->close`
         tree.unmap_range(VA, PAGE_4K);
@@ -11528,7 +11855,9 @@ mod tests {
         assert!(!tree.write64(9, 0, 1));
         fake_vid_mem::with(|fake| fake.fail_writes = true);
         let map = |tree: &mut SysmemPageTree| unsafe {
-            with_rmapi_lock(|| tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false))
+            with_rmapi_lock(|| {
+                tree.map_page_4k(VA, 0x1234_5000, false, Protection::ReadWriteAtomic, false)
+            })
         };
         assert!(!map(&mut tree));
         assert!(PT_WRITE_FAILURES.load(core::sync::atomic::Ordering::Relaxed) >= failures + 3);
@@ -11539,7 +11868,10 @@ mod tests {
         let (i3, ..) = tree.indices(VA);
         let child = tree.find_child(0, i3).unwrap();
         let child_phys = tree.pages.as_slice()[child].phys;
-        assert_eq!(pde_of(&tree, 0, usize::from(i3)), mmu_v2::make_single_pde(child_phys, true));
+        assert_eq!(
+            pde_of(&tree, 0, usize::from(i3)),
+            mmu_v2::make_single_pde(child_phys, true)
+        );
         // Every table is there and in video memory: only the PTE write is left to fail.
         assert!(tree.pages.iter().all(PtPage::vid));
         fake_vid_mem::with(|fake| fake.fail_writes = true);
@@ -11569,7 +11901,16 @@ mod tests {
             let mut card = CardInfo::decode(&[0; CardInfo::SIZE]).unwrap();
             card.gpu_id = GPU;
             let facts = Some(GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0));
-            node.gpus.add(Gpu { card, extra: 0, excluded: false, attached: None, facts, opens: 0 }).unwrap();
+            node.gpus
+                .add(Gpu {
+                    card,
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts,
+                    opens: 0,
+                })
+                .unwrap();
             node.gpus.open(0).unwrap();
             let mut bound = Bound {
                 classes: &mut node.classes,
@@ -11578,18 +11919,41 @@ mod tests {
                 engine: &mut NoEngine,
                 nested: &mut [],
             };
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
-            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let caller = Caller {
+                owner: 1,
+                pid: 0,
+                admin: true,
+                gpu_access: 1,
+                pinned: false,
+            };
+            let scope = Scope {
+                caller: &caller,
+                owner_of: &|_| Some(1),
+                isolation_of: &|_| Some(1),
+                internal: &|_, _| None,
+            };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
-                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                let object = ObjectRef {
+                    client,
+                    handle,
+                    parent,
+                    class,
+                    internal_class: class,
+                };
                 let resource = nv_rs_core::resources::lookup(class).unwrap();
-                assert_eq!(bound.construct(&object, resource, params, &scope), status::OK);
+                assert_eq!(
+                    bound.construct(&object, resource, params, &scope),
+                    status::OK
+                );
             };
             construct(client, dev, 0x80, &mut [0; 0x38]);
             let mut params = [0; 0x38];
             params[4..8].copy_from_slice(&FLAG_EXTERNALLY_OWNED.to_le_bytes());
             construct(dev, vas, 0x90f1, &mut params);
-            assert_eq!(node.classes.dup_space(client, vas, client, alias), status::OK);
+            assert_eq!(
+                node.classes.dup_space(client, vas, client, alias),
+                status::OK
+            );
             node.classes.space_id_of(client, vas)
         };
         assert_ne!(space_id, 0);
@@ -11599,20 +11963,32 @@ mod tests {
         let mut tree = tree_with_root(GPU);
         tree.rm_space_id = space_id;
         assert!(tree.root_vid());
-        let root = PageDir { address: tree.root_phys, entries: 512, sysmem: false };
+        let root = PageDir {
+            address: tree.root_phys,
+            entries: 512,
+            sysmem: false,
+        };
         let set = |dir| unsafe { (*rm.node).classes.set_page_directory(client, alias, dir) };
         assert_eq!(set(Some(root)), status::OK);
 
         unsafe {
-            with_rmapi_lock(|| tree.finish_va_space_removal(status::OK, &mut pools, rm_root_in_use, |_, _| Ok(())))
+            with_rmapi_lock(|| {
+                tree.finish_va_space_removal(status::OK, &mut pools, rm_root_in_use, |_, _| Ok(()))
+            })
         };
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         let retry = |tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable| unsafe {
             with_rmapi_lock(|| {
-                tree.retry_failed_removal(pools, |_| unreachable!(), |_| unreachable!(), rm_root_in_use, |gpu, address| {
-                    assert_eq!((gpu, address), (GPU, root.address));
-                    Ok(())
-                })
+                tree.retry_failed_removal(
+                    pools,
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                    rm_root_in_use,
+                    |gpu, address| {
+                        assert_eq!((gpu, address), (GPU, root.address));
+                        Ok(())
+                    },
+                )
             })
         };
         assert_eq!(retry(&mut tree, &mut pools), Err(status::BUSY_RETRY));
@@ -11643,7 +12019,13 @@ mod tests {
         }
         fake_vid_mem::with(|fake| assert_eq!(fake.frees, [fake_vid_mem::BASE]));
         assert!(tree.vid.is_none());
-        assert!(tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+        assert!(tree.map_page_4k(
+            0x2_0000_0000,
+            0x1234_5000,
+            false,
+            Protection::ReadWriteAtomic,
+            false
+        ));
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 
@@ -11665,10 +12047,20 @@ mod tests {
             assert!(!takes_owner_mappings(&trees[0], 1));
             assert!(takes_owner_mappings(&trees[1], 1));
             // A request for the lost tree itself still fails.
-            assert!(!trees[0].map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+            assert!(!trees[0].map_page_4k(
+                0x2_0000_0000,
+                0x1234_5000,
+                false,
+                Protection::ReadWriteAtomic,
+                false
+            ));
             // The GPU ends once more: a range made in between was never mapped in the lost tree, and a table that the
             // tree got in between is lost too.
-            let between = ManagedRange { owner: 1, vid_losses: vid_losses(), ..ManagedRange::empty() };
+            let between = ManagedRange {
+                owner: 1,
+                vid_losses: vid_losses(),
+                ..ManagedRange::empty()
+            };
             trees[0].vid = area;
             // SAFETY: as above.
             unsafe { with_rmapi_lock(|| lose_vid_area(&mut trees, GPU)) };
@@ -11700,7 +12092,13 @@ mod tests {
     }
 
     fn pte_2m(phys: u64) -> u64 {
-        mmu_v2::make_pte_4k_kind(phys, false, Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH)
+        mmu_v2::make_pte_4k_kind(
+            phys,
+            false,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v2::PTE_KIND_PITCH,
+        )
     }
 
     /// Word `index` of table `table`. Video-memory tables are read from [`fake_vid_mem`], not through `read64`.
@@ -11717,10 +12115,16 @@ mod tests {
     /// A video-memory tree whose PDE0 holds a valid 2 MiB PTE at `va` (2 MiB aligned).
     fn tree_with_vid_2m(gpu: u32, va: u64, pte: u64) -> (SysmemPageTree, SemaphorePoolTable) {
         let mut tree = tree_with_root(gpu);
-        assert_eq!(unsafe { with_rmapi_lock(|| tree.write_pte_2m(va, pte)) }, HugeMapResult::Mapped);
+        assert_eq!(
+            unsafe { with_rmapi_lock(|| tree.write_pte_2m(va, pte)) },
+            HugeMapResult::Mapped
+        );
         let p0 = tree.find_dir0(va).unwrap();
         let page = tree.pages.as_slice()[p0];
-        assert!(page.vid() && page.cpu.is_null(), "PDE0 is not a video-memory table");
+        assert!(
+            page.vid() && page.cpu.is_null(),
+            "PDE0 is not a video-memory table"
+        );
         let slot = tree.indices(va).3;
         assert_eq!(fake_vid_mem::rd64(page.phys + u64::from(slot) * 16), pte);
         (tree, SemaphorePoolTable::new())
@@ -11749,9 +12153,15 @@ mod tests {
             })
         };
         assert_eq!(result, Write4k::Split);
-        let table = tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).unwrap();
+        let table = tree
+            .find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3)
+            .unwrap();
         for i in 0..512u16 {
-            let want = if i == 7 { new_pte } else { mmu_v2::split_2m_pte(pte, usize::from(i)) };
+            let want = if i == 7 {
+                new_pte
+            } else {
+                mmu_v2::split_2m_pte(pte, usize::from(i))
+            };
             assert_eq!(table_word(&tree, table, i), want, "page {i}");
         }
         unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
@@ -11777,7 +12187,9 @@ mod tests {
             })
         };
         assert_eq!(unmapped, pde0_split::Unmap4k::Recorded);
-        assert!(tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).is_none());
+        assert!(tree
+            .find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3)
+            .is_none());
         let new_pte = pte_2m(0x99_0000);
         let result = unsafe {
             with_rmapi_lock(|| {
@@ -11790,7 +12202,9 @@ mod tests {
             })
         };
         assert_eq!(result, Write4k::Split);
-        let table = tree.find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3).unwrap();
+        let table = tree
+            .find_child(tree.find_dir0(VA).unwrap(), tree.indices(VA).3)
+            .unwrap();
         for i in 0..512u16 {
             let want = match i {
                 3 => new_pte,
@@ -11848,7 +12262,10 @@ mod tests {
             for good_reads in 0..2 {
                 fake_vid_mem::with(|fake| fake.fail_reads_from = Some(fake.reads + good_reads));
                 assert!(good_reads != 0 || !tree.unmap_page_4k(VA));
-                assert!(!tree.unmap_range(VA + 3 * PAGE_4K, 5 * PAGE_4K), "{good_reads}");
+                assert!(
+                    !tree.unmap_range(VA + 3 * PAGE_4K, 5 * PAGE_4K),
+                    "{good_reads}"
+                );
                 fake_vid_mem::with(|fake| fake.fail_reads_from = Some(fake.reads + good_reads));
                 assert!(!tree.unmap_range(VA + PAGE_64K, PAGE_64K), "{good_reads}");
                 fake_vid_mem::with(|fake| fake.fail_reads_from = None);
@@ -11879,13 +12296,26 @@ mod tests {
             fail_batch_after(2, landed);
             let mapped = locked(|| {
                 tree.map_4k_pages_batched(va + PAGE_4K, PAGES, |i| {
-                    mmu_v2::make_pte_4k_kind(0x1234_5000 + i * PAGE_4K, false, Protection::ReadWrite, true, 0)
+                    mmu_v2::make_pte_4k_kind(
+                        0x1234_5000 + i * PAGE_4K,
+                        false,
+                        Protection::ReadWrite,
+                        true,
+                        0,
+                    )
                 })
             });
             assert_eq!(mapped, Err(PAGES));
             fake_vid_mem::with(|fake| fake.fail_batch_write_len = None);
-            let table = tree.pages.as_slice()[tables..].iter().rfind(|page| page.level == 4).unwrap().phys;
-            assert!((0..512).all(|i| fake_vid_mem::rd64(table + i * 8) == 0), "{landed}");
+            let table = tree.pages.as_slice()[tables..]
+                .iter()
+                .rfind(|page| page.level == 4)
+                .unwrap()
+                .phys;
+            assert!(
+                (0..512).all(|i| fake_vid_mem::rd64(table + i * 8) == 0),
+                "{landed}"
+            );
             assert!(locked(|| tree.unmap_range(va + PAGE_4K, PAGES * PAGE_4K)));
         }
         locked(|| tree.destroy(&mut pools));
@@ -11938,13 +12368,25 @@ mod tests {
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
             assert_eq!(kept.cpu_pages, pages);
             // Waiting for a held tree is no flush work: the global flag stays clear.
-            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
+            assert!(
+                !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire),
+                "{hold:?}"
+            );
             let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
             let kept = ranges.as_slice()[slot];
-            assert!(kept.pending_free && kept.unmap_pending, "{hold:?} after the drain");
+            assert!(
+                kept.pending_free && kept.unmap_pending,
+                "{hold:?} after the drain"
+            );
             assert_eq!(kept.cpu_pages, pages);
-            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
-            assert!(TLB_FLUSHES.with(|f| f.borrow().is_empty()), "{hold:?}: no flush for a held range");
+            assert!(
+                !TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire),
+                "{hold:?}"
+            );
+            assert!(
+                TLB_FLUSHES.with(|f| f.borrow().is_empty()),
+                "{hold:?}: no flush for a held range"
+            );
             // A confirmed stop lifts the hold: the next drain unmaps and frees as before.
             trees.as_mut_slice()[0].hold = TreeHold::Normal;
             let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
@@ -11971,7 +12413,14 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             assert!(trees.push(tree).is_some());
         }
-        let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
+        let flushed = || {
+            TLB_FLUSHES.with(|f| {
+                f.borrow()
+                    .iter()
+                    .map(|&(gpu, _)| gpu)
+                    .collect::<std::vec::Vec<_>>()
+            })
+        };
         // The healthy tree's flush is confirmed right away: no flush work is left.
         let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
         free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
@@ -11990,7 +12439,10 @@ mod tests {
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
         assert_eq!(flushed(), [4]);
-        assert!(ranges.as_slice()[second].pending_free, "still held for GPU 3");
+        assert!(
+            ranges.as_slice()[second].pending_free,
+            "still held for GPU 3"
+        );
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
         release_real_flush_fixture();
     }
@@ -12027,10 +12479,17 @@ mod tests {
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
         let range = ranges.as_slice()[slot];
         assert!(!range.unheld_unmap_pending);
-        assert!(range.pending_free && range.unmap_pending, "still held for GPU 3");
+        assert!(
+            range.pending_free && range.unmap_pending,
+            "still held for GPU 3"
+        );
         assert_eq!(range.cpu_pages, pages);
         assert_eq!(
-            TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>()),
+            TLB_FLUSHES.with(|f| f
+                .borrow()
+                .iter()
+                .map(|&(gpu, _)| gpu)
+                .collect::<std::vec::Vec<_>>()),
             [4]
         );
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
@@ -12061,7 +12520,10 @@ mod tests {
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
         let range = ranges.as_slice()[slot];
-        assert!(range.pending_free && !range.unmap_pending, "unmapped, flush still owed");
+        assert!(
+            range.pending_free && !range.unmap_pending,
+            "unmapped, flush still owed"
+        );
         assert!(!range.unheld_unmap_pending);
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         release_real_flush_fixture();
@@ -12094,7 +12556,9 @@ mod tests {
         tree.hold = hold;
         assert_eq!(tree.alloc_page(0), Some(0));
         // SAFETY: the tests run on one thread, and no caller holds a reference to `PAGE_TREES`.
-        unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree).unwrap()
+        unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }
+            .push(tree)
+            .unwrap()
     }
 
     /// A managed page of `owner` that munmap has just torn down; returns its slot.
@@ -12134,7 +12598,11 @@ mod tests {
 
     /// The GPUs flushed since the last call.
     fn taken_flushes() -> std::vec::Vec<u32> {
-        TLB_FLUSHES.with(|f| f.take()).into_iter().map(|(gpu, _)| gpu).collect()
+        TLB_FLUSHES
+            .with(|f| f.take())
+            .into_iter()
+            .map(|(gpu, _)| gpu)
+            .collect()
     }
 
     fn drains_scheduled() -> u32 {
@@ -12157,7 +12625,9 @@ mod tests {
             tree.owner = OWNER;
             assert!(tree.vid.is_some());
             // SAFETY: single-threaded test; the reference ends with this statement.
-            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree).unwrap()
+            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }
+                .push(tree)
+                .unwrap()
         };
         let lose = |gpu: u32| {
             // SAFETY: as above.
@@ -12175,7 +12645,12 @@ mod tests {
         };
         let range_at = |base: u64| {
             // SAFETY: as above, for `MANAGED_RANGES`.
-            push_managed_page(unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }, OWNER, base).0
+            push_managed_page(
+                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) },
+                OWNER,
+                base,
+            )
+            .0
         };
         for later_first in [true, false] {
             let (a, b) = (push_with_tables(3), push_with_tables(4));
@@ -12193,7 +12668,11 @@ mod tests {
             assert_eq!(pending(), [true, true, false]);
             if later_first {
                 retire(b);
-                assert_eq!(pending(), [true, false, false], "the first loss does not hold it");
+                assert_eq!(
+                    pending(),
+                    [true, false, false],
+                    "the first loss does not hold it"
+                );
                 retire(a);
             } else {
                 retire(a);
@@ -12252,7 +12731,8 @@ mod tests {
             push_tree_with_2m_pte(&page_trees, 3, OWNER, BASE);
             let healthy = push_tree(OWNER, 4, TreeHold::Normal);
             // SAFETY: the test holds `PageTreesTestGuard`; each reference ends with its use.
-            let tree = || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[healthy] };
+            let tree =
+                || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[healthy] };
             assert!(tree().map_page_4k(BASE, PAGE_2M, false, Protection::ReadWrite, true));
             if held {
                 push_tree(OWNER, 5, TreeHold::Unstopped);
@@ -12263,7 +12743,8 @@ mod tests {
             } else {
                 let slot = push_page_to_unmap(OWNER, BASE);
                 // SAFETY: as above, for `MANAGED_RANGES`; munmap leaves this for a held range too.
-                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[slot].unheld_unmap_pending = true;
+                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[slot]
+                    .unheld_unmap_pending = true;
                 drain_deferred_tlb_and_frees(true);
                 slot
             };
@@ -12272,7 +12753,10 @@ mod tests {
             for _ in 0..3 {
                 drain_deferred_tlb_and_frees(true);
                 assert_eq!(taken_flushes(), [3], "{case:?}");
-                assert!(managed_range(slot).unheld_unmap_pending && flush_flag(), "{case:?}");
+                assert!(
+                    managed_range(slot).unheld_unmap_pending && flush_flag(),
+                    "{case:?}"
+                );
             }
 
             drop(failing);
@@ -12282,13 +12766,19 @@ mod tests {
             }
             assert_eq!(taken_flushes(), [3], "{case:?}");
             assert_eq!(managed_range(slot).pending_free, held, "{case:?}");
-            assert!(!managed_range(slot).unheld_unmap_pending && !flush_flag(), "{case:?}");
+            assert!(
+                !managed_range(slot).unheld_unmap_pending && !flush_flag(),
+                "{case:?}"
+            );
             if held {
                 // The hold ends: only the third GPU still has the range.
                 KernelUvmBackend::default().destroy_gpu_va_space(5).unwrap();
                 drain_deferred_tlb_and_frees(true);
                 assert_eq!(taken_flushes(), [5], "{case:?}");
-                assert!(!managed_range(slot).pending_free && !flush_flag(), "{case:?}");
+                assert!(
+                    !managed_range(slot).pending_free && !flush_flag(),
+                    "{case:?}"
+                );
             }
             release_real_flush_fixture();
         }
@@ -12346,9 +12836,13 @@ mod tests {
             push_tree(A, 3, TreeHold::Normal);
             let held = push_tree(B, 4, TreeHold::Unstopped);
             // SAFETY: single-threaded test; the reference ends with each use.
-            let held_tree = || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[held] };
+            let held_tree =
+                || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[held] };
             if removal_fails {
-                assert_eq!(held_tree().write_pte_2m(0x3_0000_0000, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+                assert_eq!(
+                    held_tree().write_pte_2m(0x3_0000_0000, pte_2m(0x4000_0000)),
+                    HugeMapResult::Mapped
+                );
             }
             TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
             let stuck = push_unmapped_page(A, 0x2_0000_0000);
@@ -12368,7 +12862,11 @@ mod tests {
                 passes
             };
             assert_eq!(give_up(), MANAGED_FLUSH_WORKER_TRIES);
-            assert!(managed_range(stuck).pending_free && managed_range(waiting).pending_free && flush_flag());
+            assert!(
+                managed_range(stuck).pending_free
+                    && managed_range(waiting).pending_free
+                    && flush_flag()
+            );
 
             held_tree().hold = TreeHold::Normal;
             let scheduled = drains_scheduled();
@@ -12379,7 +12877,11 @@ mod tests {
             }
             assert!(managed_range(waiting).pending_free);
             assert_eq!(managed_range(waiting).unmap_pending, removal_fails);
-            assert_eq!(drains_scheduled(), scheduled + 1, "removed {removed}, removal fails {removal_fails}");
+            assert_eq!(
+                drains_scheduled(),
+                scheduled + 1,
+                "removed {removed}, removal fails {removal_fails}"
+            );
             assert!(managed_flush_worker_retry());
 
             TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -12410,7 +12912,8 @@ mod tests {
         hold_tree(4, TreeHold::Unstopped);
         let waiting = push_page_to_unmap(OWNER, BASE);
         // SAFETY: the test holds `PageTreesTestGuard`; the reference ends with this statement.
-        unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[waiting].unheld_unmap_pending = true;
+        unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[waiting]
+            .unheld_unmap_pending = true;
         {
             let _split = TlbInvalidateGuard::fails();
             drain_deferred_tlb_and_frees(true);
@@ -12454,10 +12957,16 @@ mod tests {
                     return retries;
                 }
                 retries += 1;
-                assert!(retries < 3 * MANAGED_FLUSH_WORKER_TRIES, "the worker does not give up");
+                assert!(
+                    retries < 3 * MANAGED_FLUSH_WORKER_TRIES,
+                    "the worker does not give up"
+                );
             }
         };
-        for (gpus, failing) in [(&[3, 4][..], [Some(3), Some(4)]), (&[3][..], [Some(3), None])] {
+        for (gpus, failing) in [
+            (&[3, 4][..], [Some(3), Some(4)]),
+            (&[3][..], [Some(3), None]),
+        ] {
             let woken = gpus.len() as u32;
             for &gpu in gpus {
                 push_tree_with_2m_pte(&page_trees, gpu, OWNER, BASE);
@@ -12512,7 +13021,8 @@ mod tests {
             let slot = if failed_before {
                 let slot = push_page_to_unmap(OWNER, VA);
                 // SAFETY: as above, for `MANAGED_RANGES`.
-                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[slot].unheld_unmap_pending = true;
+                unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice()[slot]
+                    .unheld_unmap_pending = true;
                 slot
             } else {
                 push_unmapped_page(OWNER, VA)
@@ -12525,7 +13035,10 @@ mod tests {
             assert_eq!(trees()[held[0]].hold, TreeHold::PendingUnset);
             for flush_ok in [false, true] {
                 TLB_FLUSH_OK.with(|ok| ok.set(flush_ok));
-                assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, false), "3 is unregistered, 4 is held");
+                assert!(
+                    !drain_deferred_tlb_needs_escalation(OWNER, 0, false),
+                    "3 is unregistered, 4 is held"
+                );
                 assert_eq!((mapped(), taken_flushes()), ([false, true], std::vec![3]));
                 assert!(managed_range(slot).pending_free && flush_flag() != flush_ok);
             }
@@ -12537,7 +13050,10 @@ mod tests {
             assert_eq!(trees()[held[1]].hold, TreeHold::PendingUnset);
             drain_deferred_tlb_and_frees(true);
             assert_eq!((mapped(), taken_flushes()), ([false, false], std::vec![4]));
-            assert!(!managed_range(slot).pending_free && !flush_flag(), "failed_before {failed_before}");
+            assert!(
+                !managed_range(slot).pending_free && !flush_flag(),
+                "failed_before {failed_before}"
+            );
             release_real_flush_fixture();
         }
     }
@@ -12602,7 +13118,10 @@ mod tests {
             TLB_FLUSH_OK.with(|ok| ok.set(true));
             assert!(!drain_deferred_tlb_needs_escalation(OWNER, 0, true));
             assert_eq!(taken_flushes(), [3, 4]);
-            assert!(managed_range(slot).pending_free && !flush_flag(), "waits for the hold");
+            assert!(
+                managed_range(slot).pending_free && !flush_flag(),
+                "waits for the hold"
+            );
             release_real_flush_fixture();
         }
     }
@@ -12716,7 +13235,9 @@ mod tests {
     impl MmAssociation {
         fn new(profile: Option<usize>) -> Self {
             nv_rs_core::profile::select(profile);
-            nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
+            nv_rs_uvm_set_module_config(
+                ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM,
+            );
             Self
         }
     }
@@ -12768,8 +13289,16 @@ mod tests {
         let _mm = MmAssociation::new(Some(0));
         for flush_ok in [true, false] {
             let (va_space, mm_file) = (alloc_uvm_file(), alloc_uvm_file());
-            let initialize =
-                || file_ioctl(&va_space, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false);
+            let initialize = || {
+                file_ioctl(
+                    &va_space,
+                    ioctl::UVM_INITIALIZE,
+                    [0; 0x10],
+                    8,
+                    ptr::null_mut(),
+                    false,
+                )
+            };
             assert_eq!(initialize(), (0, 0));
             // SAFETY: the files are initialized, and nothing else uses them in this test.
             assert!(unsafe { nv_rs_uvm_file_mm_enabled(va_space.0) });
@@ -12780,8 +13309,14 @@ mod tests {
             let bind = |rm_lock_held| {
                 let mut block = [0; 8];
                 nv_rs_core::le::idx::put_u32(&mut block, 4, UNSET);
-                let result =
-                    file_ioctl(&mm_file, ioctl::UVM_MM_INITIALIZE, block, 4, va_space.0, rm_lock_held);
+                let result = file_ioctl(
+                    &mm_file,
+                    ioctl::UVM_MM_INITIALIZE,
+                    block,
+                    4,
+                    va_space.0,
+                    rm_lock_held,
+                );
                 // SAFETY: as above.
                 (result, unsafe { nv_rs_uvm_file_is_mm(mm_file.0) })
             };
@@ -12817,7 +13352,14 @@ mod tests {
         let (busy, other) = (alloc_uvm_file(), alloc_uvm_file());
         for file in [&busy, &other] {
             assert_eq!(
-                file_ioctl(file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), true),
+                file_ioctl(
+                    file,
+                    ioctl::UVM_INITIALIZE,
+                    [0; 0x10],
+                    8,
+                    ptr::null_mut(),
+                    true
+                ),
                 (0, 0)
             );
         }
@@ -12828,9 +13370,18 @@ mod tests {
         let call = |file: &FreeUvmFile, route: &ioctl::Route, rm_lock_held| {
             let mut block = std::vec![0u8; route.size];
             nv_rs_core::le::idx::put_u32(&mut block, route.status, UNSET);
-            file_ioctl(file, route.command, block, route.status, ptr::null_mut(), rm_lock_held)
+            file_ioctl(
+                file,
+                route.command,
+                block,
+                route.status,
+                ptr::null_mut(),
+                rm_lock_held,
+            )
         };
-        let tools = ioctl::TOOLS_NODE_COMMANDS.iter().filter_map(|&command| ioctl::route_of(command));
+        let tools = ioctl::TOOLS_NODE_COMMANDS
+            .iter()
+            .filter_map(|&command| ioctl::route_of(command));
         for route in ioctl::ROUTES.iter().chain(tools) {
             assert_eq!(call(&busy, route, false), (1, UNSET), "{}", route.name);
             let (rc, answer) = call(&busy, route, true);
@@ -12859,7 +13410,10 @@ mod tests {
         if first.0 != 1 {
             return (first, false);
         }
-        (file_ioctl(file, command, block, 0x10, ptr::null_mut(), true), true)
+        (
+            file_ioctl(file, command, block, 0x10, ptr::null_mut(), true),
+            true,
+        )
     }
 
     /// SD-92 for one range: with the flush failing, neither pass creates or validates it, but the program can
@@ -12874,7 +13428,14 @@ mod tests {
         let ok = |second_pass| ((0, status::OK.0), second_pass);
         let refused = ((0, OWED_FLUSH_REFUSAL.0), true);
         assert_eq!(
-            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
+            file_ioctl(
+                &file,
+                ioctl::UVM_INITIALIZE,
+                [0; 0x10],
+                8,
+                ptr::null_mut(),
+                false
+            ),
             (0, 0)
         );
         // the first one takes the RM node lock to allocate the table
@@ -12912,20 +13473,34 @@ mod tests {
         let file = alloc_uvm_file();
         let owner = file.0 as usize;
         assert_eq!(
-            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), true),
+            file_ioctl(
+                &file,
+                ioctl::UVM_INITIALIZE,
+                [0; 0x10],
+                8,
+                ptr::null_mut(),
+                true
+            ),
             (0, 0)
         );
         // Made here, so that the calls below need no RM node lock for its table.
-        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE).0, (0, status::OK.0));
+        assert_eq!(
+            range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE).0,
+            (0, status::OK.0)
+        );
         let failing = push_tree(owner, 3, TreeHold::Normal);
         push_tree(owner, 4, TreeHold::Normal);
         TLB_FLUSH_FAIL_GPU.with(|gpu| gpu.set(Some(3)));
         for removal_fails in [false, true] {
             // SAFETY: single-threaded test; the reference ends with each use.
-            let tree = || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[failing] };
+            let tree =
+                || unsafe { &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[failing] };
             tree().hold = TreeHold::Normal;
             if removal_fails {
-                assert_eq!(tree().write_pte_2m(0x2_0000_0000, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+                assert_eq!(
+                    tree().write_pte_2m(0x2_0000_0000, pte_2m(0x4000_0000)),
+                    HugeMapResult::Mapped
+                );
             }
             let split = TlbInvalidateGuard::fails();
             let slot = push_unmapped_page(owner, 0x2_0000_0000);
@@ -12934,7 +13509,14 @@ mod tests {
                 let route = ioctl::route_of(ioctl::UVM_REGISTER_GPU_VASPACE).unwrap();
                 let pass = |rm_lock_held| {
                     let block = std::vec![0u8; route.size];
-                    file_ioctl(&file, route.command, block, route.status, ptr::null_mut(), rm_lock_held)
+                    file_ioctl(
+                        &file,
+                        route.command,
+                        block,
+                        route.status,
+                        ptr::null_mut(),
+                        rm_lock_held,
+                    )
                 };
                 [pass(false), pass(true)]
             };
@@ -12948,8 +13530,14 @@ mod tests {
             assert!(tree().removal_pending());
             for _ in 0..2 {
                 assert_eq!(register()[1], (0, status::INVALID_DEVICE.0));
-                assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ((0, status::OK.0), false));
-                assert!(managed_range(slot).pending_free && flush_flag(), "the pages wait for the flush");
+                assert_eq!(
+                    range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE),
+                    ((0, status::OK.0), false)
+                );
+                assert!(
+                    managed_range(slot).pending_free && flush_flag(),
+                    "the pages wait for the flush"
+                );
                 assert_eq!(managed_range(slot).unmap_pending, removal_fails);
             }
 
@@ -12977,11 +13565,21 @@ mod tests {
         let ioctl = |command| range_ioctl(&file, command);
         let ok = ((0, status::OK.0), false);
         assert_eq!(
-            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
+            file_ioctl(
+                &file,
+                ioctl::UVM_INITIALIZE,
+                [0; 0x10],
+                8,
+                ptr::null_mut(),
+                false
+            ),
             (0, 0)
         );
         // the first one takes the RM node lock to allocate the table
-        assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ((0, status::OK.0), true));
+        assert_eq!(
+            ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE),
+            ((0, status::OK.0), true)
+        );
         assert_eq!(ioctl(ioctl::UVM_FREE).0, ok.0);
         push_tree(file.0 as usize, 3, TreeHold::Normal);
 
@@ -12993,11 +13591,18 @@ mod tests {
                 ((0, nv_rs_core::rmapi::status::TIMEOUT.0), false)
             );
             let (missing, second_pass) = ioctl(ioctl::UVM_VALIDATE_VA_RANGE);
-            assert!(missing.0 == 0 && missing.1 != status::OK.0 && !second_pass, "{missing:x?}");
+            assert!(
+                missing.0 == 0 && missing.1 != status::OK.0 && !second_pass,
+                "{missing:x?}"
+            );
         }
         nv_rs_test_fail_uvm_hmm_range_taken(false);
         assert_eq!(ioctl(ioctl::UVM_CREATE_EXTERNAL_RANGE), ok);
-        assert_eq!(nv_rs_test_uvm_hmm_ranges_taken(), asked + 3, "one tree, asked once per call");
+        assert_eq!(
+            nv_rs_test_uvm_hmm_ranges_taken(),
+            asked + 3,
+            "one tree, asked once per call"
+        );
         assert_eq!(ioctl(ioctl::UVM_VALIDATE_VA_RANGE), ok);
     }
 
@@ -13031,7 +13636,14 @@ mod tests {
         let file = alloc_uvm_file();
         let owner = file.0 as usize;
         assert_eq!(
-            file_ioctl(&file, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), false),
+            file_ioctl(
+                &file,
+                ioctl::UVM_INITIALIZE,
+                [0; 0x10],
+                8,
+                ptr::null_mut(),
+                false
+            ),
             (0, 0)
         );
         // SAFETY: single-threaded test, which stands in for the holder of both locks; each reference ends with
@@ -13041,19 +13653,31 @@ mod tests {
                 for gpu in [LOST_GPU, GPU] {
                     let tree = push_tree(owner, gpu, TreeHold::Normal);
                     let tree = &mut (&mut *ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[tree];
-                    assert!(tree.map_page_4k(0x2_0000_0000, 0x1234_5000, false, Protection::ReadWriteAtomic, false));
+                    assert!(tree.map_page_4k(
+                        0x2_0000_0000,
+                        0x1234_5000,
+                        false,
+                        Protection::ReadWriteAtomic,
+                        false
+                    ));
                     // An invalidate both still owe when the video memory goes.
                     tree.tlb_flush_needed = true;
                 }
-                let (before, _) =
-                    push_managed_page(&mut *ptr::addr_of_mut!(MANAGED_RANGES), owner, 0x2_0000_0000);
+                let (before, _) = push_managed_page(
+                    &mut *ptr::addr_of_mut!(MANAGED_RANGES),
+                    owner,
+                    0x2_0000_0000,
+                );
                 nv_rs_uvm_vid_area_lost(LOST_GPU);
                 before
             })
         };
         publish_and_schedule_deferred_tlb_drain();
         // answered by the second pass: the first range of the file allocates its table under the RM node lock
-        assert_eq!(range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE), ((0, status::OK.0), true));
+        assert_eq!(
+            range_ioctl(&file, ioctl::UVM_CREATE_EXTERNAL_RANGE),
+            ((0, status::OK.0), true)
+        );
         assert_eq!(taken_flushes(), [GPU]);
 
         {
@@ -13067,7 +13691,9 @@ mod tests {
         assert!(!managed_range(since).pending_free && !managed_range(since).active);
         for _ in 0..2 {
             assert_eq!(range_ioctl(&file, ioctl::UVM_VALIDATE_VA_RANGE), ok);
-            assert!(managed_range(before).pending_free && !managed_range(before).cpu_pages.is_null());
+            assert!(
+                managed_range(before).pending_free && !managed_range(before).cpu_pages.is_null()
+            );
         }
         assert!(taken_flushes().is_empty() && !flush_flag());
 
@@ -13079,7 +13705,9 @@ mod tests {
             }
         } else {
             // The program unregisters the lost GPU VA space, and its tree goes at once.
-            KernelUvmBackend::default().destroy_gpu_va_space(u64::from(LOST_GPU)).unwrap();
+            KernelUvmBackend::default()
+                .destroy_gpu_va_space(u64::from(LOST_GPU))
+                .unwrap();
         }
         // The drain this schedules frees the range.
         assert_eq!(drains_scheduled(), scheduled + 1);
@@ -13113,14 +13741,36 @@ mod tests {
                     (*mm_file.0).latch_init_flags_mask(caller_major);
                 }
                 assert_eq!(
-                    file_ioctl(&va_space, ioctl::UVM_INITIALIZE, [0; 0x10], 8, ptr::null_mut(), rm_lock_held),
+                    file_ioctl(
+                        &va_space,
+                        ioctl::UVM_INITIALIZE,
+                        [0; 0x10],
+                        8,
+                        ptr::null_mut(),
+                        rm_lock_held
+                    ),
                     (0, 0)
                 );
                 // SAFETY: as above.
-                assert_eq!(unsafe { nv_rs_uvm_file_mm_enabled(va_space.0) }, binds, "{case:?}");
-                let status = if binds { status::OK } else { status::WARN_NOTHING_TO_DO };
                 assert_eq!(
-                    file_ioctl(&mm_file, ioctl::UVM_MM_INITIALIZE, [0; 8], 4, va_space.0, rm_lock_held),
+                    unsafe { nv_rs_uvm_file_mm_enabled(va_space.0) },
+                    binds,
+                    "{case:?}"
+                );
+                let status = if binds {
+                    status::OK
+                } else {
+                    status::WARN_NOTHING_TO_DO
+                };
+                assert_eq!(
+                    file_ioctl(
+                        &mm_file,
+                        ioctl::UVM_MM_INITIALIZE,
+                        [0; 8],
+                        4,
+                        va_space.0,
+                        rm_lock_held
+                    ),
                     (0, status.0),
                     "{case:?}"
                 );
@@ -13148,7 +13798,10 @@ mod tests {
         tree.hold = TreeHold::Kept;
         assert_eq!(tree.alloc_page(0), Some(0));
         // SAFETY: as in `push_tree`.
-        assert_eq!(unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree), Some(0));
+        assert_eq!(
+            unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.push(tree),
+            Some(0)
+        );
         // the retirement drains both tables itself, so no reference to them is held across it
         let (slot, _) = push_released_page(1, 0x2_0000_0000);
         assert!(managed_range(slot).pending_free);
@@ -13187,7 +13840,9 @@ mod tests {
         let _guard = RealFlushGuard;
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
-        let start = NEXT_CLOSED_OWNER.load(core::sync::atomic::Ordering::Relaxed).max(1);
+        let start = NEXT_CLOSED_OWNER
+            .load(core::sync::atomic::Ordering::Relaxed)
+            .max(1);
         let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
         ranges.as_mut_slice()[slot].closed_owner = start;
         let mut tree = SysmemPageTree::new();
@@ -13253,8 +13908,12 @@ mod tests {
         assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
 
         // SAFETY: as in `push_tree`; nothing below drains the tables.
-        let (trees, ranges) =
-            unsafe { (&mut *ptr::addr_of_mut!(PAGE_TREES), &mut *ptr::addr_of_mut!(MANAGED_RANGES)) };
+        let (trees, ranges) = unsafe {
+            (
+                &mut *ptr::addr_of_mut!(PAGE_TREES),
+                &mut *ptr::addr_of_mut!(MANAGED_RANGES),
+            )
+        };
         ranges.clear_and_free();
         let mut pools = SemaphorePoolTable::new();
         trees.as_mut_slice()[0].destroy(&mut pools);
@@ -13396,7 +14055,12 @@ mod tests {
             ) -> Result<NvStatus, Unavailable> {
                 Err(Unavailable("unused in test"))
             }
-            fn unmap_channel_resource(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
+            fn unmap_channel_resource(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+            ) -> Result<(), Unavailable> {
                 Ok(())
             }
             fn bind_channel(
@@ -13420,7 +14084,11 @@ mod tests {
             fn semaphore_pool_alloc(&mut self, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
                 Err(Unavailable("unused in test"))
             }
-            fn semaphore_pool_map_kernel(&mut self, _: u64, _: u8) -> Result<NvStatus, Unavailable> {
+            fn semaphore_pool_map_kernel(
+                &mut self,
+                _: u64,
+                _: u8,
+            ) -> Result<NvStatus, Unavailable> {
                 Err(Unavailable("unused in test"))
             }
             fn semaphore_pool_map_user(
@@ -13441,7 +14109,12 @@ mod tests {
             fn semaphore_pool_free(&mut self, _: u64) -> Result<NvStatus, Unavailable> {
                 Ok(status::OK)
             }
-            fn map_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<NvStatus, Unavailable> {
+            fn map_sked_reflected(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+            ) -> Result<NvStatus, Unavailable> {
                 Err(Unavailable("unused in test"))
             }
             fn unmap_sked_reflected(&mut self, _: u64, _: u64, _: u64) -> Result<(), Unavailable> {
@@ -13496,7 +14169,10 @@ mod tests {
                 },
                 Ok(0)
             );
-            assert_eq!(u32::from_le_bytes(reg_gpu[0x24..0x28].try_into().unwrap()), 0);
+            assert_eq!(
+                u32::from_le_bytes(reg_gpu[0x24..0x28].try_into().unwrap()),
+                0
+            );
 
             let mut reg_vas = [0u8; 0x20];
             reg_vas[0..16].copy_from_slice(&gpu3_uuid);
@@ -13518,7 +14194,10 @@ mod tests {
                 },
                 Ok(0)
             );
-            assert_eq!(u32::from_le_bytes(reg_vas[0x1c..0x20].try_into().unwrap()), 0);
+            assert_eq!(
+                u32::from_le_bytes(reg_vas[0x1c..0x20].try_into().unwrap()),
+                0
+            );
 
             let mut ext_blk = [0u8; 0x18];
             ext_blk[0..8].copy_from_slice(&ext_base.to_le_bytes());
@@ -14280,12 +14959,7 @@ mod tests {
         // clear `quarantine_unset_pending` so live-quarantine retry never runs on `token == 0`.
         tree.pdb_detached = false;
         tree.quarantine_unset_pending = true;
-        tree.finish_va_space_removal(
-            status::OK,
-            &mut pools,
-            |_, _, _, _| true,
-            |_, _| Ok(()),
-        );
+        tree.finish_va_space_removal(status::OK, &mut pools, |_, _, _, _| true, |_, _| Ok(()));
         assert!(!tree.quarantine_unset_pending);
         assert_eq!(tree.hold, TreeHold::PendingRootRetirement);
         assert!(retry_live_quarantine_unset(
@@ -14708,7 +15382,10 @@ mod tests {
         let (p0, i0) = tree.pde0_of(base).unwrap();
         assert!(tree.find_child(p0, i0).is_none());
         assert!(tree.find_big_child(p0, i0).is_none());
-        assert_eq!(tree.pde0_low(p0, i0).unwrap(), expected_sysmem_pte(phys_2m, v3));
+        assert_eq!(
+            tree.pde0_low(p0, i0).unwrap(),
+            expected_sysmem_pte(phys_2m, v3)
+        );
 
         // 1b. Partial 4 KiB unmap inside a 2 MiB PTE splits into 512 x 4K PTEs and preserves siblings.
         assert!(unmap_external_range(&mut tree, base + 5 * PAGE_4K, PAGE_4K));
@@ -14847,7 +15524,10 @@ mod tests {
             tree.read64(p0_2, u32::from(i0_2) * 16 + 8).unwrap(),
             tree.pde(tree.pages.as_slice()[sp].phys, false)
         );
-        assert_eq!(tree.read64(bp, 0).unwrap(), expected_sysmem_pte(phys_64k, v3));
+        assert_eq!(
+            tree.read64(bp, 0).unwrap(),
+            expected_sysmem_pte(phys_64k, v3)
+        );
         assert_eq!(tree.read64(bp, 8).unwrap(), 0);
         assert!(tree.small_chunk_empty(sp, 0));
         assert_eq!(
@@ -15138,7 +15818,10 @@ mod tests {
             let (p0, i0) = tree.pde0_of(base).unwrap();
             let sp = tree.find_child(p0, i0).unwrap();
             assert_eq!(tree.pde0_low(p0, i0).unwrap(), 0);
-            assert_eq!(tree.read64(sp, 0).unwrap(), expected_sysmem_pte(phys_2m, false));
+            assert_eq!(
+                tree.read64(sp, 0).unwrap(),
+                expected_sysmem_pte(phys_2m, false)
+            );
             assert_eq!(
                 tree.read64(sp, 8).unwrap(),
                 expected_sysmem_pte(phys_2m + PAGE_4K, false)
@@ -15462,10 +16145,7 @@ mod tests {
         }
         assert_eq!(
             *observed.borrow(),
-            vec![
-                (mmu_v2::unmapped_pte_64k(v3), 0),
-                (expected_64k, 0),
-            ]
+            vec![(mmu_v2::unmapped_pte_64k(v3), 0), (expected_64k, 0),]
         );
         assert_eq!(tree.read64(bp, 0).unwrap(), expected_64k);
         assert!(tree.small_chunk_empty(sp, 0));
@@ -15611,7 +16291,11 @@ mod tests {
             assert!(tree.tlb_rollback_pending);
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert!(tree.find_child(p0, i0).is_some());
-            assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
+            assert_eq!(
+                tree.read64(tree.find_big_child(p0, i0).unwrap(), 0)
+                    .unwrap(),
+                expected_64k
+            );
         }
 
         // 2. With the 4 KiB small table already present, unmap_external_checked on a partial 4 KiB
@@ -15631,7 +16315,11 @@ mod tests {
         {
             let tree = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = tree.pde0_of(base).unwrap();
-            assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
+            assert_eq!(
+                tree.read64(tree.find_big_child(p0, i0).unwrap(), 0)
+                    .unwrap(),
+                expected_64k
+            );
         }
 
         // 3. All of the 64 KiB: the PTE goes, and an invalidate that then does not complete stays owed.
@@ -15647,7 +16335,11 @@ mod tests {
             let tree = find_tree_mut(TOKEN).unwrap();
             assert!(tree.tlb_rollback_pending);
             let (p0, i0) = tree.pde0_of(base).unwrap();
-            assert_ne!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
+            assert_ne!(
+                tree.read64(tree.find_big_child(p0, i0).unwrap(), 0)
+                    .unwrap(),
+                expected_64k
+            );
         }
     }
 
@@ -15656,9 +16348,11 @@ mod tests {
     #[test]
     fn own_entries_have_the_default_kind_of_the_mmu() {
         const RWA: Protection = Protection::ReadWriteAtomic;
-        for (leaf, v3, default, sked) in
-            [(false, false, 0x00, 0xca), (true, false, 0x06, 0x0f), (true, true, 0x06, 0x0f)]
-        {
+        for (leaf, v3, default, sked) in [
+            (false, false, 0x00, 0xca),
+            (true, false, 0x06, 0x0f),
+            (true, true, 0x06, 0x0f),
+        ] {
             let mut tree = SysmemPageTree::new();
             tree.active = true;
             tree.owner = 1;
@@ -15667,7 +16361,11 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             let kind = |pte: u64| {
                 assert_eq!(pte & 1, 1);
-                if v3 { (pte >> 8) & 0xf } else { pte >> 56 }
+                if v3 {
+                    (pte >> 8) & 0xf
+                } else {
+                    pte >> 56
+                }
             };
 
             let base = PAGE_2M;
@@ -15675,11 +16373,21 @@ mod tests {
             assert!(tree.map_page_4k(page(0), 0x10_0000, false, RWA, false));
             assert!(tree.map_page_4k(page(1), 0x10_1000, true, RWA, true));
             assert!(tree.map_page_4k_in(page(2), 0x10_2000, RWA, false, SplitTlb::Unavailable));
-            assert_eq!(map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA), Ok(()));
+            assert_eq!(
+                map_peer_bar1(&mut tree, page(3), 0x10_3000, PAGE_4K, RWA),
+                Ok(())
+            );
             let pitch = mmu_v2::PTE_KIND_PITCH;
-            assert_eq!(map_vram_4k_run(&mut tree, page(4), 0x10_4000, 1, true, 2, RWA, false, pitch), Ok(1));
+            assert_eq!(
+                map_vram_4k_run(&mut tree, page(4), 0x10_4000, 1, true, 2, RWA, false, pitch),
+                Ok(1)
+            );
             for i in 0..5 {
-                assert_eq!(kind(read_pte(&tree, page(i))), default, "leaf={leaf} v3={v3} page {i}");
+                assert_eq!(
+                    kind(read_pte(&tree, page(i))),
+                    default,
+                    "leaf={leaf} v3={v3} page {i}"
+                );
             }
             assert_eq!(kind(tree.sysmem_pte_template(RWA, false, pitch)), default);
 
@@ -15688,18 +16396,31 @@ mod tests {
             assert!(tree.unmap_page_4k(page(0)));
             assert_eq!(read_pte(&tree, page(0)), 0);
 
-            assert_eq!(tree.write_pte_2m(2 * PAGE_2M, pte_2m(PAGE_2M)), HugeMapResult::Mapped);
-            assert_eq!(map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA), Ok(()));
+            assert_eq!(
+                tree.write_pte_2m(2 * PAGE_2M, pte_2m(PAGE_2M)),
+                HugeMapResult::Mapped
+            );
+            assert_eq!(
+                map_peer_bar1(&mut tree, 3 * PAGE_2M, PAGE_2M, PAGE_2M, RWA),
+                Ok(())
+            );
             for va in [2 * PAGE_2M, 3 * PAGE_2M] {
                 let (p0, i0) = tree.pde0_of(va).unwrap();
-                assert_eq!(kind(tree.pde0_low(p0, i0).unwrap()), default, "leaf={leaf} v3={v3} {va:#x}");
+                assert_eq!(
+                    kind(tree.pde0_low(p0, i0).unwrap()),
+                    default,
+                    "leaf={leaf} v3={v3} {va:#x}"
+                );
             }
 
             let mut pools = SemaphorePoolTable::new();
             tree.destroy(&mut pools);
             pools.pools.clear_and_free();
         }
-        for (v3, sparse) in [(false, mmu_v2::make_sparse_pte()), (true, mmu_v3::make_sparse_pte())] {
+        for (v3, sparse) in [
+            (false, mmu_v2::make_sparse_pte()),
+            (true, mmu_v3::make_sparse_pte()),
+        ] {
             assert_eq!(crate::gsp_route::ga10x_kind(sparse, v3), sparse);
         }
     }
@@ -15735,7 +16456,12 @@ mod tests {
             tree.ga10x_leaf = ga10x_leaf(GPU);
             assert_eq!(tree.alloc_page(0), Some(0));
             page_trees.push(tree);
-            let memory = RmUserObject { control_fd: -1, client, object, kernel_pin: false };
+            let memory = RmUserObject {
+                control_fd: -1,
+                client,
+                object,
+                kernel_pin: false,
+            };
             assert_eq!(
                 KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
                 Ok(status::OK)
@@ -15747,7 +16473,11 @@ mod tests {
                 return None;
             }
             assert_eq!(pte & 1, 1);
-            Some(if tree.v3 { (pte >> 8) as u8 & 0xf } else { (pte >> 56) as u8 })
+            Some(if tree.v3 {
+                (pte >> 8) as u8 & 0xf
+            } else {
+                (pte >> 56) as u8
+            })
         });
         // SAFETY: as above.
         unsafe { nv_rs_test_page_dma_batch(false) };
@@ -15788,20 +16518,18 @@ mod tests {
         );
         let client = alloc.new;
         let mut device = 0x2000u32;
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    client,
-                    &mut device,
-                    0x0080,
-                    0xe0ac20,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                client,
+                &mut device,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+        }
+        .is_ok());
         const H_ALIGNED: u32 = 0x3001;
         const H_UNALIGNED: u32 = 0x3002;
         const H_PEER: u32 = 0x3003;
@@ -15991,7 +16719,14 @@ mod tests {
             (TOKEN + 2, &peer_mem, peer_leaf),
         ] {
             for (completes, expected) in [
-                (false, (nv_rs_core::rmapi::status::TIMEOUT, vec![(InvalidateMembar::Sys, 0)], 0)),
+                (
+                    false,
+                    (
+                        nv_rs_core::rmapi::status::TIMEOUT,
+                        vec![(InvalidateMembar::Sys, 0)],
+                        0,
+                    ),
+                ),
                 (
                     true,
                     (
@@ -16008,7 +16743,10 @@ mod tests {
                 let tree = find_tree_mut(token).unwrap();
                 let (p0, i0) = tree.pde0_of(base).unwrap();
                 assert!(tree.find_child(p0, i0).is_some());
-                let pde0 = tree.pages.as_slice()[p0].cpu.cast::<u64>().wrapping_add(usize::from(i0) * 2);
+                let pde0 = tree.pages.as_slice()[p0]
+                    .cpu
+                    .cast::<u64>()
+                    .wrapping_add(usize::from(i0) * 2);
 
                 let _oom = PtAllocOomGuard::enable();
                 let _tlb = TlbInvalidateGuard(TLB_INVALIDATE.replace(Some(completes)));
@@ -16019,7 +16757,10 @@ mod tests {
                 );
                 let tree = find_tree_mut(token).unwrap();
                 assert!(tree.find_child(p0, i0).is_none());
-                assert_eq!((st.unwrap(), invalidates, tree.pde0_low(p0, i0).unwrap()), expected);
+                assert_eq!(
+                    (st.unwrap(), invalidates, tree.pde0_low(p0, i0).unwrap()),
+                    expected
+                );
                 assert_eq!(tree.tlb_rollback_pending, !completes);
             }
         }
@@ -16114,10 +16855,7 @@ mod tests {
                 Ok(status::OK)
             );
             assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
-            assert_eq!(
-                backend.release_external_replace_reservations(TOKEN),
-                Ok(())
-            );
+            assert_eq!(backend.release_external_replace_reservations(TOKEN), Ok(()));
         }
 
         // 2. A 2 MiB split that completes its first invalidate and times out on its second
@@ -16436,7 +17174,8 @@ mod tests {
                 "covered eager page must remain mapped"
             );
             assert_eq!(
-                tree.read64(sp, ((uncovered_va >> 12) & 0x1ff) as u32 * 8).unwrap(),
+                tree.read64(sp, ((uncovered_va >> 12) & 0x1ff) as u32 * 8)
+                    .unwrap(),
                 0,
                 "uncovered page must be unmapped"
             );
@@ -16474,7 +17213,11 @@ mod tests {
                 ),
                 Ok(status::OK)
             );
-            assert_eq!(flushes.get(), 2, "ExplicitRevoke partial overlap must flush TLB");
+            assert_eq!(
+                flushes.get(),
+                2,
+                "ExplicitRevoke partial overlap must flush TLB"
+            );
             let tree = find_tree_mut(TOKEN).unwrap();
             for i in 0..u64::from(pages) {
                 let va = base + i * PAGE_4K;
@@ -16775,17 +17518,27 @@ mod tests {
                     restore_big: true,
                 });
             } else {
-                tree.pending_orphan_clear = Some(PendingOrphanClear { table: 0, offset: 0, count: 1 });
+                tree.pending_orphan_clear = Some(PendingOrphanClear {
+                    table: 0,
+                    offset: 0,
+                    count: 1,
+                });
             }
             // Its table cannot be written yet.
             let page = &mut tree.pages.as_mut_slice()[0];
             let vid_gen = mem::replace(&mut page.vid_gen, 99);
-            assert!(!eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
+            assert!(
+                !eager_trees_ready_trylock(trees, OWNER),
+                "restore {restore}"
+            );
             assert!(trees[0].rollback_pending() && !trees[0].tlb_rollback_pending);
             trees[0].pages.as_mut_slice()[0].vid_gen = vid_gen;
             {
                 let _tlb = TlbInvalidateGuard::fails();
-                assert!(!eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
+                assert!(
+                    !eager_trees_ready_trylock(trees, OWNER),
+                    "restore {restore}"
+                );
             }
             assert!(trees[0].tlb_rollback_pending);
             assert!(eager_trees_ready_trylock(trees, OWNER), "restore {restore}");
@@ -16861,14 +17614,21 @@ mod tests {
             let prev_vma = *ptr::addr_of!(CURRENT_MMAP_VMA);
             *ptr::addr_of_mut!(CURRENT_UVM_FILE) = OWNER;
             *ptr::addr_of_mut!(CURRENT_MMAP_VMA) = (&mut dummy_vma as *mut u8).cast::<c_void>();
-            CleanupOverlap { prev_file, prev_vma }
+            CleanupOverlap {
+                prev_file,
+                prev_vma,
+            }
         };
 
         // Overlapping VA is rejected with BUSY_RETRY while unmap_pending is set;
         // non-overlapping VA is not blocked by has_pending_unmap_overlap_for_owner.
         let mut backend = KernelUvmBackend::default();
         assert!(has_pending_unmap_overlap_for_owner(OWNER, base, PAGE_4K));
-        assert!(!has_pending_unmap_overlap_for_owner(OWNER, non_overlap, PAGE_4K));
+        assert!(!has_pending_unmap_overlap_for_owner(
+            OWNER,
+            non_overlap,
+            PAGE_4K
+        ));
         assert_eq!(
             backend.managed_map_cpu_gpu(base, PAGE_4K),
             Ok(status::BUSY_RETRY)
@@ -17032,11 +17792,21 @@ mod tests {
 
         let old_pte = expected_sysmem_pte(0x0000_0001_2345_0000, false);
         assert_eq!(
-            alloc_pending_unmap_test_tree(TOK_HELD, GPU_HELD, TreeHold::Unstopped, &[(BASE, old_pte)]),
+            alloc_pending_unmap_test_tree(
+                TOK_HELD,
+                GPU_HELD,
+                TreeHold::Unstopped,
+                &[(BASE, old_pte)]
+            ),
             0
         );
         assert_eq!(
-            alloc_pending_unmap_test_tree(TOK_HEALTHY, GPU_HEALTHY, TreeHold::Normal, &[(BASE, old_pte)]),
+            alloc_pending_unmap_test_tree(
+                TOK_HEALTHY,
+                GPU_HEALTHY,
+                TreeHold::Normal,
+                &[(BASE, old_pte)]
+            ),
             1
         );
 
@@ -17050,10 +17820,21 @@ mod tests {
         };
         let range = managed_range(slot);
         assert!(range.pending_free && range.unmap_pending);
-        assert_eq!(range.cpu_pages, pages_ptr, "backing stays protected for held GPU");
+        assert_eq!(
+            range.cpu_pages, pages_ptr,
+            "backing stays protected for held GPU"
+        );
         assert!(!range.removed_from.test(0) && range.removed_from.test(1));
-        assert_eq!(read_pte_4k_in_tree(0, BASE), old_pte, "held GPU keeps its PTE");
-        assert_eq!(read_pte_4k_in_tree(1, BASE), 0, "healthy GPU PTE already cleared");
+        assert_eq!(
+            read_pte_4k_in_tree(0, BASE),
+            old_pte,
+            "held GPU keeps its PTE"
+        );
+        assert_eq!(
+            read_pte_4k_in_tree(1, BASE),
+            0,
+            "healthy GPU PTE already cleared"
+        );
 
         // Cross-GPU mapping on GPU_HEALTHY succeeds; held GPU_HELD and owner-wide map_cpu_gpu get BUSY_RETRY.
         let mut backend = KernelUvmBackend::default();
@@ -17062,7 +17843,10 @@ mod tests {
             Ok(status::OK)
         );
         let replacement_pte = read_pte_4k_in_tree(1, BASE);
-        assert_ne!(replacement_pte, 0, "healthy GPU installed replacement sked-reflected PTE");
+        assert_ne!(
+            replacement_pte, 0,
+            "healthy GPU installed replacement sked-reflected PTE"
+        );
         assert_eq!(
             backend.map_sked_reflected(TOK_HELD, BASE, PAGE_4K),
             Ok(status::BUSY_RETRY)
@@ -17085,7 +17869,11 @@ mod tests {
             (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[0].hold = TreeHold::Normal;
             assert!(!with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()));
         }
-        assert_eq!(read_pte_4k_in_tree(0, BASE), 0, "former held tree PTE cleared on drain");
+        assert_eq!(
+            read_pte_4k_in_tree(0, BASE),
+            0,
+            "former held tree PTE cleared on drain"
+        );
         assert_eq!(
             read_pte_4k_in_tree(1, BASE),
             replacement_pte,
@@ -17137,7 +17925,11 @@ mod tests {
         };
         let range = managed_range(slot);
         assert!(range.pending_free && range.unmap_pending);
-        assert!(!range.removed_from.test(0) && range.removed_from.test(1) && !range.removed_from.test(2));
+        assert!(
+            !range.removed_from.test(0)
+                && range.removed_from.test(1)
+                && !range.removed_from.test(2)
+        );
 
         // Healthy GPU B is unblocked for per-GPU mappings even while Kept GPUs A and C still hold `range`.
         assert!(has_pending_unmap_overlap_for_owner(OWNER, BASE, PAGE_4K));
@@ -17161,7 +17953,10 @@ mod tests {
                 !(*ptr::addr_of!(PAGE_TREES)).as_slice()[0].active,
                 "slot 0 freed by GPU A retirement"
             );
-            assert!(managed_range(slot).pending_free, "range stays held for GPU C");
+            assert!(
+                managed_range(slot).pending_free,
+                "range stays held for GPU C"
+            );
         }
 
         // Reuse retired slot 0 through the production `alloc_tree()` -> `SysmemPageTree::init()`
@@ -17254,7 +18049,12 @@ mod tests {
         };
         for &s in &pending_slots {
             let r = managed_range(s);
-            assert!(r.pending_free && r.unmap_pending && !r.removed_from.test(0) && r.removed_from.test(1));
+            assert!(
+                r.pending_free
+                    && r.unmap_pending
+                    && !r.removed_from.test(0)
+                    && r.removed_from.test(1)
+            );
         }
 
         let mut backend = KernelUvmBackend::default();
@@ -17277,13 +18077,21 @@ mod tests {
         );
 
         // 2) Semaphore pool mapping.
-        assert_eq!(backend.semaphore_pool_alloc(BASE_SEM, PAGE_4K), Ok(status::OK));
+        assert_eq!(
+            backend.semaphore_pool_alloc(BASE_SEM, PAGE_4K),
+            Ok(status::OK)
+        );
         assert_eq!(
             backend.semaphore_pool_map_user(BASE_SEM, TOK_HELD, Protection::ReadWriteAtomic, false),
             Ok(status::BUSY_RETRY)
         );
         assert_eq!(
-            backend.semaphore_pool_map_user(BASE_SEM, TOK_HEALTHY, Protection::ReadWriteAtomic, false),
+            backend.semaphore_pool_map_user(
+                BASE_SEM,
+                TOK_HEALTHY,
+                Protection::ReadWriteAtomic,
+                false
+            ),
             Ok(status::OK)
         );
 
@@ -17331,20 +18139,18 @@ mod tests {
         let client = alloc.new;
         let mut device = 0x2000u32;
         // SAFETY: `rm_node.node` is valid and serialized under `_rm_lock`.
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    client,
-                    &mut device,
-                    0x0080,
-                    0xe0ac20,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                client,
+                &mut device,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+        }
+        .is_ok());
         const H_VIDMEM: u32 = 0x3199;
         // SAFETY: `rm_node.node` is valid and serialized under `_rm_lock`.
         assert_eq!(
@@ -17397,7 +18203,11 @@ mod tests {
             assert!(!with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()));
         }
         for (va, expected_healthy_pte) in VAS.into_iter().zip(healthy_ptes) {
-            assert_eq!(read_pte_4k_in_tree(0, va), 0, "former held GPU PTE cleared at {va:#x}");
+            assert_eq!(
+                read_pte_4k_in_tree(0, va),
+                0,
+                "former held GPU PTE cleared at {va:#x}"
+            );
             assert_eq!(
                 read_pte_4k_in_tree(1, va),
                 expected_healthy_pte,
@@ -17448,10 +18258,22 @@ mod tests {
         let mut short_prefix_pages = make_2m_backing(0x0000_0004_4000_0000);
 
         let _cleanup = PendingUnmapTestCleanup::with_owner(OWNER, ptr::null_mut());
-        assert_eq!(alloc_pending_unmap_test_tree(TOK_KEPT, GPU_KEPT, TreeHold::Kept, &[]), 0);
-        assert_eq!(alloc_pending_unmap_test_tree(TOK_VID_LOST, GPU_VID_LOST, TreeHold::Normal, &[]), 1);
-        assert_eq!(alloc_pending_unmap_test_tree(TOK_HEALTHY, GPU_HEALTHY, TreeHold::Normal, &[]), 2);
-        assert_eq!(alloc_pending_unmap_test_tree(TOK_PARTIAL, GPU_PARTIAL, TreeHold::Normal, &[]), 3);
+        assert_eq!(
+            alloc_pending_unmap_test_tree(TOK_KEPT, GPU_KEPT, TreeHold::Kept, &[]),
+            0
+        );
+        assert_eq!(
+            alloc_pending_unmap_test_tree(TOK_VID_LOST, GPU_VID_LOST, TreeHold::Normal, &[]),
+            1
+        );
+        assert_eq!(
+            alloc_pending_unmap_test_tree(TOK_HEALTHY, GPU_HEALTHY, TreeHold::Normal, &[]),
+            2
+        );
+        assert_eq!(
+            alloc_pending_unmap_test_tree(TOK_PARTIAL, GPU_PARTIAL, TreeHold::Normal, &[]),
+            3
+        );
         // SAFETY: serialized under `PageTreesTestGuard`.
         unsafe {
             (*ptr::addr_of_mut!(PAGE_TREES)).as_mut_slice()[1].vid_lost = true;
@@ -17473,43 +18295,39 @@ mod tests {
                 (NONCONTIG_2M, noncontig_pages.as_mut_ptr()),
                 (SHORT_PREFIX_2M, short_prefix_pages.as_mut_ptr()),
             ] {
-                assert!(
-                    ranges
-                        .push(ManagedRange {
-                            active: true,
-                            pending_free: false,
-                            unmap_pending: false,
-                            unheld_unmap_pending: false,
-                            removed_from: BlockPageMask::empty(),
-                            vid_losses: vid_losses(),
-                            closed_generation: u64::MAX,
-                            owner: OWNER,
-                            closed_owner: 0,
-                            base,
-                            pages: 512,
-                            cpu_pages: ptr,
-                        })
-                        .is_some()
-                );
-            }
-            assert!(
-                ranges
+                assert!(ranges
                     .push(ManagedRange {
-                        active: false,
-                        pending_free: true,
-                        unmap_pending: true,
+                        active: true,
+                        pending_free: false,
+                        unmap_pending: false,
                         unheld_unmap_pending: false,
-                        removed_from: pending_removed,
+                        removed_from: BlockPageMask::empty(),
                         vid_losses: vid_losses(),
                         closed_generation: u64::MAX,
                         owner: OWNER,
                         closed_owner: 0,
-                        base: PENDING_PAGE1,
-                        pages: 1,
-                        cpu_pages: ptr::null_mut(),
+                        base,
+                        pages: 512,
+                        cpu_pages: ptr,
                     })
-                    .is_some()
-            );
+                    .is_some());
+            }
+            assert!(ranges
+                .push(ManagedRange {
+                    active: false,
+                    pending_free: true,
+                    unmap_pending: true,
+                    unheld_unmap_pending: false,
+                    removed_from: pending_removed,
+                    vid_losses: vid_losses(),
+                    closed_generation: u64::MAX,
+                    owner: OWNER,
+                    closed_owner: 0,
+                    base: PENDING_PAGE1,
+                    pages: 1,
+                    cpu_pages: ptr::null_mut(),
+                })
+                .is_some());
         }
 
         let make_fault = |va: u64| {
@@ -17686,32 +18504,24 @@ mod tests {
         );
         let client = alloc.new;
         let mut device = 0x2000u32;
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    client,
-                    &mut device,
-                    0x0080,
-                    0xe0ac20,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                client,
+                &mut device,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+        }
+        .is_ok());
         const H_SYSMEM: u32 = 0x3101;
         const OS_TOKEN: u64 = 0x9001;
         assert_eq!(
             unsafe {
-                (&mut *rm_node.node).register_external_user_pages(
-                    client,
-                    device,
-                    H_SYSMEM,
-                    0,
-                    OS_TOKEN,
-                    PAGE_2M,
-                )
+                (&mut *rm_node.node)
+                    .register_external_user_pages(client, device, H_SYSMEM, 0, OS_TOKEN, PAGE_2M)
             },
             status::OK
         );
@@ -17784,9 +18594,15 @@ mod tests {
                 assert!(tree.find_child(p0, i0).is_none());
                 assert_eq!(tree.pages.len(), pages_before);
                 let bp = tree.find_big_child(p0, i0).unwrap();
-                assert_eq!(tree.read64(bp, 0).unwrap(), expected_sysmem_pte(phys_old, false));
+                assert_eq!(
+                    tree.read64(bp, 0).unwrap(),
+                    expected_sysmem_pte(phys_old, false)
+                );
             }
-            assert_eq!(backend.unmap_external(TOKEN, base, PAGE_64K), Ok(status::OK));
+            assert_eq!(
+                backend.unmap_external(TOKEN, base, PAGE_64K),
+                Ok(status::OK)
+            );
             let tree = find_tree_mut(TOKEN).unwrap();
             map_external_sysmem_runs_into(
                 tree,
@@ -17809,7 +18625,10 @@ mod tests {
             assert!(tree.find_child(p0, i0).is_none());
             assert_eq!(tree.pages.len(), pages_before);
             let bp = tree.find_big_child(p0, i0).unwrap();
-            assert_eq!(tree.read64(bp, 0).unwrap(), expected_sysmem_pte(phys_new, false));
+            assert_eq!(
+                tree.read64(bp, 0).unwrap(),
+                expected_sysmem_pte(phys_new, false)
+            );
         }
 
         // 2. Partial 4 KiB replacement inside the 64 KiB window STILL reserves the small table
@@ -17868,10 +18687,7 @@ mod tests {
             assert!(tree.find_child(p0, i0).is_none());
             assert_eq!(tree.reserved_page_count(), 1);
             assert_eq!(tree.pages.len(), pages_before);
-            assert_eq!(
-                backend.release_external_replace_reservations(TOKEN),
-                Ok(())
-            );
+            assert_eq!(backend.release_external_replace_reservations(TOKEN), Ok(()));
             assert_eq!(find_tree_mut(TOKEN).unwrap().reserved_page_count(), 0);
         }
     }
@@ -17911,37 +18727,33 @@ mod tests {
         );
         let client = alloc.new;
         let mut device = 0x2000u32;
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    client,
-                    &mut device,
-                    0x0080,
-                    0xe0ac20,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                client,
+                &mut device,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+        }
+        .is_ok());
         const GPU_ID: u32 = 7;
         const H_VRAM: u32 = 0x3201;
         let mut h_vram = H_VRAM;
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    device,
-                    &mut h_vram,
-                    nv_rs_core::rmapi::memory::CLASS_VIDEO,
-                    0xed948f,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                device,
+                &mut h_vram,
+                nv_rs_core::rmapi::memory::CLASS_VIDEO,
+                0xed948f,
+                false,
+            )
+        }
+        .is_ok());
 
         // Build a fragmented 10 MiB VRAM allocation spanning 4 non-contiguous scatter segments
         // (4 MiB + 2 MiB + 2 MiB + 2 MiB) separated by 2 MiB blockers.
@@ -18076,13 +18888,7 @@ mod tests {
             );
         }
         assert_eq!(
-            backend.prepare_external_replace_tables(
-                TOKEN,
-                base,
-                unaligned_len,
-                &vram_obj,
-                PAGE_4K
-            ),
+            backend.prepare_external_replace_tables(TOKEN, base, unaligned_len, &vram_obj, PAGE_4K),
             Ok(status::OK)
         );
         {
@@ -18163,20 +18969,18 @@ mod tests {
         );
         let client = alloc.new;
         let mut device = 0x2000u32;
-        assert!(
-            unsafe {
-                (&mut *rm_node.node).server.import_resource(
-                    &caller,
-                    client,
-                    client,
-                    &mut device,
-                    0x0080,
-                    0xe0ac20,
-                    false,
-                )
-            }
-            .is_ok()
-        );
+        assert!(unsafe {
+            (&mut *rm_node.node).server.import_resource(
+                &caller,
+                client,
+                client,
+                &mut device,
+                0x0080,
+                0xe0ac20,
+                false,
+            )
+        }
+        .is_ok());
 
         // 2 MiB aligned VRAM (for 2 MiB leaf on unmapped GPU B), 4 MiB unaligned VRAM (for
         // spanning replacement across a PDE0 directory boundary into a hole), 64 KiB sysmem,
@@ -18195,20 +18999,18 @@ mod tests {
             (H_VRAM_SPAN, phys_span, 2 * PAGE_2M),
         ] {
             let mut h = handle;
-            assert!(
-                unsafe {
-                    (&mut *rm_node.node).server.import_resource(
-                        &caller,
-                        client,
-                        device,
-                        &mut h,
-                        nv_rs_core::rmapi::memory::CLASS_VIDEO,
-                        0xed948f,
-                        false,
-                    )
-                }
-                .is_ok()
-            );
+            assert!(unsafe {
+                (&mut *rm_node.node).server.import_resource(
+                    &caller,
+                    client,
+                    device,
+                    &mut h,
+                    nv_rs_core::rmapi::memory::CLASS_VIDEO,
+                    0xed948f,
+                    false,
+                )
+            }
+            .is_ok());
             unsafe {
                 (&mut *rm_node.node)
                     .classes
@@ -18307,7 +19109,10 @@ mod tests {
         tree_a.token = TOKEN_A;
         tree_a.gpu_id = 0;
         assert_eq!(tree_a.alloc_page(0), Some(0));
-        assert_eq!(tree_a.write_pte_2m(span_base, old_pte_a), HugeMapResult::Mapped);
+        assert_eq!(
+            tree_a.write_pte_2m(span_base, old_pte_a),
+            HugeMapResult::Mapped
+        );
         assert!(tree_a.pde0_of(hole_va).is_none());
         page_trees.push(tree_a);
 
@@ -18341,7 +19146,7 @@ mod tests {
             assert!(tree_b.pde0_of(span_base).is_none());
             assert_eq!(tree_b.pages.len(), 1);
             assert_eq!(tree_b.reserved_page_count(), 3); // PDE2, PDE1, PDE0
-            // Repeat preflight with matching reservations is allocation-free and reports changed=false.
+                                                         // Repeat preflight with matching reservations is allocation-free and reports changed=false.
             let _oom = PtAllocOomGuard::enable();
             assert_eq!(
                 tree_b.prepare_replace_small_tables(span_base, PAGE_2M, |_| true, |_, _| false),
@@ -18409,12 +19214,7 @@ mod tests {
                 assert!(tree_b.reserved_page_count() > 0);
                 let _oom = PtAllocOomGuard::enable();
                 assert_eq!(
-                    tree_b.prepare_replace_small_tables(
-                        va_64k,
-                        PAGE_64K,
-                        |_| false,
-                        |_, _| true
-                    ),
+                    tree_b.prepare_replace_small_tables(va_64k, PAGE_64K, |_| false, |_, _| true),
                     (Ok(()), false)
                 );
                 tree_b.pages.len() + tree_b.reserved_page_count()
@@ -18444,7 +19244,10 @@ mod tests {
             assert_eq!(tree_b.reserved_page_count(), 0);
             assert!(tree_b.find_child(p0, i0).is_none());
             let bp = tree_b.find_big_child(p0, i0).unwrap();
-            assert_eq!(tree_b.read64(bp, 0).unwrap(), expected_sysmem_pte(phys_64k, false));
+            assert_eq!(
+                tree_b.read64(bp, 0).unwrap(),
+                expected_sysmem_pte(phys_64k, false)
+            );
         }
 
         // 3. Single-GPU spanning replacement on GPU A across [0x3fe0_0000, 0x4020_0000): window 0
@@ -18937,7 +19740,9 @@ mod tests {
         page_trees.push(tree);
 
         let mut backend = KernelUvmBackend::default();
-        let outcome = backend.unmap_external_checked(token, va, 64 * 1024).unwrap();
+        let outcome = backend
+            .unmap_external_checked(token, va, 64 * 1024)
+            .unwrap();
         assert_eq!(
             outcome,
             UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY),
@@ -18946,7 +19751,11 @@ mod tests {
         let tree = find_tree_mut(token).unwrap();
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
-        assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+        assert_eq!(
+            locked(|| tree.ensure_ready()),
+            Err(status::INVALID_STATE),
+            "an invalidate clears no PTE"
+        );
     }
 
     /// A client that exits after a system sleep: GSP-RM booted anew and does not know its VA space, so no UNSET is
@@ -18974,19 +19783,30 @@ mod tests {
         page_trees.push(lost_tree());
         let mut backend = KernelUvmBackend::default();
         let unmap = |backend: &mut KernelUvmBackend| {
-            backend.unmap_external_checked(TOKEN, 0x2_0000_0000, PAGE_4K).unwrap()
+            backend
+                .unmap_external_checked(TOKEN, 0x2_0000_0000, PAGE_4K)
+                .unwrap()
         };
         assert_eq!(unmap(&mut backend), UnmapOutcome::Ok, "its pins go at once");
 
         // the removal itself, and one that was pending when the GPU went to sleep
         let mut tree = lost_tree();
-        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::BUSY_RETRY,
+            &mut pools,
+            |_, _, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
         assert!(!tree.active);
         let mut tree = lost_tree();
         tree.hold = TreeHold::PendingUnset;
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+                &mut pools,
+                |_| unreachable!(),
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+                |_, _| unreachable!(),
             ),
             Ok(()),
         );
@@ -18995,11 +19815,20 @@ mod tests {
         // without a confirmed stop the GPU may still reach the memory: everything stays held
         crate::ga10x::set_leaked_slot_for_test(GPU);
         let mut tree = lost_tree();
-        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        tree.finish_va_space_removal(
+            status::BUSY_RETRY,
+            &mut pools,
+            |_, _, _, _| unreachable!(),
+            |_, _| unreachable!(),
+        );
         assert_eq!((tree.active, tree.hold), (true, TreeHold::PendingUnset));
         assert_eq!(
             tree.retry_failed_removal(
-                &mut pools, |_| None, |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+                &mut pools,
+                |_| None,
+                |_| unreachable!(),
+                |_, _, _, _| unreachable!(),
+                |_, _| unreachable!(),
             ),
             Err(status::BUSY_RETRY),
         );
@@ -19018,15 +19847,28 @@ mod tests {
         assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
         assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x200));
         tree.owner = KEPT_OWNER;
-        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its program is gone");
+        assert!(
+            !gpu_has_va_space(slice::from_ref(&tree), 0x100),
+            "its program is gone"
+        );
         tree.owner = 1;
-        for hold in [TreeHold::Kept, TreeHold::PendingRootRetirement, TreeHold::PendingInvalidation] {
+        for hold in [
+            TreeHold::Kept,
+            TreeHold::PendingRootRetirement,
+            TreeHold::PendingInvalidation,
+        ] {
             tree.hold = hold;
-            assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "its VA space was unregistered");
+            assert!(
+                !gpu_has_va_space(slice::from_ref(&tree), 0x100),
+                "its VA space was unregistered"
+            );
         }
         tree.hold = TreeHold::default();
         tree.vid_lost = true;
-        assert!(!gpu_has_va_space(slice::from_ref(&tree), 0x100), "an earlier sleep ended its program");
+        assert!(
+            !gpu_has_va_space(slice::from_ref(&tree), 0x100),
+            "an earlier sleep ended its program"
+        );
         tree.vid_lost = false;
         assert!(gpu_has_va_space(slice::from_ref(&tree), 0x100));
     }
@@ -19090,9 +19932,8 @@ mod tests {
             nv_rs_test_uvm_mmap_reset(0, 16 * 1024 * 1024);
         }
         // SAFETY: `file` was just initialized from `EMPTY` and is exclusively owned by the test.
-        let init_st = unsafe {
-            (&mut *file).initialize_va_space(0, nv_rs_core::uvm::ioctl::INIT_FLAGS_MASK)
-        };
+        let init_st =
+            unsafe { (&mut *file).initialize_va_space(0, nv_rs_core::uvm::ioctl::INIT_FLAGS_MASK) };
         assert_eq!(init_st, status::OK);
         file
     }
@@ -19274,14 +20115,26 @@ mod tests {
         // SAFETY: single-threaded test; each reference ends with its use.
         let ranges = || unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
         // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
-        assert_eq!(unsafe { nv_rs_uvm_file_vma_split(file, base + 4 * PAGE_4K) }, 0);
+        assert_eq!(
+            unsafe { nv_rs_uvm_file_vma_split(file, base + 4 * PAGE_4K) },
+            0
+        );
         for (first, last) in [(4, 6), (1, 2)] {
-            assert_eq!(close_eager_range(owner, base + first * PAGE_4K, base + last * PAGE_4K), status::OK);
+            assert_eq!(
+                close_eager_range(owner, base + first * PAGE_4K, base + last * PAGE_4K),
+                status::OK
+            );
         }
-        let waiting: std::vec::Vec<_> =
-            ranges().iter().filter(|slot| slot.pending_free).map(|slot| slot.pages).collect();
+        let waiting: std::vec::Vec<_> = ranges()
+            .iter()
+            .filter(|slot| slot.pending_free)
+            .map(|slot| slot.pages)
+            .collect();
         assert_eq!(waiting.iter().sum::<u32>(), 3, "{waiting:?}");
-        assert!(ranges().iter().filter(|slot| slot.active).all(|slot| slot.vid_losses < lost));
+        assert!(ranges()
+            .iter()
+            .filter(|slot| slot.active)
+            .all(|slot| slot.vid_losses < lost));
         // SAFETY: as above.
         assert!(!unsafe { nv_rs_uvm_drain_deferred_frees() });
         assert_eq!(frees_of(&pages), [0; 6]);
@@ -19294,7 +20147,9 @@ mod tests {
             // Without the lost tree the closed pieces go; the release would keep the tree, and their pages with it.
             assert!(!nv_rs_uvm_drain_deferred_frees());
             assert_eq!(frees_of(&pages), [0, 1, 0, 0, 1, 1]);
-            assert!(ranges().iter().all(|slot| !slot.pending_free && (slot.active || slot.cpu_pages.is_null())));
+            assert!(ranges()
+                .iter()
+                .all(|slot| !slot.pending_free && (slot.active || slot.cpu_pages.is_null())));
             nv_rs_uvm_file_release(file);
             assert_eq!(frees_of(&pages), [1; 6]);
             assert!(ranges().iter().all(|slot| slot.cpu_pages.is_null()));
@@ -19341,14 +20196,21 @@ mod tests {
         split(mid);
         let kept = live_managed_ranges_for(owner);
         assert_eq!(
-            kept.iter().map(|slot| (slot.0, slot.1)).collect::<std::vec::Vec<_>>(),
+            kept.iter()
+                .map(|slot| (slot.0, slot.1))
+                .collect::<std::vec::Vec<_>>(),
             [(first, 1), (mid, 4), (whole, 3)]
         );
 
         // 2. The process dies. Even a close inside a slot, which has to split it in a live process, needs no memory.
         {
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
-            for (start, end) in [(first, mid), (mid, end), (whole, whole + PAGE_4K), (whole + PAGE_4K, whole + 3 * PAGE_4K)] {
+            for (start, end) in [
+                (first, mid),
+                (mid, end),
+                (whole, whole + PAGE_4K),
+                (whole + PAGE_4K, whole + 3 * PAGE_4K),
+            ] {
                 close(start, end, true);
             }
         }
@@ -19376,7 +20238,10 @@ mod tests {
         let mut tree = tree_with_root(gpu);
         tree.token = u64::from(gpu);
         tree.owner = owner;
-        assert_eq!(tree.write_pte_2m(base, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
+        assert_eq!(
+            tree.write_pte_2m(base, pte_2m(0x4000_0000)),
+            HugeMapResult::Mapped
+        );
         page_trees.push(tree);
     }
 
@@ -19393,19 +20258,27 @@ mod tests {
     fn small_ptes_of_gpu<const N: usize>(gpu: u32, base: u64) -> Option<[bool; N]> {
         // SAFETY: the caller holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
         let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
-        let tree = trees.iter().find(|tree| tree.active && tree.gpu_id == gpu).unwrap();
+        let tree = trees
+            .iter()
+            .find(|tree| tree.active && tree.gpu_id == gpu)
+            .unwrap();
         let (p0, i0) = tree.pde0_of(base).unwrap();
         if tree.pde0_low(p0, i0).unwrap() & mmu_v2::PTE_VALID_TRUE != 0 {
             return None;
         }
         let small = tree.find_child(p0, i0).unwrap();
-        Some(core::array::from_fn(|i| table_word(tree, small, i as u16) & mmu_v2::PTE_VALID_TRUE != 0))
+        Some(core::array::from_fn(|i| {
+            table_word(tree, small, i as u16) & mmu_v2::PTE_VALID_TRUE != 0
+        }))
     }
 
     /// How often each of `pages` was freed.
     fn frees_of(pages: &[*mut c_void]) -> std::vec::Vec<u32> {
         // SAFETY: the counter only compares the pointer.
-        pages.iter().map(|&page| unsafe { nv_rs_test_uvm_frees_of(page) }).collect()
+        pages
+            .iter()
+            .map(|&page| unsafe { nv_rs_test_uvm_frees_of(page) })
+            .collect()
     }
 
     /// Splits, a partial close and a whole-span close without memory while a channel in one GPU's tree may still run
@@ -19433,7 +20306,14 @@ mod tests {
                 let mut found = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }
                     .iter()
                     .filter(|slot| slot.pending_free)
-                    .map(|slot| (slot.base, slot.pages, slot.unmap_pending, slot.unheld_unmap_pending))
+                    .map(|slot| {
+                        (
+                            slot.base,
+                            slot.pages,
+                            slot.unmap_pending,
+                            slot.unheld_unmap_pending,
+                        )
+                    })
                     .collect::<std::vec::Vec<_>>();
                 found.sort();
                 found
@@ -19451,7 +20331,14 @@ mod tests {
             let close = |start: u64, end: u64| {
                 // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
                 assert!(unsafe {
-                    nv_rs_uvm_file_vma_closed(file, start, end, false, ptr::null_mut(), ptr::null_mut())
+                    nv_rs_uvm_file_vma_closed(
+                        file,
+                        start,
+                        end,
+                        false,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
                 });
             };
             let drain = || {
@@ -19477,8 +20364,15 @@ mod tests {
             let _tlb = TlbInvalidateGuard::completes();
             drain();
             assert_eq!(pending(), [(at(2), 2, true, false)], "{hold:?}");
-            assert_eq!(small_ptes_of_gpu(HEALTHY, base), Some([true, true, false, false, true, true]));
-            assert_eq!(small_ptes_of_gpu::<6>(HELD, base), None, "{hold:?}: a held tree keeps its 2 MiB PTE");
+            assert_eq!(
+                small_ptes_of_gpu(HEALTHY, base),
+                Some([true, true, false, false, true, true])
+            );
+            assert_eq!(
+                small_ptes_of_gpu::<6>(HELD, base),
+                None,
+                "{hold:?}: a held tree keeps its 2 MiB PTE"
+            );
             assert_eq!(frees_of(&pages), [0; 6]);
 
             // 3. The held tree still maps the closed pages, so nothing new is mapped at their address.
@@ -19505,8 +20399,15 @@ mod tests {
             }
             assert_eq!(live(), [(at(4), 2)]);
             drain();
-            assert_eq!(pending(), [(base, 2, true, false), (at(2), 2, true, false)], "{hold:?}");
-            assert_eq!(small_ptes_of_gpu(HEALTHY, base), Some([false, false, false, false, true, true]));
+            assert_eq!(
+                pending(),
+                [(base, 2, true, false), (at(2), 2, true, false)],
+                "{hold:?}"
+            );
+            assert_eq!(
+                small_ptes_of_gpu(HEALTHY, base),
+                Some([false, false, false, false, true, true])
+            );
             assert_eq!(small_ptes_of_gpu::<6>(HELD, base), None, "{hold:?}");
             assert_eq!(frees_of(&pages), [0; 6]);
 
@@ -19557,7 +20458,11 @@ mod tests {
         // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
         unsafe { nv_rs_uvm_file_release(file) };
         assert_eq!(frees_of(&pages), [0; 4]);
-        assert_eq!(small_ptes_of_gpu::<4>(GPU, base), None, "a kept tree keeps its 2 MiB PTE");
+        assert_eq!(
+            small_ptes_of_gpu::<4>(GPU, base),
+            None,
+            "a kept tree keeps its 2 MiB PTE"
+        );
         // SAFETY: the test holds `PageTreesTestGuard`, which serializes `PAGE_TREES`.
         let id = unsafe { &*ptr::addr_of!(PAGE_TREES) }.as_slice()[0].closed_owner;
         assert_ne!(id, 0);
@@ -19613,14 +20518,23 @@ mod tests {
             let close = |start: u64, end: u64, exiting: bool| {
                 // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
                 assert!(unsafe {
-                    nv_rs_uvm_file_vma_closed(file, start, end, exiting, ptr::null_mut(), ptr::null_mut())
+                    nv_rs_uvm_file_vma_closed(
+                        file,
+                        start,
+                        end,
+                        exiting,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
                 });
             };
             let _tlb = TlbInvalidateGuard::completes();
 
             // A VA space with an mm, as `nv_rs_uvm_ioctl` sees it.
             nv_rs_core::profile::select(profile);
-            nv_rs_uvm_set_module_config(ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM);
+            nv_rs_uvm_set_module_config(
+                ModuleConfig::MMU_NOTIFIERS | ModuleConfig::ENABLE_VA_SPACE_MM,
+            );
             // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
             assert!(unsafe { nv_rs_uvm_file_mm_enabled(file) });
             if !confirmed {
@@ -19686,10 +20600,14 @@ mod tests {
         let mut tree = tree_with_root(3);
         tree.owner = owner;
         // both windows are mapped before the file has a tree: an eager mmap would need DMA addresses for it
-        let windows = [(0x5a00_0000u64, false), (0x5a20_0000, true)].map(|(base, invalidate_fails)| {
-            assert_eq!(tree.write_pte_2m(base, pte_2m(0x4000_0000)), HugeMapResult::Mapped);
-            (base, invalidate_fails, mmap_eager(file, base, 4))
-        });
+        let windows =
+            [(0x5a00_0000u64, false), (0x5a20_0000, true)].map(|(base, invalidate_fails)| {
+                assert_eq!(
+                    tree.write_pte_2m(base, pte_2m(0x4000_0000)),
+                    HugeMapResult::Mapped
+                );
+                (base, invalidate_fails, mmap_eager(file, base, 4))
+            });
         page_trees.push(tree);
         for (base, invalidate_fails, pages) in windows {
             let (start, end) = (base + PAGE_4K, base + 3 * PAGE_4K);
@@ -19704,14 +20622,25 @@ mod tests {
             let close = || {
                 // SAFETY: `file` is initialized and serialized under `PageTreesTestGuard`.
                 assert!(unsafe {
-                    nv_rs_uvm_file_vma_closed(file, start, end, false, ptr::null_mut(), ptr::null_mut())
+                    nv_rs_uvm_file_vma_closed(
+                        file,
+                        start,
+                        end,
+                        false,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
                 });
             };
 
             if invalidate_fails {
                 let _tlb = TlbInvalidateGuard::fails();
                 close();
-                assert_eq!(pending(), [(start, 2, true)], "pages the GPU can reach must not be freed");
+                assert_eq!(
+                    pending(),
+                    [(start, 2, true)],
+                    "pages the GPU can reach must not be freed"
+                );
             }
             let _tlb = TlbInvalidateGuard::completes();
             if invalidate_fails {
@@ -19752,7 +20681,14 @@ mod tests {
             }
             // SAFETY: `file` is exclusively owned by this test.
             let covered = unsafe { &*file }.enclosing_managed_span(at(1), at(3));
-            assert_eq!(covered, Some(if split { (at(1), at(3)) } else { (at(0), at(4)) }));
+            assert_eq!(
+                covered,
+                Some(if split {
+                    (at(1), at(3))
+                } else {
+                    (at(0), at(4))
+                })
+            );
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
             let close = |start: u64, end: u64| {
                 let mut span = (0u64, 0u64);
@@ -19994,7 +20930,8 @@ mod tests {
             // SAFETY: `CURRENT_UVM_FILE` and `file` are serialized under `PageTreesTestGuard`.
             let oom_res = unsafe {
                 *ptr::addr_of_mut!(CURRENT_UVM_FILE) = owner;
-                let res = (&mut *file).vma_closed_range(&mut backend, inner_start, inner_end, false);
+                let res =
+                    (&mut *file).vma_closed_range(&mut backend, inner_start, inner_end, false);
                 *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
                 res
             };
@@ -20050,7 +20987,14 @@ mod tests {
             // With `FailAfterGuard::fail_after(0)` still active, succeeding here proves
             // enclosing whole-span teardown required zero heap allocations.
             let fallback_ok = unsafe {
-                nv_rs_uvm_file_vma_closed(file, enc_start, enc_end, false, ptr::null_mut(), ptr::null_mut())
+                nv_rs_uvm_file_vma_closed(
+                    file,
+                    enc_start,
+                    enc_end,
+                    false,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
             };
             assert!(fallback_ok);
         }
@@ -20396,7 +21340,9 @@ mod tests {
             map(&mut tree, VA + w * PAGE_2M, PAGE_2M, DMA + off).unwrap();
         }
         assert!(locked(|| tree.unmap_range(VA, 2 * PAGE_2M + PAGE_64K)));
-        assert!(locked(|| tree.unmap_range(VA + 3 * PAGE_2M, PAGE_2M - PAGE_64K)));
+        assert!(locked(
+            || tree.unmap_range(VA + 3 * PAGE_2M, PAGE_2M - PAGE_64K)
+        ));
         let left = [0, 1, 2, 3].map(|w| window(&tree, w));
 
         // the invalidate fails: nothing is mapped, and the tables wait for one that completes
@@ -20409,7 +21355,10 @@ mod tests {
             );
         }
         assert!(tree.tlb_rollback_pending);
-        assert_eq!((window(&tree, 0), window(&tree, 1)), ((None, None, 0), (None, None, 0)));
+        assert_eq!(
+            (window(&tree, 0), window(&tree, 1)),
+            ((None, None, 0), (None, None, 0))
+        );
         assert_eq!(tree.take_detached_table(), None);
         tree.ensure_tlb_clean().unwrap();
 
@@ -20470,15 +21419,24 @@ mod tests {
         assert_eq!(used(&tree), before);
         let empty = |&table: &u32| tree.pages.as_slice()[table as usize].known_empty();
         assert!(tree.detached_tables.iter().all(empty));
-        assert_eq!(window(&tree, 0), (None, None, expected_sysmem_pte(DMA, false)));
+        assert_eq!(
+            window(&tree, 0),
+            (None, None, expected_sysmem_pte(DMA, false))
+        );
         // but after a refused store, when the PDE may point at the table, it does neither
         let tables = tree.pages.len();
         fail_batch_after(2, 2);
         assert!(locked(|| tree.split_2m(p0, i0, SplitTlb::Locked)).is_none());
         fake_vid_mem::with(|fake| fake.fail_batch_write_len = None);
         assert_eq!((tree.pages.len(), used(&tree)), (tables, before + 1));
-        assert_eq!(window(&tree, 0), (None, None, expected_sysmem_pte(DMA, false)));
-        assert_eq!(locked(|| tree.split_2m(p0, i0, SplitTlb::Locked)), Some(true));
+        assert_eq!(
+            window(&tree, 0),
+            (None, None, expected_sysmem_pte(DMA, false))
+        );
+        assert_eq!(
+            locked(|| tree.split_2m(p0, i0, SplitTlb::Locked)),
+            Some(true)
+        );
         assert_eq!((tree.pages.len(), used(&tree)), (tables, before + 2));
 
         locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
@@ -20660,8 +21618,16 @@ mod tests {
             // the two statuses that fall back, and all others
             (Err(status::NOT_SUPPORTED), 2, Batch),
             (Err(status::NO_MEMORY), 2, Batch),
-            (Err(status::INVALID_ARGUMENT), 2, Refused(status::INVALID_ARGUMENT)),
-            (Err(status::INVALID_ADDRESS), 2, Refused(status::INVALID_ADDRESS)),
+            (
+                Err(status::INVALID_ARGUMENT),
+                2,
+                Refused(status::INVALID_ARGUMENT),
+            ),
+            (
+                Err(status::INVALID_ADDRESS),
+                2,
+                Refused(status::INVALID_ADDRESS),
+            ),
             (Err(status::BUSY_RETRY), 2, Refused(status::BUSY_RETRY)),
             (Err(NvStatus(u32::MAX)), 2, Refused(NvStatus(u32::MAX))),
         ];
@@ -20990,7 +21956,10 @@ mod tests {
         let bp = tree.find_big_child(p0, i0).unwrap();
         assert!(tree.find_child(p0, i0).is_none());
         fake_vid_mem::with(|f| {
-            assert_eq!(f.batch_writes, 1, "chunks 1..31 should coalesce into 1 batch write");
+            assert_eq!(
+                f.batch_writes, 1,
+                "chunks 1..31 should coalesce into 1 batch write"
+            );
             // 3 dir links + alloc_big_child_with_pte (1 big PTE + 1 PDE0.low) = 5 scalar writes, not 36.
             assert_eq!(f.scalar_writes, 5);
         });
@@ -21047,9 +22016,7 @@ mod tests {
                             // Non-contiguous 4 KiB pages for absolute chunk 4.
                             *slot = 0x8_0000_0000u64 + (sub * 2) * PAGE_4K;
                         } else {
-                            *slot = 0x7_0000_0000u64
-                                + (rel_chunk * 2) * PAGE_64K
-                                + sub * PAGE_4K;
+                            *slot = 0x7_0000_0000u64 + (rel_chunk * 2) * PAGE_64K + sub * PAGE_4K;
                         }
                     }
                     0
@@ -21089,10 +22056,23 @@ mod tests {
             f.batch_zeros = 0;
         });
         let split_va = base + 17 * PAGE_64K + 3 * PAGE_4K;
-        assert!(locked(|| tree.split_64k_if_valid(p0, i0, split_va, sp, true, SplitTlb::Locked)));
+        assert!(locked(|| tree.split_64k_if_valid(
+            p0,
+            i0,
+            split_va,
+            sp,
+            true,
+            SplitTlb::Locked
+        )));
         fake_vid_mem::with(|f| {
-            assert_eq!(f.batch_writes, 1, "split_64k_if_valid Phase 2 must batch 16 PTEs into 1 write");
-            assert_eq!(f.scalar_writes, 2, "only big_pt unmapped_pte_64k + 0 scalar writes");
+            assert_eq!(
+                f.batch_writes, 1,
+                "split_64k_if_valid Phase 2 must batch 16 PTEs into 1 write"
+            );
+            assert_eq!(
+                f.scalar_writes, 2,
+                "only big_pt unmapped_pte_64k + 0 scalar writes"
+            );
             assert_eq!(f.batch_zeros, 0);
         });
         assert_eq!(tree.read64(bp, 17 * 8).unwrap(), 0);
@@ -21185,7 +22165,7 @@ mod tests {
         });
         {
             let t = find_tree_mut(TOKEN).unwrap();
-            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
+            assert!(locked(|| map_global_ctx_buffers(t, &globals, 0)));
             let (p0, i0) = t.pde0_of(chan_va).unwrap();
             let sp = t.find_child(p0, i0).unwrap();
             for &(gva, gphys, gsize) in &globals {
@@ -21225,7 +22205,8 @@ mod tests {
                         let table = &mut *ptr::addr_of_mut!(SEM_POOLS);
                         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
                         if let Some(pool_idx) = table.find_pool(OWNER, self.sem_va) {
-                            let _ = table.release_pool(pool_idx, trees.as_mut_slice(), |_, _| Ok(()));
+                            let _ =
+                                table.release_pool(pool_idx, trees.as_mut_slice(), |_, _| Ok(()));
                         }
                         for t in trees.iter_mut() {
                             t.destroy(table);
@@ -21272,7 +22253,10 @@ mod tests {
         );
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_writes, 1, "32 semaphore pool PTEs must batch into 1 write");
+            assert_eq!(
+                f.batch_writes, 1,
+                "32 semaphore pool PTEs must batch into 1 write"
+            );
         });
         {
             // SAFETY: Test holds `PageTreesTestGuard` and owns the semaphore pool created above.
@@ -21281,11 +22265,8 @@ mod tests {
             let t = find_tree_mut(TOKEN).unwrap();
             let (p0, i0) = t.pde0_of(sem_va).unwrap();
             let sp = t.find_child(p0, i0).unwrap();
-            let tpl = t.sysmem_pte_template(
-                Protection::ReadWriteAtomic,
-                false,
-                mmu_v2::PTE_KIND_PITCH,
-            );
+            let tpl =
+                t.sysmem_pte_template(Protection::ReadWriteAtomic, false, mmu_v2::PTE_KIND_PITCH);
             for (i, &cpu) in pool.pages.iter().enumerate() {
                 let dma = cpu as u64;
                 assert_eq!(
@@ -21300,7 +22281,10 @@ mod tests {
         );
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_zeros, 1, "32 semaphore pool unmaps must batch into 1 zero");
+            assert_eq!(
+                f.batch_zeros, 1,
+                "32 semaphore pool unmaps must batch into 1 zero"
+            );
         });
 
         // 4. Remapping the 32-page semaphore pool over 2 valid 64 KiB PTEs splits both chunks
@@ -21365,8 +22349,8 @@ mod tests {
     }
 
     #[test]
-    fn batch_slow_path_remainder_failure_reports_committed_first_pte_and_teardown_stays_fail_closed()
-    {
+    fn batch_slow_path_remainder_failure_reports_committed_first_pte_and_teardown_stays_fail_closed(
+    ) {
         const GPU: u32 = 3;
         const OWNER: usize = 0x5152;
         const TOKEN: u64 = 0x5152_0000_0001;
@@ -21393,7 +22377,10 @@ mod tests {
         let old_2m = pte_2m(0x2_0000_0000);
         let slow_va = 0x40_0000u64; // 4 MiB aligned (own 2 MiB window)
         for (va, landed) in [(0x100_0000u64, 2usize), (slow_va, 0)] {
-            assert_eq!(locked(|| tree.write_pte_2m(va, old_2m)), HugeMapResult::Mapped);
+            assert_eq!(
+                locked(|| tree.write_pte_2m(va, old_2m)),
+                HugeMapResult::Mapped
+            );
             fail_batch_after(3, landed);
             assert_eq!(
                 locked(|| tree.map_4k_pages_batched(va, 4, new_pte)),
@@ -21401,15 +22388,25 @@ mod tests {
             );
             let (p0, i0) = tree.pde0_of(va).unwrap();
             let table = tree.find_child(p0, i0).unwrap();
-            assert_eq!(table_word(&tree, table, 0), new_pte(0), "ptes[0] landed before the batch failed");
-            assert!(locked(|| tree.unmap_range(va, (1 + landed as u64) * PAGE_4K)));
+            assert_eq!(
+                table_word(&tree, table, 0),
+                new_pte(0),
+                "ptes[0] landed before the batch failed"
+            );
+            assert!(locked(
+                || tree.unmap_range(va, (1 + landed as u64) * PAGE_4K)
+            ));
             for page in 0..512u16 {
                 let want = if usize::from(page) <= landed {
                     0
                 } else {
                     mmu_v2::split_2m_pte(old_2m, usize::from(page))
                 };
-                assert_eq!(table_word(&tree, table, page), want, "page {page}, {landed} landed");
+                assert_eq!(
+                    table_word(&tree, table, page),
+                    want,
+                    "page {page}, {landed} landed"
+                );
             }
         }
 
@@ -21522,7 +22519,10 @@ mod tests {
             "partial PTE clear failure must not mark semaphore pool teardown complete"
         );
         fake_vid_mem::with(|f| {
-            assert_eq!(f.batch_zeros, 2, "best-effort teardown must still attempt window B");
+            assert_eq!(
+                f.batch_zeros, 2,
+                "best-effort teardown must still attempt window B"
+            );
             f.fail_nth_batch_zero = None;
         });
         {
@@ -21530,7 +22530,10 @@ mod tests {
             let table = unsafe { &*ptr::addr_of!(SEM_POOLS) };
             let pool = &table.pools.as_slice()[pool_idx];
             let t = find_tree_mut(TOKEN).unwrap();
-            assert_eq!(pool.tree_refs, 1, "pool tree_refs must remain held on clear failure");
+            assert_eq!(
+                pool.tree_refs, 1,
+                "pool tree_refs must remain held on clear failure"
+            );
             let slot = t.semaphore_mapping_index(pool_idx).unwrap();
             assert!(
                 !t.semaphore_pools.as_slice()[slot].unwrap().ptes_cleared,
@@ -21700,7 +22703,10 @@ mod tests {
             Ok(())
         );
         fake_vid_mem::with(|f| {
-            assert_eq!(f.batch_zeros, 2, "channel teardown must still attempt window D");
+            assert_eq!(
+                f.batch_zeros, 2,
+                "channel teardown must still attempt window D"
+            );
             f.fail_nth_batch_zero = None;
         });
         {
@@ -21982,7 +22988,13 @@ mod tests {
                 Protection::ReadWriteAtomic,
                 false,
                 mmu_v2::PTE_KIND_GENERIC_16BX2,
-                |_, _| if single_seg { Ok(dma(0)) } else { Err(status::NOT_SUPPORTED) },
+                |_, _| {
+                    if single_seg {
+                        Ok(dma(0))
+                    } else {
+                        Err(status::NOT_SUPPORTED)
+                    }
+                },
                 |page, out| {
                     assert!(!single_seg, "a single segment needs no batched lookup");
                     for (page, slot) in (page..).zip(out.iter_mut()) {
@@ -22000,11 +23012,14 @@ mod tests {
             return 0;
         };
         let page = tree.indices(va).4;
-        let big = tree.find_big_child(p0, i0).map_or(0, |big| table_word(tree, big, page / 16));
+        let big = tree
+            .find_big_child(p0, i0)
+            .map_or(0, |big| table_word(tree, big, page / 16));
         if big != 0 {
             return mmu_v2::split_64k_pte(big, usize::from(page % 16), false);
         }
-        tree.find_child(p0, i0).map_or(0, |small| table_word(tree, small, page))
+        tree.find_child(p0, i0)
+            .map_or(0, |small| table_word(tree, small, page))
     }
 
     /// Which of the `pages` 4 KiB PTEs from `va` are not zero.
@@ -22031,14 +23046,22 @@ mod tests {
         assert_eq!(pools.alloc(tree.owner, VA, PAGES * PAGE_4K), status::OK);
         let index = pools.find_pool(tree.owner, VA).unwrap();
         // The small table is there already, so the pool's PTEs go to a table the GPU can walk.
-        assert!(locked(|| tree.map_page_4k(VA + PAGE_64K, PAGE_2M, true, Protection::ReadWrite, true)));
+        assert!(locked(|| tree.map_page_4k(
+            VA + PAGE_64K,
+            PAGE_2M,
+            true,
+            Protection::ReadWrite,
+            true
+        )));
 
         let map = |tree: &mut SysmemPageTree, pools: &mut SemaphorePoolTable| {
             let slot = tree.semaphore_pool_slot(index).unwrap();
             let pool = &mut pools.pools.as_mut_slice()[index];
             let protection = Protection::ReadWriteAtomic;
             locked(|| {
-                tree.map_semaphore_pool(slot, index, pool, VA, protection, false, |_, cpu| cpu as u64)
+                tree.map_semaphore_pool(slot, index, pool, VA, protection, false, |_, cpu| {
+                    cpu as u64
+                })
             })
         };
         let mapping = |tree: &SysmemPageTree| {
@@ -22085,7 +23108,10 @@ mod tests {
 
         // Freeing the pool now clears the PTEs before the pages go.
         let trees = slice::from_mut(&mut tree);
-        assert_eq!(locked(|| pools.release_pool(index, trees, |_, _| Ok(()))), Ok(()));
+        assert_eq!(
+            locked(|| pools.release_pool(index, trees, |_, _| Ok(()))),
+            Ok(())
+        );
         assert_eq!(live_ptes(&tree, VA, PAGES), [false; PAGES as usize]);
         assert!(mapping(&tree).is_none());
         assert!(pools.pools.as_slice()[index].pages.is_empty());
@@ -22104,11 +23130,22 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 32);
             let mut tree = tree_with_root(GPU);
             for va in [VA, VA + PAGE_2M] {
-                assert!(locked(|| tree.map_page_4k(va, PAGE_2M, true, Protection::ReadWrite, true)));
+                assert!(locked(|| tree.map_page_4k(
+                    va,
+                    PAGE_2M,
+                    true,
+                    Protection::ReadWrite,
+                    true
+                )));
             }
             fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
             let split = SplitTlb::Locked;
-            assert!(!locked(|| tree.unmap_range_with(VA, 2 * PAGE_2M, split, best_effort)));
+            assert!(!locked(|| tree.unmap_range_with(
+                VA,
+                2 * PAGE_2M,
+                split,
+                best_effort
+            )));
             assert_eq!(live_ptes(&tree, VA, 1), [true]);
             assert_eq!(live_ptes(&tree, VA + PAGE_2M, 1), [!best_effort]);
             locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
@@ -22144,7 +23181,8 @@ mod tests {
             let index = pools.find_pool(tree.owner, VA).unwrap();
             let (p0, i0) = locked(|| tree.pde0_alloc(VA)).unwrap();
             let old_64k = expected_sysmem_pte(0x7_0000_0000, false);
-            let big_pt = locked(|| tree.alloc_big_child_with_pte(p0, i0, 1, old_64k, false)).unwrap();
+            let big_pt =
+                locked(|| tree.alloc_big_child_with_pte(p0, i0, 1, old_64k, false)).unwrap();
             let small_pt = locked(|| tree.attach_small_table(p0, i0)).unwrap();
             fake_vid_mem::with(|f| f.fail_batch_write_len = refused);
 
@@ -22155,16 +23193,30 @@ mod tests {
             let st = locked(|| {
                 tree.map_semaphore_pool(slot, index, pool, VA, protection, false, |_, cpu| {
                     page += 1;
-                    if no_dma == Some(page - 1) { 0 } else { cpu as u64 }
+                    if no_dma == Some(page - 1) {
+                        0
+                    } else {
+                        cpu as u64
+                    }
                 })
             });
-            assert_eq!(st, want, "no DMA address at {no_dma:?}, refused batch {refused:?}");
+            assert_eq!(
+                st, want,
+                "no DMA address at {no_dma:?}, refused batch {refused:?}"
+            );
             for page in 0..PAGES as u16 {
-                assert_eq!(table_word(&tree, small_pt, page) != 0, page < mapped, "page {page}");
+                assert_eq!(
+                    table_word(&tree, small_pt, page) != 0,
+                    page < mapped,
+                    "page {page}"
+                );
             }
             assert_eq!(table_word(&tree, big_pt, 1), old_64k);
             // The pool stays referenced as long as the tree may hold one of its PTEs.
-            assert_eq!(pools.pools.as_slice()[index].tree_refs == 1, mapped > 0 || refused.is_some());
+            assert_eq!(
+                pools.pools.as_slice()[index].tree_refs == 1,
+                mapped > 0 || refused.is_some()
+            );
 
             locked(|| tree.destroy(&mut pools));
             pools.pools.clear_and_free();
@@ -22205,8 +23257,9 @@ mod tests {
             // The same with no old mapping and no 64 KiB table yet.
             (0, 8, 40, 8, 5, 5),
         ];
-        for (single_seg, (old, first, pages, len, landed, mapped)) in
-            [false, true].into_iter().flat_map(|single_seg| cases.map(|case| (single_seg, case)))
+        for (single_seg, (old, first, pages, len, landed, mapped)) in [false, true]
+            .into_iter()
+            .flat_map(|single_seg| cases.map(|case| (single_seg, case)))
         {
             let case = format!("single segment {single_seg}, {landed} of {len} landed");
             let _vid = fake_vid_mem::install(GPU, 1, 32);
@@ -22214,10 +23267,12 @@ mod tests {
             let mut tree = tree_with_root(GPU);
             assert!(
                 old == 0
-                    || map_sysmem_from(&mut tree, VA, old, false, |page| dma(false, OLD, page)).is_ok()
+                    || map_sysmem_from(&mut tree, VA, old, false, |page| dma(false, OLD, page))
+                        .is_ok()
             );
-            let before: std::vec::Vec<u64> =
-                (0..128).map(|page| sysmem_pte_at(&tree, VA + page * PAGE_4K)).collect();
+            let before: std::vec::Vec<u64> = (0..128)
+                .map(|page| sysmem_pte_at(&tree, VA + page * PAGE_4K))
+                .collect();
             assert!(before.iter().all(|&pte| (pte != 0) == (old != 0)));
 
             fail_batch_after(len, landed);
@@ -22237,7 +23292,11 @@ mod tests {
                 } else {
                     before[page as usize]
                 };
-                assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
+                assert_eq!(
+                    sysmem_pte_at(&tree, VA + page * PAGE_4K),
+                    want,
+                    "page {page}, {case}"
+                );
             }
 
             assert_eq!(
@@ -22250,8 +23309,16 @@ mod tests {
                 status::NO_MEMORY
             );
             for page in 0..128 {
-                let want = if is_mapped(page) { 0 } else { before[page as usize] };
-                assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
+                let want = if is_mapped(page) {
+                    0
+                } else {
+                    before[page as usize]
+                };
+                assert_eq!(
+                    sysmem_pte_at(&tree, VA + page * PAGE_4K),
+                    want,
+                    "page {page}, {case}"
+                );
             }
             assert!(!tree.is_quarantined());
             locked(|| tree.destroy(&mut pools));
@@ -22280,11 +23347,17 @@ mod tests {
             assert_eq!(finish(&mut tree, None), [InvalidateMembar::Sys]);
         }
         // A map that failed half way removes what it added.
-        assert_eq!(finish(&mut tree, Some(status::NO_MEMORY)), [InvalidateMembar::Sys]);
+        assert_eq!(
+            finish(&mut tree, Some(status::NO_MEMORY)),
+            [InvalidateMembar::Sys]
+        );
         drop(tlb);
         // So does one whose own invalidate did not complete.
         let _tlb = TlbInvalidateGuard::fails();
-        assert_eq!(finish(&mut tree, None), [InvalidateMembar::None, InvalidateMembar::Sys]);
+        assert_eq!(
+            finish(&mut tree, None),
+            [InvalidateMembar::None, InvalidateMembar::Sys]
+        );
         assert!(tree.tlb_rollback_pending);
     }
 
@@ -22332,7 +23405,11 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 32);
             let mut pools = SemaphorePoolTable::new();
             let mut tree = tree_with_root(GPU);
-            assert!(map_sysmem_from(&mut tree, VA, 16, false, |page| 0x4_0000_0000 + page * 2 * PAGE_4K).is_ok());
+            assert!(
+                map_sysmem_from(&mut tree, VA, 16, false, |page| 0x4_0000_0000
+                    + page * 2 * PAGE_4K)
+                .is_ok()
+            );
             {
                 let _tlb = TlbInvalidateGuard::fails();
                 fake_vid_mem::with(|f| f.fail_nth_batch_zero = refused.then_some(f.batch_zeros));
@@ -22343,12 +23420,24 @@ mod tests {
                 fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
             }
             assert_eq!(sysmem_pte_at(&tree, VA) != 0, refused);
-            assert!(tree.rollback_pending(), "the caller quarantines the VA space and keeps the pin");
-            let outcome = quarantine_tree_with(&mut tree, false, |_, _, _| unreachable!("a channel may still run"));
-            assert_eq!((outcome, tree.hold), (QuarantineOutcome::Confirmed, TreeHold::Unstopped));
+            assert!(
+                tree.rollback_pending(),
+                "the caller quarantines the VA space and keeps the pin"
+            );
+            let outcome = quarantine_tree_with(&mut tree, false, |_, _, _| {
+                unreachable!("a channel may still run")
+            });
+            assert_eq!(
+                (outcome, tree.hold),
+                (QuarantineOutcome::Confirmed, TreeHold::Unstopped)
+            );
 
             let _tlb = TlbInvalidateGuard::completes();
-            let want = if refused { Err(status::INVALID_STATE) } else { Ok(()) };
+            let want = if refused {
+                Err(status::INVALID_STATE)
+            } else {
+                Ok(())
+            };
             assert_eq!(locked(|| tree.ensure_ready()), want);
             assert_eq!(tree.is_quarantined(), refused);
             locked(|| tree.destroy(&mut pools));
@@ -22369,9 +23458,13 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 32);
             let mut pools = SemaphorePoolTable::new();
             let mut tree = tree_with_root(GPU);
-            assert!(map_sysmem_from(&mut tree, VA, 64, false, |page| dma(0x4_0000_0000, page)).is_ok());
+            assert!(
+                map_sysmem_from(&mut tree, VA, 64, false, |page| dma(0x4_0000_0000, page)).is_ok()
+            );
             let ptes = |tree: &SysmemPageTree| {
-                (0..64).map(|page| sysmem_pte_at(tree, VA + page * PAGE_4K)).collect::<std::vec::Vec<_>>()
+                (0..64)
+                    .map(|page| sysmem_pte_at(tree, VA + page * PAGE_4K))
+                    .collect::<std::vec::Vec<_>>()
             };
             let before = ptes(&tree);
             assert!(before.iter().all(|&pte| pte != 0));
@@ -22381,14 +23474,23 @@ mod tests {
             let base = VA + first * PAGE_4K;
             let at = tree.pages.as_slice()[big].phys + chunk * 8;
             fake_vid_mem::with(|f| f.fail_read_at = Some(at));
-            let failure =
-                map_sysmem_from(&mut tree, base, 64 - first, false, |page| dma(0x8_0000_0000, first + page))
-                    .unwrap_err();
+            let failure = map_sysmem_from(&mut tree, base, 64 - first, false, |page| {
+                dma(0x8_0000_0000, first + page)
+            })
+            .unwrap_err();
             fake_vid_mem::with(|f| f.fail_read_at = None);
-            assert_eq!((failure.status, failure.mapped_bytes), (status::NO_MEMORY, mapped * PAGE_4K));
+            assert_eq!(
+                (failure.status, failure.mapped_bytes),
+                (status::NO_MEMORY, mapped * PAGE_4K)
+            );
             assert_eq!(ptes(&tree), before, "chunk {chunk}");
             let rollback = locked(|| {
-                finish_or_rollback_external_map(&mut tree, base, failure.mapped_bytes, Some(failure.status))
+                finish_or_rollback_external_map(
+                    &mut tree,
+                    base,
+                    failure.mapped_bytes,
+                    Some(failure.status),
+                )
             });
             assert_eq!(rollback, status::NO_MEMORY);
             assert_eq!(ptes(&tree), before, "chunk {chunk}");
@@ -22408,16 +23510,27 @@ mod tests {
         let base = VA - HEAD * PAGE_4K;
         let _tlb = TlbInvalidateGuard::completes();
         for writer in ["single segment", "batched lookup", "peer BAR1"] {
-            for (landed, unreadable, live) in
-                [(0, false, 0), (1, false, 1), (2, false, 1), (3, false, 2), (4, false, 2), (0, true, 2)]
-            {
+            for (landed, unreadable, live) in [
+                (0, false, 0),
+                (1, false, 1),
+                (2, false, 1),
+                (3, false, 2),
+                (4, false, 2),
+                (0, true, 2),
+            ] {
                 let case = format!("{writer}, {landed} of 4 landed, unreadable {unreadable}");
                 let _vid = fake_vid_mem::install(GPU, 1, 32);
                 let mut pools = SemaphorePoolTable::new();
                 let mut tree = tree_with_root(GPU);
                 // The window before `VA` has its 4 KiB table, so the 2 MiB PTEs are the only batch of four entries.
                 let kept = VA - PAGE_64K;
-                assert!(locked(|| tree.map_page_4k(kept, PAGE_2M, true, Protection::ReadWrite, true)));
+                assert!(locked(|| tree.map_page_4k(
+                    kept,
+                    PAGE_2M,
+                    true,
+                    Protection::ReadWrite,
+                    true
+                )));
                 let (p0, i0) = locked(|| tree.pde0_alloc(VA)).unwrap();
 
                 fail_batch_after(4, landed);
@@ -22425,9 +23538,10 @@ mod tests {
                 let mapped = if writer == "peer BAR1" {
                     let length = 3 * PAGE_2M;
                     let bus = PHYS - HEAD * PAGE_4K;
-                    let (mapped, st) =
-                        locked(|| map_peer_bar1(&mut tree, base, bus, length, Protection::ReadWrite))
-                            .unwrap_err();
+                    let (mapped, st) = locked(|| {
+                        map_peer_bar1(&mut tree, base, bus, length, Protection::ReadWrite)
+                    })
+                    .unwrap_err();
                     assert_eq!(st, status::NO_MEMORY, "{case}");
                     mapped
                 } else {
@@ -22435,7 +23549,10 @@ mod tests {
                     let single_seg = writer == "single segment";
                     let failure =
                         map_sysmem_from(&mut tree, base, HEAD + 1024, single_seg, dma).unwrap_err();
-                    assert_eq!((failure.status, failure.stage), (status::NO_MEMORY, c"host-pte"));
+                    assert_eq!(
+                        (failure.status, failure.stage),
+                        (status::NO_MEMORY, c"host-pte")
+                    );
                     failure.mapped_bytes
                 };
                 fake_vid_mem::with(|f| {
@@ -22443,13 +23560,19 @@ mod tests {
                     f.fail_reads = false;
                 });
                 assert_eq!(mapped, HEAD * PAGE_4K + live * PAGE_2M, "{case}");
-                let windows = |tree: &SysmemPageTree| [i0, i0 + 1].map(|i| tree.pde0_low(p0, i).unwrap() != 0);
+                let windows = |tree: &SysmemPageTree| {
+                    [i0, i0 + 1].map(|i| tree.pde0_low(p0, i).unwrap() != 0)
+                };
                 assert_eq!(windows(&tree), [landed > 0, landed > 2], "{case}");
 
                 let st = Some(status::NO_MEMORY);
                 locked(|| finish_or_rollback_external_map(&mut tree, base, mapped, st));
                 assert_eq!(windows(&tree), [false; 2], "{case}");
-                assert_eq!(live_ptes(&tree, base, HEAD), [false; HEAD as usize], "{case}");
+                assert_eq!(
+                    live_ptes(&tree, base, HEAD),
+                    [false; HEAD as usize],
+                    "{case}"
+                );
                 assert_eq!(live_ptes(&tree, kept, 1), [true], "{case}");
                 assert!(!tree.is_quarantined(), "{case}");
                 locked(|| tree.destroy(&mut pools));
@@ -22469,7 +23592,15 @@ mod tests {
         let cases: [(u64, &[Batch]); 2] = [
             // 64 KiB-aligned where the VA is: 8 pages, chunks 1 and 2..32, then chunks 0 and 1 and 5 pages. The first
             // chunk of a window is written with its new table.
-            (0x5_0001_8000, &[(8, 0, 1), (30, 8 + 16, 16), (1, 504 + 16, 16), (5, 504 + 32, 1)]),
+            (
+                0x5_0001_8000,
+                &[
+                    (8, 0, 1),
+                    (30, 8 + 16, 16),
+                    (1, 504 + 16, 16),
+                    (5, 504 + 32, 1),
+                ],
+            ),
             // 4 KiB off, so no chunk is
             (0x5_0001_9000, &[(504, 0, 1), (37, 504, 1)]),
         ];
@@ -22494,16 +23625,26 @@ mod tests {
                     let result = map_sysmem_from(&mut tree, VA, PAGES, single_seg, dma);
                     let counted = result.map_or_else(
                         |failed| {
-                            assert_eq!((failed.status, failed.stage), (status::NO_MEMORY, c"host-pte"));
+                            assert_eq!(
+                                (failed.status, failed.stage),
+                                (status::NO_MEMORY, c"host-pte")
+                            );
                             failed.mapped_bytes / PAGE_4K
                         },
                         |()| PAGES,
                     );
                     assert_eq!(counted, mapped, "{case}");
                     for page in 0..PAGES {
-                        let want =
-                            if page < mapped { expected_sysmem_pte(dma(page), false) } else { 0 };
-                        assert_eq!(sysmem_pte_at(&tree, VA + page * PAGE_4K), want, "page {page}, {case}");
+                        let want = if page < mapped {
+                            expected_sysmem_pte(dma(page), false)
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            sysmem_pte_at(&tree, VA + page * PAGE_4K),
+                            want,
+                            "page {page}, {case}"
+                        );
                     }
                     let written = fake_vid_mem::with(|f| {
                         f.fail_batch_write_len = None;
@@ -22536,9 +23677,12 @@ mod tests {
             let mut tree = tree_with_root(GPU);
             fail_batch_after(5, 3);
             fake_vid_mem::with(|f| f.fail_nth_batch_zero = refused_clear);
-            assert!(!locked(|| map_global_ctx_buffers(&mut tree, &globals)));
+            assert!(!locked(|| map_global_ctx_buffers(&mut tree, &globals, 0)));
             fake_vid_mem::with(|f| {
-                assert_eq!(f.batch_zeros, 2, "a refused clear must not stop the rollback");
+                assert_eq!(
+                    f.batch_zeros, 2,
+                    "a refused clear must not stop the rollback"
+                );
                 f.fail_batch_write_len = None;
                 f.fail_nth_batch_zero = None;
             });
@@ -22557,7 +23701,7 @@ mod tests {
                 assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE));
             } else {
                 assert_eq!(locked(|| tree.ensure_ready()), Ok(()));
-                assert!(locked(|| map_global_ctx_buffers(&mut tree, &globals)));
+                assert!(locked(|| map_global_ctx_buffers(&mut tree, &globals, 0)));
             }
             locked(|| tree.destroy(&mut pools));
         }
@@ -22567,7 +23711,7 @@ mod tests {
         let _vid = fake_vid_mem::install(GPU, 1, 32);
         let mut tree = tree_with_root(GPU);
         tree.token = TOKEN;
-        assert!(locked(|| map_global_ctx_buffers(&mut tree, &globals)));
+        assert!(locked(|| map_global_ctx_buffers(&mut tree, &globals, 0)));
         page_trees.push(tree);
         let resource = ChannelResource {
             id: 1,
@@ -22584,7 +23728,11 @@ mod tests {
         );
         let tree = find_tree_mut(TOKEN).unwrap();
         assert_eq!(live_ptes(tree, va, 5), [false; 5]);
-        assert_eq!(live_ptes(tree, VA, 8), [true; 8], "the rollback clears only its own range");
+        assert_eq!(
+            live_ptes(tree, VA, 8),
+            [true; 8],
+            "the rollback clears only its own range"
+        );
         assert!(!tree.clear_refused);
         locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
     }
@@ -22640,7 +23788,9 @@ mod tests {
                 f.fail_nth_batch_zero = Some(0);
             });
             let split = SplitTlb::Locked;
-            assert!(!locked(|| tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)));
+            assert!(!locked(
+                || tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)
+            ));
             assert_eq!(table_word(&tree, big_pt, 0), pte_64k);
             assert_eq!(live_ptes(&tree, VA, 16), landed);
 
@@ -22650,7 +23800,9 @@ mod tests {
             fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
             assert_eq!(locked(|| tree.ensure_ready()), Err(status::NO_MEMORY));
             assert!(tree.is_quarantined());
-            assert!(!locked(|| tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)));
+            assert!(!locked(
+                || tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)
+            ));
             assert_eq!(live_ptes(&tree, VA, 16), landed);
 
             // The clear lands; the tree reopens only after the checked invalidate that follows it.
@@ -22671,7 +23823,9 @@ mod tests {
             assert_eq!(locked(|| tree.ensure_ready()), Ok(()));
             assert!(!tree.is_quarantined());
 
-            assert!(locked(|| tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)));
+            assert!(locked(
+                || tree.split_64k_if_valid(p0, i0, VA, small_pt, false, split)
+            ));
             assert_eq!(table_word(&tree, big_pt, 0), 0);
             assert_eq!(live_ptes(&tree, VA, 16), [true; 16]);
             locked(|| tree.destroy(&mut pools));
@@ -23579,7 +24733,11 @@ mod tests {
             assert_eq!(batch_writes(), 1, "the staged windows must not be written");
             for slot in first_slot..256 {
                 let published = slot < first_slot + 16;
-                assert_eq!(tree.read64(p0, slot * 16).unwrap() != 0, published, "slot {slot}");
+                assert_eq!(
+                    tree.read64(p0, slot * 16).unwrap() != 0,
+                    published,
+                    "slot {slot}"
+                );
             }
             assert_eq!(tree.pde0_of(cross_va + 20 * PAGE_2M), None);
         };
@@ -23671,7 +24829,11 @@ mod tests {
                     |page, count| {
                         probes += 1;
                         assert_eq!((page, count), (0, length / PAGE_4K));
-                        if single { Ok(dma) } else { Err(status::NOT_SUPPORTED) }
+                        if single {
+                            Ok(dma)
+                        } else {
+                            Err(status::NOT_SUPPORTED)
+                        }
                     },
                     |page, out| {
                         lookups += 1;
@@ -23683,7 +24845,11 @@ mod tests {
                 )
             });
             assert_eq!(probes, 1);
-            assert_eq!(lookups == 0, single, "a single segment needs no lookup per window");
+            assert_eq!(
+                lookups == 0,
+                single,
+                "a single segment needs no lookup per window"
+            );
             let writes = fake_vid_mem::with(|f| {
                 f.fail_on_batch_write = None;
                 f.batch_writes
@@ -23717,13 +24883,31 @@ mod tests {
             let va = BASE + 236 * PAGE_2M;
             let window = |w: u64| va + w * PAGE_2M;
             let pte = |w: u64| [expected_sysmem_pte(DMA + w * PAGE_2M, false), 0];
-            for (fail, published) in [(None, 40), (Some(1), 0), (Some(2), 16), (Some(3), 20), (Some(4), 36)] {
+            for (fail, published) in [
+                (None, 40),
+                (Some(1), 0),
+                (Some(2), 16),
+                (Some(3), 20),
+                (Some(4), 36),
+            ] {
                 let (result, writes) = map(&mut tree, single, va, 40 * PAGE_2M, DMA, fail);
-                let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
-                assert_eq!((result, writes), (want, fail.unwrap_or(4)), "single {single}, failure {fail:?}");
+                let want = if fail.is_none() {
+                    Ok(())
+                } else {
+                    Err(host_pte_no_mem(published * PAGE_2M))
+                };
+                assert_eq!(
+                    (result, writes),
+                    (want, fail.unwrap_or(4)),
+                    "single {single}, failure {fail:?}"
+                );
                 for w in 0..40 {
                     let want = if w < published { pte(w) } else { [0; 2] };
-                    assert_eq!(entry(&tree, window(w)), want, "single {single}, failure {fail:?}, window {w}");
+                    assert_eq!(
+                        entry(&tree, window(w)),
+                        want,
+                        "single {single}, failure {fail:?}, window {w}"
+                    );
                 }
                 roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
                 assert!((0..40).all(|w| entry(&tree, window(w)) == [0; 2]));
@@ -23731,7 +24915,14 @@ mod tests {
 
             // 2. Window 1 has a 2 MiB PTE with an unmapped page on record. As with `pde0_split::write_2m`, the record is
             //    dropped with the write that maps the page again, and kept with the old PTE when that write fails.
-            let (result, _) = map(&mut tree, single, BASE + PAGE_2M, PAGE_2M, 0xb_0000_0000, None);
+            let (result, _) = map(
+                &mut tree,
+                single,
+                BASE + PAGE_2M,
+                PAGE_2M,
+                0xb_0000_0000,
+                None,
+            );
             assert_eq!(result, Ok(()));
             locked(|| assert!(tree.unmap_range(BASE + PAGE_2M + 4 * PAGE_4K, PAGE_4K)));
             let (p0, _) = tree.pde0_of(BASE).unwrap();
@@ -23739,7 +24930,10 @@ mod tests {
             let (result, writes) = map(&mut tree, single, BASE, 3 * PAGE_2M, DMA, Some(1));
             assert_eq!((result, writes), (Err(host_pte_no_mem(0)), 1));
             assert!(tree.unmapped_record(p0, 1).is_some());
-            assert_eq!(entry(&tree, BASE + PAGE_2M), [expected_sysmem_pte(0xb_0000_0000, false), 0]);
+            assert_eq!(
+                entry(&tree, BASE + PAGE_2M),
+                [expected_sysmem_pte(0xb_0000_0000, false), 0]
+            );
             let (result, writes) = map(&mut tree, single, BASE, 3 * PAGE_2M, DMA, None);
             assert_eq!((result, writes), (Ok(()), 1));
             assert_eq!(tree.unmapped_record(p0, 1), None);
@@ -23752,11 +24946,15 @@ mod tests {
             for (slot, old, pte_pages) in [(8, 0xc_0000_1000u64, 1u32), (32, 0xc_0001_0000, 16)] {
                 let va = BASE + slot * PAGE_2M;
                 for (fail, published) in failures {
-                    let case = std::format!("single {single}, {pte_pages} pages per PTE, failure {fail:?}");
+                    let case = std::format!(
+                        "single {single}, {pte_pages} pages per PTE, failure {fail:?}"
+                    );
                     let (result, _) = map(&mut tree, single, va + 2 * PAGE_2M, PAGE_2M, old, None);
                     assert_eq!(result, Ok(()));
                     let (p0, i0) = tree.pde0_of(va + 2 * PAGE_2M).unwrap();
-                    let tables = |tree: &SysmemPageTree| (tree.find_child(p0, i0), tree.find_big_child(p0, i0));
+                    let tables = |tree: &SysmemPageTree| {
+                        (tree.find_child(p0, i0), tree.find_big_child(p0, i0))
+                    };
                     let linked = (tables(&tree), entry(&tree, va + 2 * PAGE_2M));
                     let table = match linked.0 {
                         (Some(table), None) if pte_pages == 1 => table,
@@ -23764,20 +24962,41 @@ mod tests {
                         other => panic!("{case}: {other:?}"),
                     };
                     let (result, writes) = map(&mut tree, single, va, 5 * PAGE_2M, DMA, fail);
-                    let want = if fail.is_none() { Ok(()) } else { Err(host_pte_no_mem(published * PAGE_2M)) };
-                    assert_eq!((result, writes), (want, fail.unwrap_or(failures.len() - 1)), "{case}");
+                    let want = if fail.is_none() {
+                        Ok(())
+                    } else {
+                        Err(host_pte_no_mem(published * PAGE_2M))
+                    };
+                    assert_eq!(
+                        (result, writes),
+                        (want, fail.unwrap_or(failures.len() - 1)),
+                        "{case}"
+                    );
                     for w in [0, 1, 3, 4] {
                         let want = if w < published { pte(w) } else { [0; 2] };
                         assert_eq!(entry(&tree, va + w * PAGE_2M), want, "{case}, window {w}");
                     }
-                    assert_eq!((tables(&tree), entry(&tree, va + 2 * PAGE_2M)), linked, "{case}");
-                    let table_dma = if published > 2 { DMA + 2 * PAGE_2M } else { old };
+                    assert_eq!(
+                        (tables(&tree), entry(&tree, va + 2 * PAGE_2M)),
+                        linked,
+                        "{case}"
+                    );
+                    let table_dma = if published > 2 {
+                        DMA + 2 * PAGE_2M
+                    } else {
+                        old
+                    };
                     for i in 0..512 / pte_pages {
-                        let want = expected_sysmem_pte(table_dma + u64::from(i * pte_pages) * PAGE_4K, false);
+                        let want = expected_sysmem_pte(
+                            table_dma + u64::from(i * pte_pages) * PAGE_4K,
+                            false,
+                        );
                         assert_eq!(tree.read64(table, i * 8), Some(want), "{case}, PTE {i}");
                     }
                     roll_back(&mut tree, va, host_pte_no_mem(published * PAGE_2M));
-                    assert!([0, 1, 3, 4].iter().all(|w| entry(&tree, va + w * PAGE_2M) == [0; 2]));
+                    assert!([0, 1, 3, 4]
+                        .iter()
+                        .all(|w| entry(&tree, va + w * PAGE_2M) == [0; 2]));
                     assert_eq!(tree.read64(table, 0) == Some(0), published > 2);
                 }
             }
@@ -23786,12 +25005,22 @@ mod tests {
             //    start that is 64 KiB below 2 MiB alignment gives 2 MiB PTEs, and a 2 MiB-aligned start does not.
             for (slot, dma, huge) in [(16, DMA + PAGE_2M - PAGE_64K, true), (20, DMA, false)] {
                 let next = BASE + (slot + 1) * PAGE_2M;
-                let (result, _) =
-                    map(&mut tree, single, next - PAGE_64K, PAGE_64K + 2 * PAGE_2M, dma, None);
+                let (result, _) = map(
+                    &mut tree,
+                    single,
+                    next - PAGE_64K,
+                    PAGE_64K + 2 * PAGE_2M,
+                    dma,
+                    None,
+                );
                 assert_eq!(result, Ok(()));
                 for w in 0..2 {
                     let (p0, i0) = tree.pde0_of(next + w * PAGE_2M).unwrap();
-                    assert_eq!(tree.find_big_child(p0, i0).is_none(), huge, "single {single}, window {w}");
+                    assert_eq!(
+                        tree.find_big_child(p0, i0).is_none(),
+                        huge,
+                        "single {single}, window {w}"
+                    );
                     assert!(tree.find_child(p0, i0).is_none());
                     if huge {
                         assert_eq!(entry(&tree, next + w * PAGE_2M), pte(w + 1));
@@ -23826,10 +25055,17 @@ mod tests {
                 reads
             });
             let (outcome, _) = map_36(&mut tree, Some(reads));
-            assert_eq!(outcome, (Err(host_pte_no_mem(4 * PAGE_4K)), 1), "single {single}");
+            assert_eq!(
+                outcome,
+                (Err(host_pte_no_mem(4 * PAGE_4K)), 1),
+                "single {single}"
+            );
             let (p0, i0) = tree.pde0_of(next).unwrap();
             let big = tree.find_big_child(p0, i0).unwrap();
-            assert!(tree.pages.as_slice()[big].vid(), "the failing read must go through the fake");
+            assert!(
+                tree.pages.as_slice()[big].vid(),
+                "the failing read must go through the fake"
+            );
             let table = tree.find_child(p0, i0).unwrap();
             assert!((0..32u32).all(|page| tree.read64(table, page * 8) == Some(0)));
             let before = tree.find_child(p0, i0 - 1).unwrap();
@@ -23885,7 +25121,9 @@ mod tests {
         });
         assert_eq!(err, Err(PAGE_4K));
         let (p0, i0) = tree.pde0_of(base).unwrap();
-        let pt = tree.find_child(p0, i0).expect("split must publish 4 KiB table");
+        let pt = tree
+            .find_child(p0, i0)
+            .expect("split must publish 4 KiB table");
         let expected_p0 = mmu_v2::make_pte_4k_kind(
             new_phys,
             true,
@@ -23991,7 +25229,12 @@ mod tests {
             (8, 5, false, 19),
             (8, 0, true, 20),
         ];
-        for writer in ["single segment", "batched lookup", "peer BAR1", "video memory"] {
+        for writer in [
+            "single segment",
+            "batched lookup",
+            "peer BAR1",
+            "video memory",
+        ] {
             for (len, landed, unreadable, covered) in cases {
                 for refused_clear in [false, true] {
                     let case = format!(
@@ -24034,7 +25277,10 @@ mod tests {
                     };
                     for slot in [WINDOWS - 1, WINDOWS] {
                         let va = VA + slot * PAGE_2M;
-                        assert_eq!(locked(|| tree.write_pte_2m(va, old(slot))), HugeMapResult::Mapped);
+                        assert_eq!(
+                            locked(|| tree.write_pte_2m(va, old(slot))),
+                            HugeMapResult::Mapped
+                        );
                         assert!(locked(|| tree.unmap_range(va + 4 * PAGE_4K, PAGE_4K)));
                     }
                     let (p0, i0) = tree.pde0_of(VA).unwrap();
@@ -24049,8 +25295,9 @@ mod tests {
                         f.fail_nth_batch_zero = refused_clear.then_some(f.batch_zeros);
                     });
                     assert_eq!(failure, (covered * PAGE_2M, status::NO_MEMORY), "{case}");
-                    let written: std::vec::Vec<u64> =
-                        (0..WINDOWS as u16).map(|slot| tree.pde0_low(p0, slot).unwrap()).collect();
+                    let written: std::vec::Vec<u64> = (0..WINDOWS as u16)
+                        .map(|slot| tree.pde0_low(p0, slot).unwrap())
+                        .collect();
                     if !unreadable {
                         for slot in 0..WINDOWS {
                             let want = slot < covered || slot == WINDOWS - 1;
@@ -24065,12 +25312,28 @@ mod tests {
                     assert_eq!(tree.is_quarantined(), kept, "{case}");
                     assert_eq!(tree.clear_refused, kept, "{case}");
                     for slot in 0..WINDOWS {
-                        let want = if kept || slot >= covered { written[slot as usize] } else { 0 };
-                        assert_eq!(tree.pde0_low(p0, slot as u16), Some(want), "{case}, slot {slot}");
+                        let want = if kept || slot >= covered {
+                            written[slot as usize]
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            tree.pde0_low(p0, slot as u16),
+                            Some(want),
+                            "{case}, slot {slot}"
+                        );
                     }
                     let last_kept = kept || covered < WINDOWS;
-                    assert_eq!(tree.unmapped_record(p0, WINDOWS as u16 - 1).is_some(), last_kept, "{case}");
-                    assert_eq!(tree.pde0_low(p0, WINDOWS as u16), Some(old(WINDOWS)), "{case}");
+                    assert_eq!(
+                        tree.unmapped_record(p0, WINDOWS as u16 - 1).is_some(),
+                        last_kept,
+                        "{case}"
+                    );
+                    assert_eq!(
+                        tree.pde0_low(p0, WINDOWS as u16),
+                        Some(old(WINDOWS)),
+                        "{case}"
+                    );
                     assert!(tree.unmapped_record(p0, WINDOWS as u16).is_some(), "{case}");
                     if !refused_clear {
                         assert_eq!(map(&mut tree), Ok(()), "{case}");
@@ -24100,17 +25363,26 @@ mod tests {
                     let va = VA + slot * PAGE_2M;
                     let phys = 0xa_0000_0000 + slot * PAGE_2M;
                     if slot == 2 {
-                        assert!(locked(|| tree.map_page_4k(va, phys, true, Protection::ReadWrite, true)));
+                        assert!(locked(|| tree.map_page_4k(
+                            va,
+                            phys,
+                            true,
+                            Protection::ReadWrite,
+                            true
+                        )));
                         continue;
                     }
                     let pages = if slot == 4 { 16 } else { 512 };
-                    let mapped = map_sysmem_from(&mut tree, va, pages, true, |page| phys + page * PAGE_4K);
+                    let mapped =
+                        map_sysmem_from(&mut tree, va, pages, true, |page| phys + page * PAGE_4K);
                     assert_eq!(mapped, Ok(()));
                 }
                 let (p0, _) = tree.pde0_of(VA).unwrap();
                 let small = tree.find_child(p0, 2).unwrap();
                 let big = tree.find_big_child(p0, 4).unwrap();
-                assert!(locked(|| tree.unmap_range(VA + 3 * PAGE_2M + 4 * PAGE_4K, PAGE_4K)));
+                assert!(locked(
+                    || tree.unmap_range(VA + 3 * PAGE_2M + 4 * PAGE_4K, PAGE_4K)
+                ));
                 tree.set_pending_split_slot(p0, 3, true);
 
                 fake_vid_mem::with(|f| {
@@ -24118,27 +25390,52 @@ mod tests {
                     f.fail_nth_batch_zero = Some(refused);
                 });
                 let split = SplitTlb::Locked;
-                assert!(!locked(|| tree.unmap_range_with(VA, 7 * PAGE_2M, split, best_effort)));
+                assert!(!locked(|| tree.unmap_range_with(
+                    VA,
+                    7 * PAGE_2M,
+                    split,
+                    best_effort
+                )));
                 let clears = fake_vid_mem::with(|f| {
                     f.fail_nth_batch_zero = None;
                     f.batch_zeros
                 });
-                assert_eq!(clears, if best_effort { CLEARS.len() } else { refused + 1 });
+                assert_eq!(
+                    clears,
+                    if best_effort {
+                        CLEARS.len()
+                    } else {
+                        refused + 1
+                    }
+                );
                 let live = |tree: &SysmemPageTree, slot: u16| match slot {
                     2 => table_word(tree, small, 0) != 0,
                     4 => table_word(tree, big, 0) != 0,
                     _ => tree.pde0_low(p0, slot).unwrap() != 0,
                 };
                 for (nth, slots) in CLEARS.iter().enumerate() {
-                    let want = if best_effort { nth == refused } else { nth >= refused };
+                    let want = if best_effort {
+                        nth == refused
+                    } else {
+                        nth >= refused
+                    };
                     for &slot in *slots {
-                        assert_eq!(live(&tree, slot), want, "{best_effort}, {refused}, slot {slot}");
+                        assert_eq!(
+                            live(&tree, slot),
+                            want,
+                            "{best_effort}, {refused}, slot {slot}"
+                        );
                     }
                 }
                 assert_eq!(tree.unmapped_record(p0, 3).is_some(), live(&tree, 3));
                 assert_eq!(tree.pending_split_slot(p0, 3), live(&tree, 3));
 
-                assert!(locked(|| tree.unmap_range_with(VA, 7 * PAGE_2M, split, best_effort)));
+                assert!(locked(|| tree.unmap_range_with(
+                    VA,
+                    7 * PAGE_2M,
+                    split,
+                    best_effort
+                )));
                 assert!((0..7).all(|slot| !live(&tree, slot)));
                 assert_eq!(tree.unmapped_record(p0, 3), None);
                 assert!(!tree.pending_split_slot(p0, 3));
@@ -24159,7 +25456,9 @@ mod tests {
             let _vid = fake_vid_mem::install(GPU, 1, 32);
             let mut pools = SemaphorePoolTable::new();
             let mut tree = tree_with_root(GPU);
-            let mapped = map_sysmem_from(&mut tree, VA, 16, true, |page| 0xa_0000_0000 + page * PAGE_4K);
+            let mapped = map_sysmem_from(&mut tree, VA, 16, true, |page| {
+                0xa_0000_0000 + page * PAGE_4K
+            });
             assert_eq!(mapped, Ok(()));
             let (p0, i0) = tree.pde0_of(VA).unwrap();
             let big = tree.find_big_child(p0, i0).unwrap();
@@ -24180,16 +25479,24 @@ mod tests {
                 f.batch_zeros = 0;
                 f.fail_nth_batch_zero = refused;
             });
-            assert_eq!(locked(|| tree.unmap_pde0_2m_run(p0, i0, 1, true)), refused.is_none());
+            assert_eq!(
+                locked(|| tree.unmap_pde0_2m_run(p0, i0, 1, true)),
+                refused.is_none()
+            );
             fake_vid_mem::with(|f| f.fail_nth_batch_zero = None);
             assert_eq!(table_word(&tree, big, 0) != 0, refused == Some(0));
             assert_eq!(table_word(&tree, small, 0) != 0, refused == Some(1));
-            let owed = tree.pending_big_restore.map(|p| (p.restore_big, p.clear_small, p.pte_64k));
+            let owed = tree
+                .pending_big_restore
+                .map(|p| (p.restore_big, p.clear_small, p.pte_64k));
             assert_eq!(owed, refused.map(|nth| (nth == 0, nth == 1, 0)));
             assert!(tree.tlb_rollback_pending, "refused {refused:?}");
 
             assert_eq!(locked(|| tree.ensure_ready()), Ok(()));
-            assert_eq!((table_word(&tree, big, 0), table_word(&tree, small, 0)), (0, 0));
+            assert_eq!(
+                (table_word(&tree, big, 0), table_word(&tree, small, 0)),
+                (0, 0)
+            );
             locked(|| tree.destroy(&mut pools));
         }
     }
@@ -24302,13 +25609,19 @@ mod tests {
         let mapped = unsafe { pte.read_volatile() };
         assert_ne!(mapped & 1, 0);
         watched.set((pte, mapped));
-        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0000_0000, resources[0].size), Ok(()));
+        assert_eq!(
+            backend.unmap_channel_resource(TOKEN, 0x4_0000_0000, resources[0].size),
+            Ok(())
+        );
         assert_eq!(watched.get().1, 0);
         watched.set((ptr::null(), 0));
         assert_eq!(flushes.get(), 3);
         assert!(!find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
         let _tlb_fail = TlbInvalidateGuard::fails();
-        assert_eq!(backend.unmap_channel_resource(TOKEN, 0x4_0010_0000, resources[1].size), Ok(()));
+        assert_eq!(
+            backend.unmap_channel_resource(TOKEN, 0x4_0010_0000, resources[1].size),
+            Ok(())
+        );
         assert_eq!(flushes.get(), 4);
         assert!(find_tree_mut(TOKEN).unwrap().tlb_rollback_pending);
     }
@@ -24509,11 +25822,19 @@ mod tests {
                 let page_trees = PageTreesTestGuard::lock();
                 let mut tree = tree_with_root(GPU);
                 tree.token = TOKEN;
-                assert!(tree.map_page_4k(VA + PAGE_64K, PAGE_2M, true, Protection::ReadWrite, true));
+                assert!(tree.map_page_4k(
+                    VA + PAGE_64K,
+                    PAGE_2M,
+                    true,
+                    Protection::ReadWrite,
+                    true
+                ));
                 page_trees.push(tree);
                 let mut backend = KernelUvmBackend::default();
                 let next = |backend: &mut KernelUvmBackend| {
-                    backend.map_channel_resource(TOKEN, &resource, VA + PAGE_2M).unwrap()
+                    backend
+                        .map_channel_resource(TOKEN, &resource, VA + PAGE_2M)
+                        .unwrap()
                 };
 
                 let tlb = TlbInvalidateGuard::fails();
@@ -24608,14 +25929,23 @@ mod tests {
                 let mut tree = tree_with_root(GPU);
                 tree.token = TOKEN;
                 // the 4 KiB table is there already, so every SKED page is one scalar write
-                assert!(tree.map_page_4k(VA + PAGE_64K, PAGE_2M, true, Protection::ReadWrite, true));
+                assert!(tree.map_page_4k(
+                    VA + PAGE_64K,
+                    PAGE_2M,
+                    true,
+                    Protection::ReadWrite,
+                    true
+                ));
                 page_trees.push(tree);
                 let mut backend = KernelUvmBackend::default();
                 let refuse = || fake_vid_mem::with(|f| f.fail_nth_batch_zero = Some(f.batch_zeros));
                 match case {
                     0 => {
                         let _tlb = TlbInvalidateGuard::completes();
-                        assert_eq!(backend.map_sked_reflected(TOKEN, VA, LENGTH), Ok(status::OK));
+                        assert_eq!(
+                            backend.map_sked_reflected(TOKEN, VA, LENGTH),
+                            Ok(status::OK)
+                        );
                         refuse();
                         assert_eq!(backend.unmap_sked_reflected(TOKEN, VA, LENGTH), Ok(()));
                     }
@@ -24635,9 +25965,16 @@ mod tests {
                 }
                 let _tlb = TlbInvalidateGuard::completes();
                 let tree = find_tree_mut(TOKEN).unwrap();
-                assert!(live_ptes(tree, VA, 3)[0], "case {case}: the refused clear left the page");
+                assert!(
+                    live_ptes(tree, VA, 3)[0],
+                    "case {case}: the refused clear left the page"
+                );
                 assert_eq!(tree.flush_tlb_checked(), Ok(()));
-                assert_eq!(tree.ensure_ready(), Err(status::INVALID_STATE), "case {case}");
+                assert_eq!(
+                    tree.ensure_ready(),
+                    Err(status::INVALID_STATE),
+                    "case {case}"
+                );
             });
         }
     }
@@ -24748,14 +26085,8 @@ mod tests {
         assert_eq!(
             // SAFETY: serialized under `_rm_lock` with an exclusive test RM node.
             unsafe {
-                (&mut *rm_node.node).register_external_user_pages(
-                    client,
-                    device,
-                    H_SYSMEM,
-                    0,
-                    OS_TOKEN,
-                    PAGE_4K,
-                )
+                (&mut *rm_node.node)
+                    .register_external_user_pages(client, device, H_SYSMEM, 0, OS_TOKEN, PAGE_4K)
             },
             status::OK
         );
@@ -24806,14 +26137,30 @@ mod tests {
                 .import_resource(&caller, client, device, &mut video, class, 0xed948f, false)
                 .unwrap();
             let backing = nv_rs_core::rmapi::memory::Backing::Video {
-                offset: 0x40_0000, bytes: PAGE_4K, page: PAGE_4K, pte_kind: 0, scatter_id: 0,
+                offset: 0x40_0000,
+                bytes: PAGE_4K,
+                page: PAGE_4K,
+                pte_kind: 0,
+                scatter_id: 0,
             };
             let object = nv_rs_core::rmapi::memory::Object {
-                client, handle: video, gpu: GPU, size: PAGE_4K, backing, p2p: 0, device_read_only: false, duped: false,
+                client,
+                handle: video,
+                gpu: GPU,
+                size: PAGE_4K,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
             };
             node.classes.memory.insert(object).unwrap();
         }
-        let mem_video = RmUserObject { control_fd: -1, client, object: video, kernel_pin: false };
+        let mem_video = RmUserObject {
+            control_fd: -1,
+            client,
+            object: video,
+            kernel_pin: false,
+        };
         assert_eq!(
             backend.map_external(TOKEN, &mem_video, base + PAGE_4K, PAGE_4K, 0, &attrs),
             Ok(status::OK)
@@ -24843,7 +26190,9 @@ mod tests {
     /// that from Ampere on (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`).
     #[test]
     fn the_l2_is_evicted_before_deferred_external_pins_go() {
-        use crate::ga10x_objects::tests::{L2_EVICT, PAGES_FREED, TestGspRegsGuard, take_cache_ops};
+        use crate::ga10x_objects::tests::{
+            take_cache_ops, TestGspRegsGuard, L2_EVICT, PAGES_FREED,
+        };
         use nv_rs_core::rmapi::memory::{Backing, Object};
         const GPU: u32 = 43;
         const TOKEN: u64 = 0x4301;
@@ -24883,7 +26232,7 @@ mod tests {
         };
         let mut backend = KernelUvmBackend::default();
         for (boot42, evict) in [
-            (0x1660_00a1, &[][..]),    // TU106
+            (0x1660_00a1, &[][..]),   // TU106
             (0x1720_00a1, &L2_EVICT), // GA102
             (0x1920_00a1, &L2_EVICT), // AD102
         ] {

@@ -17,14 +17,8 @@ mod codegen_audit;
 mod device_software;
 #[cfg(not(nv_rs_edu_guest))]
 mod devinit_bringup;
-#[cfg(not(nv_rs_edu_guest))]
-mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod dma;
-#[cfg(not(nv_rs_edu_guest))]
-mod gp100_devinit;
-#[cfg(not(nv_rs_edu_guest))]
-mod gp100_pmu_reset;
 #[allow(dead_code)]
 mod fault_bar2;
 #[allow(dead_code)]
@@ -66,6 +60,15 @@ mod ga10x_mem;
 mod ga10x_objects;
 #[cfg(not(nv_rs_edu_guest))]
 mod ga10x_scrub;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_devinit;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp100_pmu_reset;
+#[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
+mod gp100_signed_gr;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp104_pmu_i2c;
 #[allow(dead_code)]
 mod gpu;
 #[allow(dead_code)]
@@ -153,9 +156,9 @@ mod timer_event;
 mod uvm_interface_ffi;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_kchan;
+mod uvm_node;
 #[cfg(not(nv_rs_edu_guest))]
 mod uvm_r620;
-mod uvm_node;
 #[allow(dead_code)]
 mod vram;
 #[allow(dead_code)]

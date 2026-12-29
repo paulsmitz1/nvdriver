@@ -15,9 +15,9 @@ use crate::kernel_vec::AutoKernelVec;
 use crate::kernel_vec::KernelVec;
 #[cfg(not(nv_rs_edu_guest))]
 use core::ffi::c_void;
-use core::{mem::MaybeUninit, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::{mem::MaybeUninit, ptr, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::multi_gpu::{PeerLink, INVALID_PEER_ID};
 #[cfg(not(nv_rs_edu_guest))]
@@ -31,15 +31,15 @@ use nv_rs_core::uvm::interface_abi::{
 };
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::UvmSysmemReclaim;
-use nv_rs_core::uvm::interface_dispatch::{
-    run_teardown, BridgeOwner, FaultDeviceHandles, PmaRange, PmaStorage, TeardownLocks,
-    UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo,
-    UvmPageDirectoryRoot, UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS,
-    NV_ERR_INSUFFICIENT_RESOURCES, NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED,
-};
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::uvm::interface_dispatch::{
     defer_or_release, PendingUnpins, MAX_UVM_RETAINED_CHANNELS,
+};
+use nv_rs_core::uvm::interface_dispatch::{
+    run_teardown, BridgeOwner, FaultDeviceHandles, PmaRange, PmaStorage, TeardownLocks,
+    UvmChannelScope, UvmDestroyParent, UvmGpuDescriptor, UvmGpuPlatformInfo, UvmPageDirectoryRoot,
+    UvmSysmemBacking, MAX_UVM_ACCESS_BITS_BUFS, NV_ERR_INSUFFICIENT_RESOURCES,
+    NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED,
 };
 
 unsafe extern "C" {
@@ -232,12 +232,20 @@ fn retry_backing_recovery(
 #[cfg(not(nv_rs_edu_guest))]
 impl PageDirectoryBacking {
     #[inline(never)]
-    fn pin(va_space: u64, rm_space_id: u64, gpu_id: u32, requested: UvmPageDirectoryRoot) -> Result<UvmPageDirectoryRoot, NvStatus> {
+    fn pin(
+        va_space: u64,
+        rm_space_id: u64,
+        gpu_id: u32,
+        requested: UvmPageDirectoryRoot,
+    ) -> Result<UvmPageDirectoryRoot, NvStatus> {
         let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
         let phys = requested.phys;
         if let Some(backing) = backings.iter().find(|b| {
-            b.va_space == va_space && b.rm_space_id == rm_space_id && b.gpu_id == gpu_id
-                && b.phys == phys && b.root.vidmem == requested.vidmem
+            b.va_space == va_space
+                && b.rm_space_id == rm_space_id
+                && b.gpu_id == gpu_id
+                && b.phys == phys
+                && b.root.vidmem == requested.vidmem
         }) {
             return Ok(backing.root);
         }
@@ -249,9 +257,19 @@ impl PageDirectoryBacking {
         } else {
             Self::pin_system(phys, gpu_id)?
         };
-        let root = UvmPageDirectoryRoot { phys: dma, vidmem: requested.vidmem };
+        let root = UvmPageDirectoryRoot {
+            phys: dma,
+            vidmem: requested.vidmem,
+        };
         let _ = backings.push(Self {
-            va_space, rm_space_id, gsp_pending: false, gsp_recovery: None, gpu_id, phys, root, dev,
+            va_space,
+            rm_space_id,
+            gsp_pending: false,
+            gsp_recovery: None,
+            gpu_id,
+            phys,
+            root,
+            dev,
         });
         HAS_PENDING_BACKINGS.store(true, Ordering::Relaxed);
         Ok(root)
@@ -264,7 +282,10 @@ impl PageDirectoryBacking {
             let mut dma = 0;
             unsafe extern "C" {
                 fn nv_rs_uvm_pin_system_root(
-                    gpu_id: u32, phys: u64, dev: *mut *mut c_void, dma: *mut u64,
+                    gpu_id: u32,
+                    phys: u64,
+                    dev: *mut *mut c_void,
+                    dma: *mut u64,
                 ) -> u32;
             }
             let status = NvStatus(nv_rs_uvm_pin_system_root(_gpu_id, phys, &mut dev, &mut dma));
@@ -290,7 +311,10 @@ impl PageDirectoryBacking {
         for backing in backings.iter_mut().filter(|b| b.rm_space_id == space_id) {
             backing.gsp_pending = true;
         }
-        if let Some(candidate) = backings.iter_mut().find(|b| b.rm_space_id == space_id && b.root == root) {
+        if let Some(candidate) = backings
+            .iter_mut()
+            .find(|b| b.rm_space_id == space_id && b.root == root)
+        {
             candidate.gsp_recovery = Some(recovery);
         }
     }
@@ -313,7 +337,9 @@ impl PageDirectoryBacking {
         let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
         let Some((gpu, root, recovery)) = backings.iter_mut().find_map(|b| {
             if b.rm_space_id == space_id {
-                b.gsp_recovery.as_mut().map(|recovery| (b.gpu_id, b.root, recovery))
+                b.gsp_recovery
+                    .as_mut()
+                    .map(|recovery| (b.gpu_id, b.root, recovery))
             } else {
                 None
             }
@@ -324,17 +350,22 @@ impl PageDirectoryBacking {
             return Err(status::INVALID_STATE);
         }
         let running = crate::ga10x::get(gpu).is_some();
-        let handle = unsafe { rm::uvm_rm_space_handle(space_id, |client, handle| {
-            !running || crate::gsp_route::ga10x_page_directory_target(client, handle)
-                .is_some_and(|(target, _)| gpu == target)
-        }) };
+        let handle = unsafe {
+            rm::uvm_rm_space_handle(space_id, |client, handle| {
+                !running
+                    || crate::gsp_route::ga10x_page_directory_target(client, handle)
+                        .is_some_and(|(target, _)| gpu == target)
+            })
+        };
         if let Some((client, handle)) = handle {
             recovery.retry(
                 |directory| update_rm_directory(client, handle, directory),
-                || if running {
-                    unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }
-                } else {
-                    Ok(())
+                || {
+                    if running {
+                        unsafe { rm::flush_gpu_tlb_checked(gpu, root.phys) }
+                    } else {
+                        Ok(())
+                    }
                 },
             )?;
         } else if running {
@@ -349,7 +380,9 @@ impl PageDirectoryBacking {
 
     fn fb_in_use(gpu_id: u32, range: &core::ops::Range<u64>) -> bool {
         let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
-        backings.iter().any(|b| b.gpu_id == gpu_id && b.root.vidmem && range.contains(&b.root.phys))
+        backings
+            .iter()
+            .any(|b| b.gpu_id == gpu_id && b.root.vidmem && range.contains(&b.root.phys))
     }
 }
 
@@ -370,7 +403,12 @@ pub(crate) fn test_system_root_dma(phys: u64) -> u64 {
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn test_system_root_backings() -> usize {
-    unsafe { (&*ptr::addr_of!(ROOT_BACKINGS)).iter().filter(|b| !b.root.vidmem).count() }
+    unsafe {
+        (&*ptr::addr_of!(ROOT_BACKINGS))
+            .iter()
+            .filter(|b| !b.root.vidmem)
+            .count()
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -593,7 +631,10 @@ unsafe fn unpin_channel_or_defer(retained: u64) {
             retained,
             |retained| {
                 let queued = (&mut *ptr::addr_of_mut!(PENDING_CHANNEL_UNPINS)).push(retained);
-                debug_assert!(queued, "each retained-channel slot is released once per drain");
+                debug_assert!(
+                    queued,
+                    "each retained-channel slot is released once per drain"
+                );
                 if queued {
                     schedule_retirement_retry(true);
                 }
@@ -627,7 +668,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_pages(
     gpfifo_size: usize,
 ) -> u32 {
     let _guard = unsafe { LockGuard::acquire() };
-    let pages = RetainedBridgeChanPages { channel, userd_cpu, userd_size, gpfifo_cpu, gpfifo_size };
+    let pages = RetainedBridgeChanPages {
+        channel,
+        userd_cpu,
+        userd_size,
+        gpfifo_cpu,
+        gpfifo_size,
+    };
     unsafe {
         let iface = iface_mut();
         if let Some(index) = iface.channel_slot_index(channel) {
@@ -649,7 +696,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_pages(
 fn reclaim_retained_bridge_chan_pages(iface: &UvmInterfaceRegistry) {
     let retained = unsafe { &mut *ptr::addr_of_mut!(RETAINED_BRIDGE_CHAN_PAGES) };
     for slot in retained {
-        if slot.as_ref().is_some_and(|pages| !iface.has_channel(pages.channel))
+        if slot
+            .as_ref()
+            .is_some_and(|pages| !iface.has_channel(pages.channel))
             && let Some(pages) = slot.take()
         {
             pages.free();
@@ -665,10 +714,16 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
             let outcome = if engines.uvm_lifetime_retired(backing.lifetime) {
                 UvmSysmemReclaim::Released
             } else if retry_unmap
-                && let Some(engine) = engines.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
+                && let Some(engine) =
+                    engines.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
             {
                 if can_retry {
-                    UvmSysmemReclaim::Retried(engine.uvm_unmap_sysmem(backing, va, bytes, active_pde3))
+                    UvmSysmemReclaim::Retried(engine.uvm_unmap_sysmem(
+                        backing,
+                        va,
+                        bytes,
+                        active_pde3,
+                    ))
                 } else {
                     UvmSysmemReclaim::Deferred
                 }
@@ -688,18 +743,25 @@ fn reclaim_engine_backings(iface: &mut UvmInterfaceRegistry, retry_unmap: bool) 
 const CHANNEL_RETIRE_ATTEMPTS_PER_PASS: usize = 2;
 
 #[inline(never)]
-fn retire_channel_batch(iface: &mut UvmInterfaceRegistry, scope: Option<UvmChannelScope>) -> NvStatus {
+fn retire_channel_batch(
+    iface: &mut UvmInterfaceRegistry,
+    scope: Option<UvmChannelScope>,
+) -> NvStatus {
     let mut cursor = iface.retiring_channel_pass(scope);
     let mut attempts = 0;
     let mut first_error = NvStatus::OK;
-    while let Some((index, channel, hardware)) = iface.next_retiring_channel_from(&mut cursor, scope) {
+    while let Some((index, channel, hardware)) =
+        iface.next_retiring_channel_from(&mut cursor, scope)
+    {
         if hardware.is_some() {
             #[cfg(not(nv_rs_edu_guest))]
-            if scope.is_none() && hardware.is_some_and(|(gpu, lifetime)| {
-                !crate::rmapi_node::with_uvm_backing(|engines, _| {
-                    engines.uvm_engine_with_lifetime(gpu, lifetime).is_some()
+            if scope.is_none()
+                && hardware.is_some_and(|(gpu, lifetime)| {
+                    !crate::rmapi_node::with_uvm_backing(|engines, _| {
+                        engines.uvm_engine_with_lifetime(gpu, lifetime).is_some()
+                    })
                 })
-            }) {
+            {
                 continue;
             }
             if attempts == CHANNEL_RETIRE_ATTEMPTS_PER_PASS {
@@ -752,7 +814,8 @@ fn retry_gsp_root_recovery_batch() {
         let mut last = None;
         for _ in 0..ATTEMPTS_PER_PASS {
             let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
-            let next = backings.iter()
+            let next = backings
+                .iter()
                 .filter(|backing| backing.gsp_recovery.is_some())
                 .map(|backing| backing.rm_space_id)
                 .filter(|&id| last.is_none_or(|previous| order(id) > order(previous)))
@@ -763,7 +826,9 @@ fn retry_gsp_root_recovery_batch() {
             retry_needed |= PageDirectoryBacking::try_gsp_recovery(space_id).is_err();
         }
         let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
-        retry_needed |= backings.iter().any(|backing| backing.gsp_recovery.is_some());
+        retry_needed |= backings
+            .iter()
+            .any(|backing| backing.gsp_recovery.is_some());
     }
     schedule_retirement_retry(retry_needed);
 }
@@ -784,7 +849,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
         crate::rmapi_node::with_uvm_backing(|engines, node| {
             let backings = unsafe { &mut *ptr::addr_of_mut!(ROOT_BACKINGS) };
             backings.retain_unordered(|b| {
-                let registered = iface.vas_hw_roots(b.va_space)
+                let registered = iface
+                    .vas_hw_roots(b.va_space)
                     .is_some_and(|(gpu, _, root)| gpu == b.gpu_id && root == b.root);
                 let rm_in_use = b.rm_space_id != 0
                     && (engines.pt_quiescence_unconfirmed(b.gpu_id)
@@ -792,7 +858,12 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
                         || b.gsp_recovery.is_some()
                         || (b.gsp_pending && crate::ga10x::get(b.gpu_id).is_some())
                         || node.is_some_and(|node| {
-                            node.classes.root_in_use(b.rm_space_id, b.gpu_id, b.root.phys, !b.root.vidmem)
+                            node.classes.root_in_use(
+                                b.rm_space_id,
+                                b.gpu_id,
+                                b.root.phys,
+                                !b.root.vidmem,
+                            )
                         }));
                 registered || rm_in_use || engines.uvm_system_root_in_use(b.gpu_id, b.root)
             });
@@ -847,7 +918,10 @@ fn schedule_retirement_retry(pending: bool) {
     if pending {
         TEST_RETIREMENT_RETRY_COUNT.with(|count| count.set(count.get() + 1));
     }
-    #[cfg(all(any(nv_rs_edu_guest, feature = "host"), not(all(test, not(nv_rs_edu_guest)))))]
+    #[cfg(all(
+        any(nv_rs_edu_guest, feature = "host"),
+        not(all(test, not(nv_rs_edu_guest)))
+    ))]
     let _ = pending;
 }
 
@@ -901,20 +975,31 @@ unsafe fn register_live_gpu_inner(
     uuid: [u8; 16],
     pci_device_id: u32,
     fb_size_bytes: u64,
-    legacy_arch: Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32, u32, bool)>,
+    legacy_arch: Option<(
+        nv_rs_core::gpu::chip_arch::ArchFamily,
+        u32,
+        u32,
+        bool,
+        Option<[Option<u8>; 9]>,
+    )>,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
+    active_nvlink_mask: u32,
 ) {
     unsafe {
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
-        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
+        desc.active_nvlink_mask = active_nvlink_mask;
+        if let Some((family, gpu_arch, gpu_implementation, ecc_enabled, copy_runlists)) =
+            legacy_arch
+        {
             desc.family = family;
             desc.gpu_arch = gpu_arch;
             desc.gpu_implementation = gpu_implementation;
             desc.ecc_enabled = ecc_enabled;
+            desc.copy_runlists = copy_runlists;
         }
         desc.gpu_id = gpu_id;
         desc.pci_dev_cookie = pci_dev_cookie;
@@ -966,6 +1051,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_cpu,
             fault_ring_size,
             pma_window,
+            0,
         );
     }
 }
@@ -988,6 +1074,8 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_arch: u32,
     gpu_implementation: u32,
     ecc_enabled: bool,
+    copy_runlists: Option<[Option<u8>; 9]>,
+    active_nvlink_mask: u32,
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
@@ -998,12 +1086,19 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             uuid,
             pci_device_id,
             fb_size_bytes,
-            Some((family, gpu_arch, gpu_implementation, ecc_enabled)),
+            Some((
+                family,
+                gpu_arch,
+                gpu_implementation,
+                ecc_enabled,
+                copy_runlists,
+            )),
             pci_dev_cookie,
             bar0_vaddr,
             0,
             0,
             pma_window,
+            active_nvlink_mask,
         );
     }
 }
@@ -1144,7 +1239,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_destroy(session: u64) -> u32 {
             }
             (if st == NvStatus::OK { finish_st } else { st }, count)
         } else {
-            (if st == NvStatus::OK { status::BUSY_RETRY } else { st }, 0)
+            (
+                if st == NvStatus::OK {
+                    status::BUSY_RETRY
+                } else {
+                    st
+                },
+                0,
+            )
         }
     };
     free_retired_access_bits_bufs(&ab_bufs[..count]);
@@ -1359,7 +1461,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_fb(
 }
 
 fn vas_has_live_system_root(iface: &UvmInterfaceRegistry, va_space: u64) -> bool {
-    iface.vas_hw_roots(va_space).is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
+    iface
+        .vas_hw_roots(va_space)
+        .is_some_and(|(gpu_id, _, root)| gpu_id != 0 && !root.vidmem)
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -1380,9 +1484,17 @@ fn free_owned_sysmem(cpu_ptr: usize) {
 }
 
 #[inline(never)]
-fn retire_owned_sysmem(iface: &mut UvmInterfaceRegistry, va_space: u64, va: u64, mapped: bool) -> bool {
+fn retire_owned_sysmem(
+    iface: &mut UvmInterfaceRegistry,
+    va_space: u64,
+    va: u64,
+    mapped: bool,
+) -> bool {
     iface.retire_owned_sysmem(va_space, va, |backing, bytes, active_pde3| {
-        if mapped && backing.lifetime != 0 && !crate::rmapi_node::uvm_retire_sysmem(backing, va, bytes, active_pde3) {
+        if mapped
+            && backing.lifetime != 0
+            && !crate::rmapi_node::uvm_retire_sysmem(backing, va, bytes, active_pde3)
+        {
             #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
             queue_backing_reclaim();
             return false;
@@ -1404,12 +1516,25 @@ fn allocate_sysmem(
     if !pages.is_empty() && vas_has_live_system_root(iface, va_space) {
         return Err(NV_ERR_NOT_SUPPORTED);
     }
-    let mut backing = UvmSysmemBacking { cpu_ptr: *cpu_ptr, gpu_id: 0, pde3: 0, pde0: 0, lifetime: 0 };
-    if let Some((gpu_id, _, pde3, pde0)) = iface.vas_hw_info(va_space).filter(|&(gpu, _, root, pd)| {
-        !pages.is_empty() && gpu != 0 && root != 0 && pd != 0
-    }) {
+    let mut backing = UvmSysmemBacking {
+        cpu_ptr: *cpu_ptr,
+        gpu_id: 0,
+        pde3: 0,
+        pde0: 0,
+        lifetime: 0,
+    };
+    if let Some((gpu_id, _, pde3, pde0)) = iface
+        .vas_hw_info(va_space)
+        .filter(|&(gpu, _, root, pd)| !pages.is_empty() && gpu != 0 && root != 0 && pd != 0)
+    {
         let lifetime = iface.vas_hw_lifetime(va_space);
-        backing = UvmSysmemBacking { cpu_ptr: *cpu_ptr, gpu_id, pde3, pde0, lifetime };
+        backing = UvmSysmemBacking {
+            cpu_ptr: *cpu_ptr,
+            gpu_id,
+            pde3,
+            pde0,
+            lifetime,
+        };
     }
     let va = iface.allocate_owned_sysmem(va_space, length, backing, alloc_info)?;
     *cpu_ptr = 0;
@@ -1451,7 +1576,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
             let pages = if page_count == 0 {
                 &[]
             } else {
-                if page_phys_list.is_null() || page_count > (isize::MAX as usize) / size_of::<u64>()
+                if page_phys_list.is_null()
+                    || page_count > (isize::MAX as usize) / size_of::<u64>()
                     || page_count as u64 != length.div_ceil(0x1000)
                 {
                     return Err(NvStatus::INVALID_ARGUMENT);
@@ -1460,7 +1586,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_memory_alloc_sys(
             };
             let _guard = LockGuard::acquire();
             let mut info = *alloc_info;
-            let va = allocate_sysmem(iface_mut(), va_space, length, pages, &mut info, &mut cpu_ptr)?;
+            let va = allocate_sysmem(
+                iface_mut(),
+                va_space,
+                length,
+                pages,
+                &mut info,
+                &mut cpu_ptr,
+            )?;
             *alloc_info = info;
             *gpu_va_out = va;
             Ok(())
@@ -1526,7 +1659,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_own_page_fault_intr(device: u64, own: b
     // giving it back has nvidia_rs service the ring again from the hardware GET. The node lock is taken after the
     // bridge lock is released, as the teardown entry points do, so stopping the worker never waits under `rm_api`.
     #[cfg(not(nv_rs_edu_guest))]
-    if let Err(st) = crate::rmapi_node::with_uvm_backing(|engines, _| engines.set_fault_intr_owner(gpu_id, own)) {
+    if let Err(st) =
+        crate::rmapi_node::with_uvm_backing(|engines, _| engines.set_fault_intr_owner(gpu_id, own))
+    {
         // no slot for the take: refused, and nvidia_rs keeps servicing the ring
         return st.0;
     }
@@ -1646,7 +1781,9 @@ fn finish_retiring_parent(
             let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
             iface.device_destroy(device, |_pin| {
                 #[cfg(not(nv_rs_edu_guest))]
-                unsafe { unpin_or_defer(_pin) };
+                unsafe {
+                    unpin_or_defer(_pin)
+                };
             });
             FAULT_DEVICE_HANDLES.refresh(iface);
             (NvStatus::OK, count)
@@ -1658,7 +1795,9 @@ fn finish_retiring_parent(
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
             let unpin = |_pin: u32| {
                 #[cfg(not(nv_rs_edu_guest))]
-                unsafe { unpin_or_defer(_pin) };
+                unsafe {
+                    unpin_or_defer(_pin)
+                };
             };
             let st = if acknowledge_session {
                 iface.complete_retiring_session(session, unpin)
@@ -1675,8 +1814,9 @@ fn free_retired_access_bits_bufs(ab_bufs: &[MaybeUninit<(u32, u64, u32)>]) {
     let mut retry = false;
     for buffer in ab_bufs {
         let (gpu, generation, handle) = unsafe { buffer.assume_init() };
-        retry |= crate::gsp_bringup::access_bits_buf_free_for_session(gpu, generation, handle, true)
-            != NvStatus::OK;
+        retry |=
+            crate::gsp_bringup::access_bits_buf_free_for_session(gpu, generation, handle, true)
+                != NvStatus::OK;
     }
     schedule_retirement_retry(retry);
 }
@@ -1690,7 +1830,11 @@ fn finish_address_space_destroy(iface: &mut UvmInterfaceRegistry, va_space: u64)
     };
     schedule_retirement_retry(st != NvStatus::OK);
     let destroy_st = iface.address_space_destroy(va_space);
-    if st != NvStatus::OK { st } else { destroy_st }
+    if st != NvStatus::OK {
+        st
+    } else {
+        destroy_st
+    }
 }
 
 fn finish_retiring_tsgs_and_address_spaces(iface: &mut UvmInterfaceRegistry) -> bool {
@@ -1723,12 +1867,25 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) ->
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn update_rm_directory(client: u32, handle: u32, directory: Option<PageDir>) -> Result<(), NvStatus> {
-    let st = unsafe { crate::rmapi_node::set_vaspace_page_directory_full(
-        client, handle, directory.map(|dir| dir.address),
-        directory.map_or(0, |dir| dir.entries), directory.is_some_and(|dir| dir.sysmem),
-    ) };
-    if st == NvStatus::OK { Ok(()) } else { Err(st) }
+fn update_rm_directory(
+    client: u32,
+    handle: u32,
+    directory: Option<PageDir>,
+) -> Result<(), NvStatus> {
+    let st = unsafe {
+        crate::rmapi_node::set_vaspace_page_directory_full(
+            client,
+            handle,
+            directory.map(|dir| dir.address),
+            directory.map_or(0, |dir| dir.entries),
+            directory.is_some_and(|dir| dir.sysmem),
+        )
+    };
+    if st == NvStatus::OK {
+        Ok(())
+    } else {
+        Err(st)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1764,7 +1921,12 @@ unsafe fn set_duplicated_page_directory(
         }
         let previous = rmapi_node::vaspace_page_directory(client, handle);
         let update = rmapi_node::set_vaspace_page_directory_staged(
-            client, handle, Some(root.phys), num_entries, !root.vidmem, false,
+            client,
+            handle,
+            Some(root.phys),
+            num_entries,
+            !root.vidmem,
+            false,
         );
         let st = if gsp {
             let (st, recovery) = GspRootRecovery::after_set(update, previous, || {
@@ -1835,8 +1997,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
             // The stored VA space handle is checked again before anything changes.
             #[cfg(not(nv_rs_edu_guest))]
             {
-                let st =
-                    crate::rmapi_node::uvm_bridge_recheck(owner, user_client, user_va_space, vas_gpu);
+                let st = crate::rmapi_node::uvm_bridge_recheck(
+                    owner,
+                    user_client,
+                    user_va_space,
+                    vas_gpu,
+                );
                 if st != NvStatus::OK {
                     return st.0;
                 }
@@ -1849,7 +2015,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                 user_client,
                 user_va_space,
                 vas_gpu,
-                UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture },
+                UvmPageDirectoryRoot {
+                    phys: phys_address,
+                    vidmem: vidmem_aperture,
+                },
                 num_entries,
             ) {
                 Ok(address) => root_address = address,
@@ -1886,8 +2055,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                     let Some(_node) = NodeTryGuard::acquire() else {
                         return nv_rs_core::uvm::status::BUSY_RETRY.0;
                     };
-                    let mut new =
-                        UvmPageDirectoryRoot { phys: phys_address, vidmem: vidmem_aperture };
+                    let mut new = UvmPageDirectoryRoot {
+                        phys: phys_address,
+                        vidmem: vidmem_aperture,
+                    };
                     #[cfg(not(nv_rs_edu_guest))]
                     if !vidmem_aperture {
                         if num_entries > 512 {
@@ -1920,7 +2091,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
                 }
             }
         }
-        let committed = iface.set_page_directory(va_space, root_address, num_entries, vidmem_aperture, pasid);
+        let committed =
+            iface.set_page_directory(va_space, root_address, num_entries, vidmem_aperture, pasid);
         #[cfg(not(nv_rs_edu_guest))]
         reclaim_backings(iface, false);
         match committed {
@@ -2146,15 +2318,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             let _ = iface.channel_destroy(h);
             return status::INVALID_STATE.0;
         }
-        let (Some(hw_chid), Some(gpfifo_va)) =
-            (iface.channel_hw_chid(h), iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000))
-        else {
+        let (Some(hw_chid), Some(gpfifo_va)) = (
+            iface.channel_hw_chid(h),
+            iface.alloc_internal_gpu_va(gpu_id, gpfifo_bytes, 0x1000),
+        ) else {
             let _ = iface.channel_destroy(h);
             return NV_ERR_INSUFFICIENT_RESOURCES.0;
         };
         let lifetime = iface.vas_hw_lifetime(va_space);
         let Some(mapped) = crate::rmapi_node::uvm_hw_map_range(
-            gpu_id, lifetime, pde3, pde0, gpfifo_va, gpfifo_phys, gpfifo_bytes, false,
+            gpu_id,
+            lifetime,
+            pde3,
+            pde0,
+            gpfifo_va,
+            gpfifo_phys,
+            gpfifo_bytes,
+            false,
         ) else {
             let _ = iface.channel_destroy(h);
             return status::INVALID_STATE.0;
@@ -2166,8 +2346,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
             }
             return st.0;
         }
-        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel(
-            gpu_id, lifetime, u32::from(hw_chid), pde3, gpfifo_va, p.num_gp_fifo_entries, userd_phys,
+        let binding = crate::rmapi_node::uvm_hw_bind_ce_channel_on_runlist(
+            gpu_id,
+            lifetime,
+            u32::from(hw_chid),
+            runlist,
+            pde3,
+            gpfifo_va,
+            p.num_gp_fifo_entries,
+            userd_phys,
         );
         let inst_phys = match binding {
             Ok(inst_phys) => inst_phys,
@@ -2185,7 +2372,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
         iface.channel_set_hw(h, gpu_id, runlist, hw_tsg_id, inst_phys, userd_phys);
         let scratch = &mut *ptr::addr_of_mut!(UVM_RUNLIST_SCRATCH);
         let n = iface.collect_runlist_channels(gpu_id, lifetime, runlist, scratch);
-        let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, lifetime, runlist, &scratch[..n]);
+        let st =
+            crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, lifetime, runlist, &scratch[..n]);
         if st != NvStatus::OK {
             if destroy_channel_hw(iface, h) != NvStatus::OK.0 {
                 *channel_out = h;
@@ -2202,10 +2390,25 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_channel_allocate(
 
 // Keep both locks through the hardware runlist update and the registry removal.
 #[inline(never)]
-unsafe fn retire_channel_gpfifo_mapping(iface: &mut UvmInterfaceRegistry, channel: u64) -> NvStatus {
-    if let Some((gpu_id, pde3, current_pde3, pde0, va, bytes)) = iface.channel_gpfifo_mapping(channel) {
+unsafe fn retire_channel_gpfifo_mapping(
+    iface: &mut UvmInterfaceRegistry,
+    channel: u64,
+) -> NvStatus {
+    if let Some((gpu_id, pde3, current_pde3, pde0, va, bytes)) =
+        iface.channel_gpfifo_mapping(channel)
+    {
         let lifetime = iface.channel_hw_lifetime(channel);
-        let st = unsafe { crate::rmapi_node::uvm_hw_unmap_range(gpu_id, lifetime, pde3, pde0, va, bytes, current_pde3) };
+        let st = unsafe {
+            crate::rmapi_node::uvm_hw_unmap_range(
+                gpu_id,
+                lifetime,
+                pde3,
+                pde0,
+                va,
+                bytes,
+                current_pde3,
+            )
+        };
         if st != NvStatus::OK {
             return st;
         }
@@ -2246,11 +2449,20 @@ unsafe fn retire_channel_hw(iface: &mut UvmInterfaceRegistry, channel: u64) -> u
             }
             // The next runlist image: the channels that stay.
             let n = iface.collect_runlist_channels(gpu_id, lifetime, runlist, scratch);
-            let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(gpu_id, lifetime, runlist, &scratch[..n]);
+            let st = crate::rmapi_node::uvm_hw_submit_ce_runlist(
+                gpu_id,
+                lifetime,
+                runlist,
+                &scratch[..n],
+            );
             if st != NvStatus::OK {
                 return st.0;
             }
-            let st = crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(gpu_id, lifetime, u32::from(hw_chid));
+            let st = crate::rmapi_node::uvm_hw_finish_unbind_ce_channel(
+                gpu_id,
+                lifetime,
+                u32::from(hw_chid),
+            );
             if st != NvStatus::OK {
                 return st.0;
             }
@@ -2297,7 +2509,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_filter_live_channels(
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
         for i in 0..count {
-            live_out.add(i).write(iface.channel_state(handles.add(i).read()) as u8);
+            live_out
+                .add(i)
+                .write(iface.channel_state(handles.add(i).read()) as u8);
         }
     }
     NvStatus::OK.0
@@ -2574,7 +2788,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                         let contig = u8::from(is_video);
                         (
                             u32::from(
-                                backing.pte_kind_on(iface.device_hw_ids(device).map_or(0, |(id, _)| id)),
+                                backing.pte_kind_on(
+                                    iface.device_hw_ids(device).map_or(0, |(id, _)| id),
+                                ),
                             ),
                             u8::from(!is_video),
                             1u8,
@@ -2683,7 +2899,9 @@ fn retained_channel_checked(
         .retained_channel_va_space(retained_channel)
         .and_then(|vas| iface.vas_hw_info(vas))
         .map_or(0, |(id, _, _, _)| id);
-    iface.retained_channel_info(retained_channel, |o, c, h| unsafe { check(o, c, h, vas_gpu) })
+    iface.retained_channel_info(retained_channel, |o, c, h| unsafe {
+        check(o, c, h, vas_gpu)
+    })
 }
 
 /// Recheck the dup-time owner with GPU 0 (peer memory is valid), then check that the
@@ -2773,7 +2991,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
                 let has_lookup = ch_lookup.is_some();
                 // A GSP-hosted channel has no RMAPI table record; fall back
                 // to its GSP object-table submission values instead of
@@ -2806,23 +3024,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                 // `gsp_channel_submission`), so its instance stays valid
                 // and uniquely matchable by fault lookups until the
                 // matching unpin on release.
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
                     if let Some(v) = ch_lookup {
                         v
-                    } else if let Some((_, e, _)) = gsp_submission {
-                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
+                    } else if let Some((_, e, gr)) = gsp_submission {
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, gr, 0, 0)
                     } else {
-                        (0, 0, 0, 0, 0, 0)
+                        (0, 0, 0, 0, true, 0, 0)
                     };
-                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
-                let engine_type = if gr { 1u32 } else { 2u32 };
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
                 // untouched, so the caller's defaults stand.
                 if let Some((_, e, _)) = gsp_submission {
                     if !sysmem_out.is_null() {
-                        *sysmem_out = u32::from(
-                            e.aperture == nv_rs_core::uvm::r620_faults::Aperture::Sys,
-                        );
+                        *sysmem_out =
+                            u32::from(e.aperture == nv_rs_core::uvm::r620_faults::Aperture::Sys);
                     }
                     if !in_subctx_out.is_null() {
                         *in_subctx_out = u32::from(e.in_subctx);
@@ -2850,10 +3066,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = if graphics { ctx_vram } else { 0 };
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = if graphics { ctx_size } else { 0 };
                 }
                 // Publish the submission fields only on a successful RMAPI
                 // lookup or a GSP-hosted fallback. A 580 retain that found
@@ -3002,7 +3218,11 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_bind_channel_resources(
                 *slot = (*resource_ids.add(i), *resource_vas.add(i));
             }
             let st = crate::rmapi_node::uvm_bind_channel_resources(
-                user_client, user_channel, &res_pairs[..n], iface.vas_hw_lifetime(va_space), pde3,
+                user_client,
+                user_channel,
+                &res_pairs[..n],
+                iface.vas_hw_lifetime(va_space),
+                pde3,
             );
             if st != NvStatus::OK {
                 return st.0;
@@ -3238,14 +3458,23 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_destroy_fault_info(device: u64) -> u32 
 
 /// The page size of a PTE/address query (`mapping_page_size`, or 4 KiB when it is 0 or not a power of two), the
 /// number of entries `size` spans, and how many of them fit the caller's buffer (none without a buffer).
-fn page_counts(mapping_page_size: u64, size: u64, buf_null: bool, buf_bytes: u64) -> (u64, u64, u64) {
+fn page_counts(
+    mapping_page_size: u64,
+    size: u64,
+    buf_null: bool,
+    buf_bytes: u64,
+) -> (u64, u64, u64) {
     let page_size = if mapping_page_size != 0 && mapping_page_size.is_power_of_two() {
         mapping_page_size
     } else {
         4096
     };
     let total = size / page_size;
-    let to_write = if buf_null { 0 } else { total.min(buf_bytes / 8) };
+    let to_write = if buf_null {
+        0
+    } else {
+        total.min(buf_bytes / 8)
+    };
     (page_size, total, to_write)
 }
 
@@ -4834,13 +5063,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
                 if !enabled_mask_out.is_null() {
                     let mask_ref = &mut *(enabled_mask_out
                         as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]);
-                    let _ = iface.access_bits_buf_get_info(
-                        device,
-                        h,
-                        &mut dirty,
-                        &mut gran,
-                        mask_ref,
-                    );
+                    let _ =
+                        iface.access_bits_buf_get_info(device, h, &mut dirty, &mut gran, mask_ref);
                 }
                 if !dirty_out.is_null() {
                     *dirty_out = u8::from(dirty);
@@ -4861,7 +5085,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
                 } else {
                     Some(
                         &mut *(enabled_mask_out
-                            as *mut [u64; nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
+                            as *mut [u64;
+                                nv_rs_core::uvm::interface_dispatch::UVM_ACCESS_BITS_WORDS]),
                     )
                 };
                 match crate::gsp_bringup::access_bits_buf_alloc(
@@ -4878,7 +5103,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_alloc(
                         };
                         if !published {
                             let st = crate::gsp_bringup::access_bits_buf_free_for_session(
-                                gpu_id, session_gen, h as u32, true,
+                                gpu_id,
+                                session_gen,
+                                h as u32,
+                                true,
                             );
                             schedule_retirement_retry(st != NvStatus::OK);
                             *handle_out = 0;
@@ -4919,7 +5147,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_access_bits_buf_free(device: u64, handl
         };
         if let Some((gpu_id, generation)) = gsp_owner {
             let st = crate::gsp_bringup::access_bits_buf_free_for_session(
-                gpu_id, generation, handle as u32, false,
+                gpu_id,
+                generation,
+                handle as u32,
+                false,
             );
             if st != NvStatus::OK {
                 return st.0;
@@ -5043,34 +5274,57 @@ fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
     const PAGE: u64 = 64 << 10;
     let mut registry = new_iface_registry();
     let uuid = [1; 16];
-    registry.add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB)).unwrap();
+    registry
+        .add_probed_gpu(UvmGpuDescriptor::tesla_v100(uuid, 0x1db1 << 16, 16 * GIB))
+        .unwrap();
     registry.set_gpu_pma_base(&uuid, 8 * GIB);
     let (session, _) = registry.session_create().unwrap();
     let device = registry.device_create(session, &uuid).unwrap();
     let mut pages = std::vec![u64::MAX; (8 * GIB / PAGE) as usize];
     for succeed_count in 0..2 {
         let _oom = FailAfterGuard::fail_after(succeed_count);
-        assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut pages), NV_ERR_INSUFFICIENT_RESOURCES);
+        assert_eq!(
+            registry.pma_alloc_pages(device, PAGE, &mut pages),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
         assert!(pages.iter().all(|&page| page == u64::MAX));
     }
-    assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut pages), NvStatus::OK);
+    assert_eq!(
+        registry.pma_alloc_pages(device, PAGE, &mut pages),
+        NvStatus::OK
+    );
     assert_eq!(pages[0], 8 * GIB);
 
     let odd_pages: std::vec::Vec<_> = pages.iter().copied().skip(1).step_by(2).collect();
     {
         let _oom = FailAfterGuard::fail_after(0);
-        assert_eq!(registry.pma_free_pages(device, &odd_pages, PAGE), NvStatus::OK);
+        assert_eq!(
+            registry.pma_free_pages(device, &odd_pages, PAGE),
+            NvStatus::OK
+        );
         let mut page = [0];
-        assert_eq!(registry.pma_alloc_pages(device, 2 * PAGE, &mut page), NV_ERR_INSUFFICIENT_RESOURCES);
-        assert_eq!(registry.pma_alloc_pages(device, PAGE, &mut page), NvStatus::OK);
+        assert_eq!(
+            registry.pma_alloc_pages(device, 2 * PAGE, &mut page),
+            NV_ERR_INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(
+            registry.pma_alloc_pages(device, PAGE, &mut page),
+            NvStatus::OK
+        );
         assert_eq!(page[0], odd_pages[0]);
         pages.reverse();
         assert_eq!(registry.pma_free_pages(device, &pages, PAGE), NvStatus::OK);
     }
     let mut whole = [0];
-    assert_eq!(registry.pma_alloc_pages(device, 8 * GIB, &mut whole), NvStatus::OK);
+    assert_eq!(
+        registry.pma_alloc_pages(device, 8 * GIB, &mut whole),
+        NvStatus::OK
+    );
     assert_eq!(whole[0], 8 * GIB);
-    assert_eq!(registry.pma_free_pages(device, &whole, 8 * GIB), NvStatus::OK);
+    assert_eq!(
+        registry.pma_free_pages(device, &whole, 8 * GIB),
+        NvStatus::OK
+    );
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -5082,7 +5336,11 @@ mod gsp_root_recovery_tests {
     fn published_set_with_no_reply_requires_recovery() {
         use crate::rmapi_node::PageDirectoryUpdate;
 
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let previous = PageDir {
+            address: 0x1234_5000,
+            entries: 4,
+            sysmem: true,
+        };
         let firmware_rejection = status::INVALID_STATE;
         for (reply, expected, needs_recovery) in [
             (Err((-110, true)), status::INVALID_STATE, true),
@@ -5097,7 +5355,9 @@ mod gsp_root_recovery_tests {
             assert_eq!(status, expected);
             assert_eq!(recovery.is_some(), needs_recovery);
             if needs_recovery {
-                assert!(matches!(recovery, Some(GspRootRecovery::Revoke(Some(dir))) if dir == previous));
+                assert!(
+                    matches!(recovery, Some(GspRootRecovery::Revoke(Some(dir))) if dir == previous)
+                );
             }
         }
     }
@@ -5117,7 +5377,10 @@ mod gsp_root_recovery_tests {
             );
             assert_eq!(retries.get(), expected);
         }
-        assert_eq!(retry_backing_recovery(|| recovery.retry(|_| Ok(()), || Ok(())), schedule), Ok(()));
+        assert_eq!(
+            retry_backing_recovery(|| recovery.retry(|_| Ok(()), || Ok(())), schedule),
+            Ok(())
+        );
         assert_eq!(retries.get(), 2);
     }
 
@@ -5126,20 +5389,30 @@ mod gsp_root_recovery_tests {
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         let _guard = unsafe { LockGuard::acquire() };
         let base = u64::MAX - 5;
-        let root = UvmPageDirectoryRoot { phys: 0x1000, vidmem: true };
+        let root = UvmPageDirectoryRoot {
+            phys: 0x1000,
+            vidmem: true,
+        };
         let was_pending = HAS_PENDING_BACKINGS.load(Ordering::Relaxed);
         for offset in [4, 1, 5, 2, 3] {
             let id = base + offset;
             PageDirectoryBacking::pin(id, id, u32::MAX, root).unwrap();
             PageDirectoryBacking::defer_gsp_recovery(id, root, GspRootRecovery::Invalidate);
         }
-        let previous = unsafe { ptr::replace(ptr::addr_of_mut!(GSP_ROOT_RECOVERY_CURSOR), base + 3) };
+        let previous =
+            unsafe { ptr::replace(ptr::addr_of_mut!(GSP_ROOT_RECOVERY_CURSOR), base + 3) };
         for (cursor, remaining) in [(5, &[1, 2, 3][..]), (2, &[3][..]), (3, &[][..])] {
             retry_gsp_root_recovery_batch();
-            assert_eq!(unsafe { *ptr::addr_of!(GSP_ROOT_RECOVERY_CURSOR) }, base + cursor);
+            assert_eq!(
+                unsafe { *ptr::addr_of!(GSP_ROOT_RECOVERY_CURSOR) },
+                base + cursor
+            );
             let backings = unsafe { &*ptr::addr_of!(ROOT_BACKINGS) };
             for b in backings.iter().filter(|b| b.rm_space_id > base) {
-                assert_eq!(b.gsp_recovery.is_some(), remaining.contains(&(b.rm_space_id - base)));
+                assert_eq!(
+                    b.gsp_recovery.is_some(),
+                    remaining.contains(&(b.rm_space_id - base))
+                );
             }
         }
         unsafe {
@@ -5155,8 +5428,16 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_set_timeout_revokes_candidate_and_restores_previous_before_invalidation() {
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
-        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let previous = PageDir {
+            address: 0x1234_5000,
+            entries: 4,
+            sysmem: true,
+        };
+        let registered = Cell::new(Some(PageDir {
+            address: 0x6789_0000,
+            entries: 4,
+            sysmem: false,
+        }));
         let mut recovery = GspRootRecovery::Revoke(Some(previous));
         assert_eq!(
             recovery.retry(
@@ -5176,7 +5457,11 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_set_timeout_revokes_candidate_when_no_previous_root() {
-        let registered = Cell::new(Some(PageDir { address: 0x6789_0000, entries: 4, sysmem: false }));
+        let registered = Cell::new(Some(PageDir {
+            address: 0x6789_0000,
+            entries: 4,
+            sysmem: false,
+        }));
         let mut recovery = GspRootRecovery::Revoke(None);
         assert_eq!(
             recovery.retry(
@@ -5196,7 +5481,11 @@ mod gsp_root_recovery_tests {
 
     #[test]
     fn gsp_root_reclaim_retries_unconfirmed_revoke_restore_and_invalidation() {
-        let previous = PageDir { address: 0x1234_5000, entries: 4, sysmem: true };
+        let previous = PageDir {
+            address: 0x1234_5000,
+            entries: 4,
+            sysmem: true,
+        };
         let mut recovery = GspRootRecovery::Revoke(Some(previous));
         assert_eq!(
             recovery.retry(|_| Err(status::TIMEOUT), || panic!("revoke unconfirmed")),
@@ -5207,7 +5496,11 @@ mod gsp_root_recovery_tests {
             recovery.retry(
                 |next| {
                     writes.push(next);
-                    if next.is_some() { Err(status::TIMEOUT) } else { Ok(()) }
+                    if next.is_some() {
+                        Err(status::TIMEOUT)
+                    } else {
+                        Ok(())
+                    }
                 },
                 || panic!("restore unconfirmed"),
             ),
@@ -5224,13 +5517,20 @@ mod gsp_root_recovery_tests {
             Err(status::TIMEOUT),
         );
         assert_eq!(writes, [None, Some(previous), None, Some(previous)]);
-        assert_eq!(recovery.retry(|_| panic!("only invalidation remains"), || Ok(())), Ok(()));
+        assert_eq!(
+            recovery.retry(|_| panic!("only invalidation remains"), || Ok(())),
+            Ok(())
+        );
     }
 
     #[test]
     fn csl_derive_nonce_xors_all_twelve_bytes() {
-        let iv = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76];
-        let mask = [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x0f, 0x2d, 0x4b, 0x69];
+        let iv = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76,
+        ];
+        let mask = [
+            0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x0f, 0x2d, 0x4b, 0x69,
+        ];
         assert_eq!(
             csl_derive_nonce(&iv, &mask),
             [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
