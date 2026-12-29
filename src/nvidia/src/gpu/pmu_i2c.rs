@@ -109,6 +109,15 @@ pub const SEC2_PT_OFFSET: u64 = 0x16_0000;
 pub const PMU_SURF_OFFSET: u64 = 0x18_0000;
 pub const PMU_PT_OFFSET: u64 = 0x38_8000;
 pub const PMU_PT_PAGES: usize = 7;
+/// 12 MiB GP104 golden-context scratch carve below [`CarveLayout::base`] inside the 48 MiB top guard.
+pub const GOLDEN_CARVE_BYTES: u64 = 0xc0_0000;
+pub const GOLDEN_PT_PAGES: usize = 10;
+pub const GOLDEN_CTX_OFFSET: u64 = 0x01_0000;
+pub const GOLDEN_CTX_MAX_BYTES: u32 = 0x20_0000;
+pub const GOLDEN_BUNDLE_OFFSET: u64 = 0x21_0000;
+pub const GOLDEN_BUNDLE_BYTES: u64 = 0x3000;
+pub const GOLDEN_PAGEPOOL_BYTES: u64 = 0x2_0000;
+pub const GOLDEN_ATTRIB_ALLOC_BYTES: u64 = 0x62_8000;
 
 /// A physical VRAM interval `[base, base + bytes)` that must not overlap the GP104/GP106 LS PMU carve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +167,19 @@ impl CarveLayout {
         self.base + PMU_PT_OFFSET + (index as u64) * K4
     }
 
+    /// Validated 12 MiB GP104 golden-context scratch carve below [`Self::base`] inside the 48 MiB top guard.
+    pub fn golden_base(
+        &self,
+        vram_bytes: u64,
+        retired_pages: &[u64],
+        reserved_ranges: &[ReservedRange],
+    ) -> Option<u64> {
+        let base = self.base.checked_sub(GOLDEN_CARVE_BYTES)?;
+        (base >= vram_bytes.saturating_sub(48 * 1024 * 1024)
+            && range_is_clear(base, GOLDEN_CARVE_BYTES, retired_pages, reserved_ranges))
+        .then_some(base)
+    }
+
     /// Compute and validate the 4 MiB GP104/GP106 LS PMU carve inside `[vram_bytes - 48 MiB .. vram_bytes)`.
     ///
     /// Fails closed (`None`) if VRAM is too small or unprobed, if any InfoROM PBL retired 4 KiB
@@ -199,6 +221,40 @@ impl CarveLayout {
         }
         Some(Self { base })
     }
+}
+
+/// Returns `true` iff `[base, base + bytes)` is non-overflowing and disjoint from
+/// every 4 KiB page in `retired_pages` and every non-empty interval in `reserved_ranges`.
+pub fn range_is_clear(
+    base: u64,
+    bytes: u64,
+    retired_pages: &[u64],
+    reserved_ranges: &[ReservedRange],
+) -> bool {
+    let Some(end) = base.checked_add(bytes) else {
+        return false;
+    };
+    for &page in retired_pages {
+        let page_base = page & !(K4 - 1);
+        let Some(page_end) = page_base.checked_add(K4) else {
+            return false;
+        };
+        if page_base < end && page_end > base {
+            return false;
+        }
+    }
+    for range in reserved_ranges {
+        if range.bytes == 0 {
+            continue;
+        }
+        let Some(range_end) = range.base.checked_add(range.bytes) else {
+            return false;
+        };
+        if range.base < end && range_end > base {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]
