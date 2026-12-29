@@ -144,8 +144,8 @@ impl LoadedPack {
     /// `pci` is the live adapter token of the calling owner, `path_cstr` is NUL-terminated,
     /// and the caller is in sleepable process context without spinlocks held.
     pub unsafe fn request_named(pci: *mut c_void, path_cstr: &[u8]) -> Result<Self, Error> {
-        let Requested { handle, data, size } = unsafe { request_cstr(pci, path_cstr.as_ptr()) }
-            .map_err(|e| Error::Request(e.errno()))?;
+        let Requested { handle, data, size } =
+            unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
         let loaded = Self { handle, data, size };
         // Validate once here; `pack` relies on it.
         Pack::parse(loaded.bytes()).map_err(Error::Format)?;

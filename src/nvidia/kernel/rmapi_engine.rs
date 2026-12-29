@@ -4,7 +4,6 @@
 //! to real GV100 hardware registers (BAR0 FIFO/CCSR/runlist/preempt/timer/bus flush)
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
-use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
@@ -38,6 +37,7 @@ use nv_rs_core::gpu::thermal_power::{
     ClockPerfTable, FanPolicyState, NvTemp, PowerPolicyState, ThermalPolicyState,
     ThermalThrottleLevel, NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
 };
+use crate::bar1_dynamic_hw::{DynBar1Io, DynamicBar1Hw};
 use nv_rs_core::mmu::bar1_dynamic::{force_64k_for_aperture, BAR1_MAILBOX_RESERVED};
 #[cfg(test)]
 use nv_rs_core::mmu::bar1_dynamic::{leaf_pte, BAR1_PAGE_4K, BAR1_SPARSE_ENTRY};
@@ -219,7 +219,11 @@ impl FatalFaultBatch {
         }
     }
 
-    pub(crate) fn record_distinct(&mut self, summary: PgraphExceptionSummary, skip_inst_ptr: u64) {
+    pub(crate) fn record_distinct(
+        &mut self,
+        summary: PgraphExceptionSummary,
+        skip_inst_ptr: u64,
+    ) {
         if let Some(xid) = summary.fatal_xid_code() {
             let captured_inst = summary.faulting_inst_ptr().unwrap_or(0);
             if captured_inst == 0 || captured_inst != skip_inst_ptr {
@@ -522,8 +526,8 @@ fn log_gv100_service_outcome(
         && outcome.fatal_xid == XID_FIFO_CTXSW_TIMEOUT
         && outcome.pfifo_sched_error == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT;
     if pfifo_err != 0 && !timeout_only_pfifo {
-        let chsw_lb =
-            ((outcome.pfifo_chsw_error & 0xffff) << 16) | (outcome.pfifo_lb_error & 0xffff);
+        let chsw_lb = ((outcome.pfifo_chsw_error & 0xffff) << 16)
+            | (outcome.pfifo_lb_error & 0xffff);
         unsafe {
             nv_rs_gv100_irq_diag_log(
                 gpu_id,
@@ -540,7 +544,8 @@ fn log_gv100_service_outcome(
         && outcome.fatal_xid != XID_FIFO_CTXSW_TIMEOUT
         && outcome.fatal_xid != XID_PBDMA_ERROR;
     if gr_other != 0
-        || (!pgraph_fatal && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
+        || (!pgraph_fatal
+            && (outcome.pgraph_exception != 0 || outcome.pgraph_sm_global_esr != 0))
     {
         unsafe {
             nv_rs_gv100_irq_diag_log(
@@ -606,10 +611,8 @@ impl LiveIrqContext {
     ) {
         self.gpu_id.store(gpu_id, Ordering::Release);
         self.runtime_gen.store(runtime_gen, Ordering::Release);
-        self.active_mask
-            .store(servicer.active_mask, Ordering::Release);
-        self.stuck_mask
-            .store(servicer.stuck_mask, Ordering::Release);
+        self.active_mask.store(servicer.active_mask, Ordering::Release);
+        self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
         self.pascal_mmu_records
@@ -816,8 +819,7 @@ static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
 const GR_RESET_DEFER_POLL: u32 = 1 << 0;
 #[cfg(not(nv_rs_edu_guest))]
 const GR_RESET_DEFER_IRQ_REARM: u32 = 1 << 1;
-static GR_RESET_DEFER_GPU: [AtomicU32; MAX_LIVE_GPUS] =
-    [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static GR_RESET_DEFER_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_FLAGS: [AtomicU32; MAX_LIVE_GPUS] =
@@ -1333,8 +1335,7 @@ impl UnresolvedPdMigration {
     fn references(&self, root: UvmPageDirectoryRoot) -> bool {
         self.old == root
             || self.new == root
-            || (root.vidmem
-                && (self.copy_pde3_src == Some(root.phys) || self.recovery_pde3 == root.phys))
+            || (root.vidmem && (self.copy_pde3_src == Some(root.phys) || self.recovery_pde3 == root.phys))
     }
 
     fn same_update(&self, other: &Self) -> bool {
@@ -1659,9 +1660,7 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
 
     fn alloc_pt_page(&mut self) -> Option<u64> {
         let saved = *self.vram_cursor;
-        let next = self
-            .retired_pages
-            .block_below(saved, 0x1000, 0x1000, self.vram_floor)?;
+        let next = self.retired_pages.block_below(saved, 0x1000, 0x1000, self.vram_floor)?;
         *self.vram_cursor = next;
         self.last_alloc = Some((next, saved));
         Some(next)
@@ -1769,11 +1768,7 @@ fn invalidate_gv100_bar1_pci(pci: *mut c_void, pdb: u64) -> Result<(), NvStatus>
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
     wait_gv100_mmu_pci(pci, 0x00ff_0000)?;
     pci_write32_checked(pci, MMU_INVALIDATE_PDB_REG, ((pdb >> 12) as u32) << 4)?;
-    pci_write32_checked(
-        pci,
-        MMU_INVALIDATE_UPPER_REG,
-        ((pdb >> 40) & 0xf_ffff) as u32,
-    )?;
+    pci_write32_checked(pci, MMU_INVALIDATE_UPPER_REG, ((pdb >> 40) & 0xf_ffff) as u32)?;
     pci_write32_checked(pci, MMU_INVALIDATE_REG, 0x8000_00c5)?;
     wait_gv100_mmu_pci(pci, 0x8000)?;
     uflush_checked_pci(pci, BUS_FLUSH_REG, 3)?;
@@ -2205,8 +2200,7 @@ impl LiveEngine {
     /// False without memory for the record: the caller must not give the hardware a channel that no teardown unbinds.
     #[must_use]
     fn record_channel(&mut self, channel: u32) -> bool {
-        self.tracked_channels.as_slice().contains(&channel)
-            || self.tracked_channels.push(channel).is_some()
+        self.tracked_channels.as_slice().contains(&channel) || self.tracked_channels.push(channel).is_some()
     }
 
     fn record_tsg(&mut self, tsg_id: u32, runlist: u8) {
@@ -2310,7 +2304,7 @@ impl LiveEngine {
         }
         if clear_method_bufs {
             self.method_bufs.clear_and_free();
-            self.raw_method_bufs.clear_and_free();
+        self.raw_method_bufs.clear_and_free();
         }
         self.free_pt_4k.clear_and_free();
         self.free_pt_8k.clear_and_free();
@@ -2366,11 +2360,7 @@ impl LiveEngine {
         self.fault_ring_dev = dev;
         self.fault_ring_entries = entries;
         let mut io = IrqCheckedIo(self.pci, None);
-        if self
-            .fault_ring
-            .enable(&mut io, phys, entries, false)
-            .is_ok()
-        {
+        if self.fault_ring.enable(&mut io, phys, entries, false).is_ok() {
             // a ring stock nvidia-uvm.ko owns is left to it until it gives the interrupt back
             if !uvm_owns_fault_intr(self.gpu_id) {
                 serviced_fault_ring(true);
@@ -2460,10 +2450,7 @@ impl LiveEngine {
         if self.fault_ring.needs_resync && self.fault_ring.resync(&mut io).is_err() {
             return self.fault_ring.take_ready_cancelled(deliver_cancelled);
         }
-        let pending = matches!(
-            self.fault_ring.has_pending_faults(&mut io, entries),
-            Ok(true)
-        );
+        let pending = matches!(self.fault_ring.has_pending_faults(&mut io, entries), Ok(true));
         if !pending {
             return None;
         }
@@ -2669,7 +2656,9 @@ impl LiveEngine {
         if let Some(irq_ctx) = self.live_irq_ctx() {
             self.irq_servicer = irq_ctx.load_servicer();
         }
-        if only_if_stuck && self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0
+        if only_if_stuck
+            && self.irq_servicer.active_mask != 0
+            && self.irq_servicer.stuck_mask == 0
         {
             return;
         }
@@ -2683,7 +2672,12 @@ impl LiveEngine {
         self.count_cilp_saves(&outcome);
         self.irq_servicer = servicer;
         if let Some(irq_ctx) = self.live_irq_ctx() {
-            irq_ctx.sync_from_engine(self.pci, self.gpu_id, self.runtime_gen, self.irq_servicer);
+            irq_ctx.sync_from_engine(
+                self.pci,
+                self.gpu_id,
+                self.runtime_gen,
+                self.irq_servicer,
+            );
         }
         if self.irq_servicer.active_mask == 0 || self.irq_servicer.stuck_mask != 0 {
             let pmc0 = self.rd32(u64::from(PMC_INTR_0));
@@ -2804,9 +2798,7 @@ impl LiveEngine {
 
     /// A 4 KiB arena block: a freed one first, else a new one from the arena.
     fn alloc_block(&mut self) -> Option<u64> {
-        self.free_blocks
-            .pop()
-            .or_else(|| self.alloc_vram(0x1000, 0x1000))
+        self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
     }
 
     /// Puts a freed 4 KiB arena block on the reuse list.
@@ -2920,9 +2912,7 @@ impl LiveEngine {
 
     fn alloc_vram(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let align = align.max(0x1000);
-        let next =
-            self.retired_pages
-                .block_below(self.vram_cursor, bytes, align, self.vram_floor)?;
+        let next = self.retired_pages.block_below(self.vram_cursor, bytes, align, self.vram_floor)?;
         self.vram_cursor = next;
         Some(next)
     }
@@ -2939,8 +2929,7 @@ impl LiveEngine {
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
         }
-        let write = self
-            .pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+        let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
         let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
         write.and(restore)
@@ -3099,19 +3088,12 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pde3 == 0 || pde0 == 0 {
             return None;
         }
-        let total_pages =
-            Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
-        Some(
-            self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, is_video, |index| {
-                phys_base + index * 0x1000
-            }),
-        )
+        let total_pages = Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
+        Some(self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, is_video, |index| phys_base + index * 0x1000))
     }
 
     fn uvm_range_page_count(va_base: u64, bytes: u64, mmu_v2: bool) -> Result<u64, NvStatus> {
-        use nv_rs_core::uvm::interface_dispatch::{
-            UVM_HW_PDE0_WINDOW_BASE, UVM_HW_PDE0_WINDOW_END,
-        };
+        use nv_rs_core::uvm::interface_dispatch::{UVM_HW_PDE0_WINDOW_BASE, UVM_HW_PDE0_WINDOW_END};
 
         if bytes == 0 || va_base & 0xfff != 0 {
             return Err(status::INVALID_ARGUMENT);
@@ -3217,16 +3199,12 @@ impl LiveEngine {
                 self.pramin_write_pair_checked(
                     (pde0_entry_addr + 4, (pde >> 32) as u32),
                     (pde0_entry_addr, pde as u32),
-                )
-                .map_err(|(st, _)| st)?;
+                ).map_err(|(st, _)| st)?;
             }
             for i in 0..chunk {
                 let phys = physical_page(mapped + i);
-                self.pramin_write64_checked(
-                    pte4k + (pte_start + i) * 8,
-                    ((phys >> 12) << 8) | pte_flags,
-                )
-                .map_err(|(st, _)| st)?;
+                self.pramin_write64_checked(pte4k + (pte_start + i) * 8, ((phys >> 12) << 8) | pte_flags)
+                    .map_err(|(st, _)| st)?;
             }
             mapped += chunk;
         }
@@ -3235,27 +3213,14 @@ impl LiveEngine {
     }
 
     fn record_failed_unmap_pte(&mut self, pdb: u64, pde0: u64, va: u64, pte_addr: u64) {
-        if self
-            .failed_pte_restores
-            .push(FailedPteRestore {
-                pdb,
-                pde0,
-                va,
-                pte_addr,
-                state: PteRecoveryState::UnmapClear,
-            })
-            .is_none()
-        {
+        if self.failed_pte_restores.push(FailedPteRestore {
+            pdb, pde0, va, pte_addr, state: PteRecoveryState::UnmapClear,
+        }).is_none() {
             self.failed_pte_restores_overflow = true;
         }
     }
 
-    fn unmap_leaf_checked(
-        &self,
-        pdb: u64,
-        pde0: u64,
-        va: u64,
-    ) -> Result<(u64, u64, u64), NvStatus> {
+    fn unmap_leaf_checked(&self, pdb: u64, pde0: u64, va: u64) -> Result<(u64, u64, u64), NvStatus> {
         if self.arch_mode.is_maxwell() {
             let walk = mmu_v1::walk_va(va, 16)?;
             let pde = self.uvm_read_pde_checked(pdb + u64::from(walk.pde_index) * 8)?;
@@ -3268,8 +3233,7 @@ impl LiveEngine {
             Ok((table, u64::from(walk.small_pte_index), 0x4000))
         } else {
             let table = if pde0 == 0 {
-                self.walk_v2_pte4k_with_slot_checked(pdb, va)?
-                    .map_or(0, |(_, table)| table)
+                self.walk_v2_pte4k_with_slot_checked(pdb, va)?.map_or(0, |(_, table)| table)
             } else {
                 let slot = (va >> 21) & 0xff;
                 self.uvm_v2_small_pt_checked(pde0 + slot * 16 + 8)?
@@ -3295,27 +3259,15 @@ impl LiveEngine {
             Err(st) => return st,
         };
         let va_end = va_base + pages * 0x1000;
-        if self.arch_mode.is_maxwell()
-            && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16)
-        {
+        if self.arch_mode.is_maxwell() && let Err(st) = mmu_v1::walk_va(va_end - 0x1000, 16) {
             return st;
         }
         let maxwell = self.arch_mode.is_maxwell();
         let prior_pte = |r: &FailedPteRestore| {
-            let same_table = if maxwell {
-                r.pdb == pde3
-            } else {
-                r.pde0 == pde0
-            };
-            same_table
-                && r.state == PteRecoveryState::UnmapClear
-                && (va_base..va_end).contains(&r.va)
+            let same_table = if maxwell { r.pdb == pde3 } else { r.pde0 == pde0 };
+            same_table && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
         };
-        let other_ptes = self
-            .failed_pte_restores
-            .iter()
-            .filter(|r| !prior_pte(r))
-            .count();
+        let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
         let Some(capacity) = other_ptes.checked_add(pages as usize) else {
             return status::NO_MEMORY;
         };
@@ -3405,13 +3357,8 @@ impl LiveEngine {
             return None;
         }
         let bytes = (page_phys.len() as u64).checked_mul(0x1000)?;
-        let total_pages =
-            Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
-        Some(
-            self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, false, |index| {
-                page_phys[index as usize]
-            }),
-        )
+        let total_pages = Self::uvm_range_page_count(va_base, bytes, !self.arch_mode.is_maxwell()).ok()?;
+        Some(self.uvm_map_range_checked(pde3, pde0, va_base, total_pages, false, |index| page_phys[index as usize]))
     }
 
     /// Lazily allocates the root page directory for the RM-managed default VA space:
@@ -3482,9 +3429,7 @@ impl LiveEngine {
         // the RM default root allocate down to `vram_floor` (exact parity with the base allocator
         // on clamped Pascal GPUs such as GP100 with `vram_limit_mb=128`, where the arena is 12 MiB).
         let floor = self.pt_floor(is_default_root);
-        let next = self
-            .retired_pages
-            .block_below(self.vram_cursor, bytes, 0x1000, floor)?;
+        let next = self.retired_pages.block_below(self.vram_cursor, bytes, 0x1000, floor)?;
         self.vram_cursor = next;
         if bytes == 0x1000 {
             let _ = self.owned_pt_4k.push(Pt4kAllocation {
@@ -3770,11 +3715,7 @@ impl LiveEngine {
     /// until their live/failed-rollback entries are unmapped.
     #[inline(never)]
     fn retry_unresolved_pt_detaches_for_pdb(&mut self, target_pde3: u64) {
-        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(
-            target_pde3,
-            false,
-            PdRetirement::AbandonedOnly,
-        );
+        let _ = self.retry_unresolved_pt_detaches_for_pdb_impl(target_pde3, false, PdRetirement::AbandonedOnly);
     }
 
     #[inline(never)]
@@ -3855,9 +3796,7 @@ impl LiveEngine {
                     if existing == expected {
                         if !allow_sparse_teardown
                             && self.table_has_failed_pte_restore(
-                                target_pde3,
-                                entry.child_phys,
-                                entry.child_bytes,
+                                target_pde3, entry.child_phys, entry.child_bytes,
                             )
                         {
                             let _ = remaining.0.push(entry);
@@ -4141,12 +4080,9 @@ impl LiveEngine {
             let mut idx = 0u64;
             while idx < page_count {
                 let va = va_base + idx * 0x1000;
-                if let Err(st) = self.walk_or_alloc_v2_pte4k_with_ancestors(
-                    pde3,
-                    va,
-                    created_links,
-                    &mut ancestors,
-                ) {
+                if let Err(st) =
+                    self.walk_or_alloc_v2_pte4k_with_ancestors(pde3, va, created_links, &mut ancestors)
+                {
                     self.retire_created_pt_links(pde3, created_links);
                     return Err(st);
                 }
@@ -4265,9 +4201,10 @@ impl LiveEngine {
     }
 
     fn table_has_failed_pte_restore(&self, pdb: u64, child: u64, bytes: u64) -> bool {
-        self.failed_pte_restores.as_slice().iter().any(|r| {
-            r.pdb == pdb && (r.pte_addr == 0 || (child..child + bytes).contains(&r.pte_addr))
-        })
+        self.failed_pte_restores
+            .as_slice()
+            .iter()
+            .any(|r| r.pdb == pdb && (r.pte_addr == 0 || (child..child + bytes).contains(&r.pte_addr)))
     }
 
     #[inline(never)]
@@ -4289,10 +4226,7 @@ impl LiveEngine {
             } else {
                 entry.prev
             };
-            if self
-                .pramin_write64_checked(entry.pte_addr, restore_val)
-                .is_err()
-            {
+            if self.pramin_write64_checked(entry.pte_addr, restore_val).is_err() {
                 restore_ok = false;
                 let _ = self.failed_pte_restores.push(FailedPteRestore {
                     pdb: pde3,
@@ -4401,21 +4335,15 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
-        self.map_ptes_in_pdb(
-            pde3,
-            &[(va_base, page_count)],
-            pages_usize,
-            restore_sparse,
-            |_, page| {
-                nv_rs_core::mmu::v2_map::encode_v2_pte(
-                    dma_addrs.0.as_slice()[page as usize],
-                    nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
-                    pte_kind,
-                    read_only,
-                    volatile,
-                )
-            },
-        )
+        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
+            nv_rs_core::mmu::v2_map::encode_v2_pte(
+                dma_addrs.0.as_slice()[page as usize],
+                nv_rs_core::mmu::v2_map::APERTURE_SYSMEM_COHERENT,
+                pte_kind,
+                read_only,
+                volatile,
+            )
+        })
     }
 
     #[inline(never)]
@@ -4442,7 +4370,9 @@ impl LiveEngine {
         // allocation failure across a 2 MiB boundary unwinds newly linked tables and preserves
         // existing translations.
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
-        if let Err(st) = self.prepare_v2_tables_tracked(pde3, ranges, &mut created_links.0) {
+        if let Err(st) =
+            self.prepare_v2_tables_tracked(pde3, ranges, &mut created_links.0)
+        {
             self.release_empty_pte_restore_capacity();
             return st;
         }
@@ -4736,12 +4666,7 @@ impl LiveEngine {
     fn record_pending_unmap_invalidation(&mut self, pde3: u64) {
         self.pending_unmap_invalidation = true;
         self.pending_unmap_invalidation_pdb = pde3;
-        if pde3 != 0
-            && !self
-                .pending_unmap_invalidation_pdbs
-                .as_slice()
-                .contains(&pde3)
-        {
+        if pde3 != 0 && !self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3) {
             if self.pending_unmap_invalidation_pdbs.push(pde3).is_none() {
                 self.pending_unmap_invalidation_overflow = true;
             }
@@ -4753,10 +4678,7 @@ impl LiveEngine {
             && pde3 != 0
             && (self.pending_unmap_invalidation_overflow
                 || self.pending_unmap_invalidation_pdb == pde3
-                || self
-                    .pending_unmap_invalidation_pdbs
-                    .as_slice()
-                    .contains(&pde3))
+                || self.pending_unmap_invalidation_pdbs.as_slice().contains(&pde3))
     }
 
     #[inline(never)]
@@ -4769,12 +4691,7 @@ impl LiveEngine {
         self.pending_unmap_invalidation_overflow = false;
         // Any abandoned PD migration already had all its VA-space channels retired; a confirmed
         // checked bus flush + `ALL_VA | ALL_PDB` TLB invalidation retires it cleanly.
-        let retire_all_roots = matches!(
-            retirement,
-            PdRetirement::Quiesced {
-                dest_restored: true
-            }
-        );
+        let retire_all_roots = matches!(retirement, PdRetirement::Quiesced { dest_restored: true });
         self.unresolved_pd_migrations
             .retain_unordered(|m| !retire_all_roots && !m.abandoned);
         self.external_pd_roots
@@ -4812,12 +4729,16 @@ impl LiveEngine {
                 continue;
             }
             let entry_end = entry.child_phys.saturating_add(entry.child_bytes);
-            let has_uncleared_child = self.unresolved_pt_detaches.as_slice().iter().any(|other| {
-                !other.parent_cleared
-                    && other.child_bytes != 0
-                    && other.parent_entry_phys >= entry.child_phys
-                    && other.parent_entry_phys < entry_end
-            });
+            let has_uncleared_child =
+                self.unresolved_pt_detaches
+                    .as_slice()
+                    .iter()
+                    .any(|other| {
+                        !other.parent_cleared
+                            && other.child_bytes != 0
+                            && other.parent_entry_phys >= entry.child_phys
+                            && other.parent_entry_phys < entry_end
+                    });
             if !has_uncleared_child
                 && self.reclaim_invalidated_pt(
                     entry.parent_entry_phys,
@@ -4926,16 +4847,9 @@ impl LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         let prior_pte = |r: &FailedPteRestore| {
-            r.pdb == pde3
-                && r.pde0 == 0
-                && r.state == PteRecoveryState::UnmapClear
-                && (va_base..va_end).contains(&r.va)
+            r.pdb == pde3 && r.pde0 == 0 && r.state == PteRecoveryState::UnmapClear && (va_base..va_end).contains(&r.va)
         };
-        let other_ptes = self
-            .failed_pte_restores
-            .iter()
-            .filter(|r| !prior_pte(r))
-            .count();
+        let other_ptes = self.failed_pte_restores.iter().filter(|r| !prior_pte(r)).count();
         let Some(capacity) = other_ptes.checked_add(page_count as usize) else {
             return status::NO_MEMORY;
         };
@@ -4983,12 +4897,7 @@ impl LiveEngine {
                         Err((st, may_have_stored)) => {
                             self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
                             for j in i..chunk {
-                                self.record_failed_unmap_pte(
-                                    pde3,
-                                    0,
-                                    va + j * 0x1000,
-                                    pte4k + (pte_start + j) * 8,
-                                );
+                                self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
                             }
                             for j in idx + chunk..page_count {
                                 self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
@@ -5044,9 +4953,8 @@ impl LiveEngine {
         }
         // Checked bus flush and full ALL_VA | ALL_PDB TLB invalidation both succeeded.
         self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-        self.failed_pte_restores.retain_unordered(|restore| {
-            restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va)
-        });
+        self.failed_pte_restores
+            .retain_unordered(|restore| restore.pdb != pde3 || !(va_base..va_end).contains(&restore.va));
         let mut reclaim_failed = self.pdb_has_unresolved_migration(pde3);
         let empty_count = empty_tables.0.as_slice().len();
         if empty_count > 0 && !reclaim_failed {
@@ -5157,11 +5065,9 @@ impl LiveEngine {
         }
         // Defensively ensure quarantine capacity covers all links in this journal
         // (already pre-reserved before each link was published).
-        let _ = self.unresolved_pt_detaches.reserve_total(
-            self.unresolved_pt_detaches
-                .len()
-                .saturating_add(links.0.len()),
-        );
+        let _ = self
+            .unresolved_pt_detaches
+            .reserve_total(self.unresolved_pt_detaches.len().saturating_add(links.0.len()));
         let mut any_detach = false;
         let mut all_cleared = true;
         let link_count = links.0.len();
@@ -5559,15 +5465,9 @@ impl LiveEngine {
         let Ok(pages_usize) = usize::try_from(page_count) else {
             return status::INVALID_ARGUMENT;
         };
-        self.map_ptes_in_pdb(
-            pde3,
-            &[(va_base, page_count)],
-            pages_usize,
-            restore_sparse,
-            |_, page| {
-                default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
-            },
-        )
+        self.map_ptes_in_pdb(pde3, &[(va_base, page_count)], pages_usize, restore_sparse, |_, page| {
+            default_space_vram_pte(vram_phys + page * 0x1000, pte_kind, read_only, volatile)
+        })
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
@@ -5843,8 +5743,7 @@ impl LiveEngine {
         }
         self.flush_bus_checked()?;
 
-        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video)
-            .map_err(|_| status::INVALID_STATE)?;
+        let bind_word = nv_rs_core::fifo::ccsr_binding(inst, Aperture::Video).map_err(|_| status::INVALID_STATE)?;
         Ok((inst, bind_word))
     }
 
@@ -5948,22 +5847,12 @@ impl LiveEngine {
     }
 
     fn pdb_has_unresolved_migration(&self, pde3: u64) -> bool {
-        let root = UvmPageDirectoryRoot {
-            phys: pde3,
-            vidmem: true,
-        };
-        self.unresolved_pd_migrations
-            .as_slice()
-            .iter()
-            .any(|m| m.references(root))
+        let root = UvmPageDirectoryRoot { phys: pde3, vidmem: true };
+        self.unresolved_pd_migrations.as_slice().iter().any(|m| m.references(root))
     }
 
     fn record_unresolved_pd_migration(&mut self, migration: UnresolvedPdMigration) {
-        if !self
-            .unresolved_pd_migrations
-            .as_slice()
-            .contains(&migration)
-        {
+        if !self.unresolved_pd_migrations.as_slice().contains(&migration) {
             let _ = self.unresolved_pd_migrations.push(migration);
         }
     }
@@ -5977,13 +5866,7 @@ impl LiveEngine {
             .iter()
             .find(|m| m.abandoned)
             .map(|m| m.old)
-            .or_else(|| {
-                self.external_pd_roots
-                    .as_slice()
-                    .iter()
-                    .find(|r| r.abandoned)
-                    .map(|r| r.root)
-            })
+            .or_else(|| self.external_pd_roots.as_slice().iter().find(|r| r.abandoned).map(|r| r.root))
         else {
             return status::OK;
         };
@@ -6012,29 +5895,19 @@ impl LiveEngine {
             .or_else(|| {
                 self.failed_pte_restores
                     .iter()
-                    .find(|r| {
-                        r.state
-                            .eligible_for_quiesced_stop(previous_stop_unconfirmed)
-                    })
+                    .find(|r| r.state.eligible_for_quiesced_stop(previous_stop_unconfirmed))
                     .map(|r| self.tlb_root(r.pdb))
             })
-            .unwrap_or(UvmPageDirectoryRoot {
-                phys: pending_pdb,
-                vidmem: true,
-            });
+            .unwrap_or(UvmPageDirectoryRoot { phys: pending_pdb, vidmem: true });
         for index in 0..self.unresolved_pd_migrations.len() {
             let migration = self.unresolved_pd_migrations.as_slice()[index];
-            if !migration.abandoned
-                && !(0..3).any(|_| self.restore_migration_destination(migration).is_ok())
-            {
+            if !migration.abandoned && !(0..3).any(|_| self.restore_migration_destination(migration).is_ok()) {
                 return false;
             }
         }
         for index in 0..self.failed_pte_restores.len() {
             let restore = self.failed_pte_restores.as_slice()[index];
-            if !restore
-                .state
-                .eligible_for_quiesced_stop(previous_stop_unconfirmed)
+            if !restore.state.eligible_for_quiesced_stop(previous_stop_unconfirmed)
                 || restore.state == PteRecoveryState::AwaitingInvalidation
             {
                 continue;
@@ -6056,11 +5929,8 @@ impl LiveEngine {
         }
         if root.phys != 0 {
             for _ in 0..3 {
-                if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok()
-                {
-                    self.on_full_invalidation_confirmed(PdRetirement::Quiesced {
-                        dest_restored: true,
-                    });
+                if self.flush_bus_checked().is_ok() && self.flush_tlb_for_root_checked(root).is_ok() {
+                    self.on_full_invalidation_confirmed(PdRetirement::Quiesced { dest_restored: true });
                     self.release_empty_pte_restore_capacity();
                     break;
                 }
@@ -6133,32 +6003,16 @@ impl LiveEngine {
         channel_insts: &[u64],
     ) -> NvStatus {
         let external = new != default;
-        let existing = self
-            .external_pd_roots
-            .as_slice()
-            .iter()
-            .any(|r| r.va_space == va_space);
+        let existing = self.external_pd_roots.as_slice().iter().any(|r| r.va_space == va_space);
         if external && !existing && !self.external_pd_roots.reserve_one() {
             return status::NO_MEMORY;
         }
         let copy_pde3_src = (new.vidmem && external && new != old).then_some(default.phys);
-        let st = self.uvm_set_page_directory(
-            va_space,
-            old,
-            new,
-            copy_pde3_src,
-            recovery_pde3,
-            channel_insts,
-        );
+        let st = self.uvm_set_page_directory(va_space, old, new, copy_pde3_src, recovery_pde3, channel_insts);
         if st == status::OK {
-            self.external_pd_roots
-                .retain_unordered(|r| r.va_space != va_space);
+            self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
             if external {
-                let _ = self.external_pd_roots.push(ExternalPdRoot {
-                    va_space,
-                    root: new,
-                    abandoned: false,
-                });
+                let _ = self.external_pd_roots.push(ExternalPdRoot { va_space, root: new, abandoned: false });
             }
         }
         st
@@ -6205,13 +6059,9 @@ impl LiveEngine {
                 retry_idx = Some(idx);
             } else if m.references(old)
                 || m.references(new)
-                || copy_pde3_src
-                    .is_some_and(|phys| m.references(UvmPageDirectoryRoot { phys, vidmem: true }))
+                || copy_pde3_src.is_some_and(|phys| m.references(UvmPageDirectoryRoot { phys, vidmem: true }))
                 || (recovery_pde3 != 0
-                    && m.references(UvmPageDirectoryRoot {
-                        phys: recovery_pde3,
-                        vidmem: true,
-                    }))
+                    && m.references(UvmPageDirectoryRoot { phys: recovery_pde3, vidmem: true }))
                 || (va_space != 0 && m.va_space == va_space)
             {
                 return status::INVALID_STATE;
@@ -6358,8 +6208,7 @@ impl LiveEngine {
         if new.vidmem && recovery_pde3 != 0 && recovery_pde3 != new.phys {
             self.migrate_pde3_recovery(recovery_pde3, new.phys);
         }
-        self.unresolved_pd_migrations
-            .retain_unordered(|m| !m.same_update(&migration));
+        self.unresolved_pd_migrations.retain_unordered(|m| !m.same_update(&migration));
         let _ = self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
         status::OK
     }
@@ -6381,8 +6230,7 @@ impl LiveEngine {
             if let Err(st) = self.restore_uvm_page_directory(migration, channel_insts) {
                 return st;
             }
-            self.unresolved_pd_migrations
-                .retain_unordered(|m| *m != migration);
+            self.unresolved_pd_migrations.retain_unordered(|m| *m != migration);
             self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
         }
         let st = if old == default {
@@ -6391,8 +6239,7 @@ impl LiveEngine {
             self.uvm_set_page_directory(va_space, old, default, None, recovery_pde3, channel_insts)
         };
         if st == status::OK {
-            self.external_pd_roots
-                .retain_unordered(|r| r.va_space != va_space);
+            self.external_pd_roots.retain_unordered(|r| r.va_space != va_space);
         }
         st
     }
@@ -6417,10 +6264,8 @@ impl LiveEngine {
         let pdb = inst_pdb_value(migration.old);
         for &inst in channel_insts {
             let (addr_200, addr_2a0) = inst_pdb_addrs(inst).ok_or(status::INVALID_ARGUMENT)?;
-            self.pramin_write64_checked(addr_200, pdb)
-                .map_err(|(st, _)| st)?;
-            self.pramin_write64_checked(addr_2a0, pdb)
-                .map_err(|(st, _)| st)?;
+            self.pramin_write64_checked(addr_200, pdb).map_err(|(st, _)| st)?;
+            self.pramin_write64_checked(addr_2a0, pdb).map_err(|(st, _)| st)?;
         }
         self.restore_migration_destination(migration)?;
         self.flush_bus_checked()?;
@@ -6431,13 +6276,9 @@ impl LiveEngine {
         Ok(())
     }
 
-    fn restore_migration_destination(
-        &self,
-        migration: UnresolvedPdMigration,
-    ) -> Result<(), NvStatus> {
+    fn restore_migration_destination(&self, migration: UnresolvedPdMigration) -> Result<(), NvStatus> {
         if let Some(entry) = migration.restore_new_pde3 {
-            self.pramin_write64_checked(migration.new.phys, entry)
-                .map_err(|(st, _)| st)?;
+            self.pramin_write64_checked(migration.new.phys, entry).map_err(|(st, _)| st)?;
         }
         Ok(())
     }
@@ -6455,8 +6296,7 @@ impl LiveEngine {
             return Err(status::INVALID_STATE);
         }
         let globals = self.global_ctx_buffers_phys();
-        let ranges = globals
-            .map(|(va, phys, size)| (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
+        let ranges = globals.map(|(va, phys, size)| (va, if phys == 0 { 0 } else { size / mmu_v2::PAGE_4K }));
         let pages = ranges.iter().map(|&(_, count)| count).sum::<u64>() as usize;
         if pages == 0 {
             return Ok(());
@@ -6748,14 +6588,9 @@ impl LiveEngine {
     fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
         let (byte, bit) = Self::preempt_bit(group);
         let overdue = self.preempt_overdue[byte] & bit != 0;
-        let default = if overdue {
-            MAXWELL_PREEMPT_RETRY_US
-        } else {
-            MAXWELL_PREEMPT_LIMIT_US
-        };
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
         let st = wait_while(timeout_us.unwrap_or(default), || {
-            self.read_pri_register(TSG_PREEMPT_REG as u32)
-                .map(|word| word & TSG_PREEMPT_PENDING != 0)
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
         });
         if st == status::OK {
             self.preempt_overdue[byte] &= !bit;
@@ -6795,19 +6630,11 @@ impl LiveEngine {
         }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
-            return if self.flush_bus_checked().is_ok() {
-                st
-            } else {
-                status::INVALID_STATE
-            };
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         if self.arch_mode.is_legacy_8b_runlist() {
             let st = self.maxwell_wait_preempt(group, None);
-            return if self.flush_bus_checked().is_ok() {
-                st
-            } else {
-                status::INVALID_STATE
-            };
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
@@ -6851,22 +6678,14 @@ impl LiveEngine {
         let mut preempted = self.preempt_group_checked(gpu, group);
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
-            let cleared = self
-                .pramin_write32_checked(instance.address + 0x210, 0x4)
-                .is_ok()
-                && self
-                    .pramin_write32_checked(instance.address + 0x214, 0)
-                    .is_ok()
+            let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
+                && self.pramin_write32_checked(instance.address + 0x214, 0).is_ok()
                 && self.flush_bus_checked().is_ok();
             if !cleared {
                 preempted = status::INVALID_STATE;
             }
         }
-        if disabled != status::OK {
-            disabled
-        } else {
-            preempted
-        }
+        if disabled != status::OK { disabled } else { preempted }
     }
 
     /// W1C-clears any pending PBDMA (`0x40108`/`0x40148`), PFIFO (`0x2100`), and HUB
@@ -6880,9 +6699,7 @@ impl LiveEngine {
     /// the bitmap read fails, stay pending for the next poll instead of being dropped unreported.
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) {
-        self.clear_pfifo_pbdma_intrs_inner(
-            self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
-        );
+        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal() || self.arch_mode.is_maxwell());
     }
 
     /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
@@ -6912,10 +6729,7 @@ impl LiveEngine {
             self.arch_mode.fixed_pbdma_count(),
             // `rd32` gives 0 for a failed read, which here would be a count of no PBDMAs. All ones
             // ends the walk, and the summary bits in 0x2100 then stay unacknowledged.
-            |eng, offset| {
-                eng.pci_read32_checked(u64::from(offset))
-                    .unwrap_or(u32::MAX)
-            },
+            |eng, offset| eng.pci_read32_checked(u64::from(offset)).unwrap_or(u32::MAX),
             |eng, offset, value| eng.wr32(u64::from(offset), value),
         )
         .is_err()
@@ -6929,11 +6743,7 @@ impl LiveEngine {
         if capture_mmu_faults {
             self.queue_pascal_mmu_faults();
         }
-        let intr_ack = if capture_mmu_faults {
-            intr & !(1 << 28)
-        } else {
-            intr
-        };
+        let intr_ack = if capture_mmu_faults { intr & !(1 << 28) } else { intr };
         if intr_ack != 0 {
             self.wr32(0x2100, intr_ack);
         }
@@ -7391,10 +7201,7 @@ impl LiveEngine {
                 // 2 MiB huge-page PTE in PDE0 dual entry (low 8B = PTE, high 8B = 0):
                 // VALID=1 | VID_MEM(0) | VOL=0 | RO=0 | ATOMIC_DISABLE=0 | KIND=0.
                 let pte_lo = ((phys >> 12) << 8) | 0x01;
-                if self
-                    .pramin_write64_checked(pde0 + slot * 16, pte_lo)
-                    .is_err()
-                {
+                if self.pramin_write64_checked(pde0 + slot * 16, pte_lo).is_err() {
                     write_failed = true;
                     break;
                 }
@@ -7704,7 +7511,10 @@ impl LiveEngine {
 
     /// Shared `ScrubCeHw` adapter over `LiveEngine` (with optional `RunlistOwner` for
     /// full `stop_scrub_ce_with_rc` teardown; `None` for fault/CE reset-only recovery).
-    fn scrub_ce_io<'a>(&'a mut self, runlists: Option<&'a dyn RunlistOwner>) -> LiveScrubCeIo<'a> {
+    fn scrub_ce_io<'a>(
+        &'a mut self,
+        runlists: Option<&'a dyn RunlistOwner>,
+    ) -> LiveScrubCeIo<'a> {
         LiveScrubCeIo {
             engine: self,
             runlists,
@@ -8374,11 +8184,7 @@ impl LiveEngine {
         ]
     }
 
-    fn append_single_runlist_channel(
-        &mut self,
-        gpu: u32,
-        channel: nv_rs_core::fifo::RunlistChannel,
-    ) -> NvStatus {
+    fn append_single_runlist_channel(&mut self, gpu: u32, channel: nv_rs_core::fifo::RunlistChannel) -> NvStatus {
         let Ok(words) = nv_rs_core::fifo::single_channel_runlist(channel) else {
             return status::INVALID_ARGUMENT;
         };
@@ -8395,8 +8201,7 @@ impl LiveEngine {
             return status::INSUFFICIENT_RESOURCES;
         }
         let rl = self.runlist_active as usize;
-        let base = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])]
-            + u64::from(self.runlist_write_pos);
+        let base = self.runlist_bufs[rl][usize::from(self.runlist_flip[rl])] + u64::from(self.runlist_write_pos);
         for (i, &word) in words.iter().enumerate() {
             if let Err(st) = self.pramin_write32_checked(base + 4 * i as u64, word) {
                 return st;
@@ -8499,9 +8304,7 @@ impl LiveEngine {
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
-            clean &= self
-                .pci_write32_checked(CCSR_BASE + 8 * u64::from(ch), 0)
-                .is_ok();
+            clean &= self.pci_write32_checked(CCSR_BASE + 8 * u64::from(ch), 0).is_ok();
         }
         clean
             && (self.arch_mode != EngineArchMode::Pascal(ChipId::Gp100)
@@ -8631,7 +8434,10 @@ impl LiveEngine {
                                         .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
                                         .is_err()
                                     || self
-                                        .pci_write32_checked(RUNLIST_SUBMIT_REG, (rl as u32) << 20)
+                                        .pci_write32_checked(
+                                            RUNLIST_SUBMIT_REG,
+                                            (rl as u32) << 20,
+                                        )
                                         .is_err()
                                 {
                                     submit_ok = false;
@@ -8896,8 +8702,7 @@ impl LiveEngine {
                 let mut any_full_invalidation = false;
                 let mut promoted = 0usize;
                 for &pdb in pdbs.0.as_slice() {
-                    let (full_inv, p) =
-                        self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, quiesced, retirement);
+                    let (full_inv, p) = self.retry_unresolved_pt_detaches_for_pdb_impl(pdb, quiesced, retirement);
                     any_full_invalidation |= full_inv;
                     promoted = promoted.saturating_add(p);
                 }
@@ -8921,19 +8726,18 @@ impl LiveEngine {
         self.pt_quiescence_unconfirmed = !pt_clean || !hw_clean;
         if self.pt_quiescence_unconfirmed {
             if !self.pci.is_null() {
-                let pending = self
-                    .unresolved_pt_detaches
-                    .len()
-                    .saturating_add(self.prepared_map_links.len())
-                    .saturating_add(usize::from(self.pending_unmap_invalidation))
-                    .saturating_add(self.failed_pte_restores.len())
-                    .saturating_add(self.unresolved_pd_migrations.len())
-                    .saturating_add(self.external_pd_roots.len())
-                    .saturating_add(usize::from(!runlist_clean))
-                    .saturating_add(usize::from(!gr_idle_clean))
-                    .saturating_add(usize::from(!gv100_bar1_clean))
-                    .saturating_add(usize::from(!bar2_method_bufs_clean))
-                    as u32;
+                let pending =
+                    self.unresolved_pt_detaches
+                        .len()
+                        .saturating_add(self.prepared_map_links.len())
+                        .saturating_add(usize::from(self.pending_unmap_invalidation))
+                        .saturating_add(self.failed_pte_restores.len())
+                        .saturating_add(self.unresolved_pd_migrations.len())
+                        .saturating_add(self.external_pd_roots.len())
+                        .saturating_add(usize::from(!runlist_clean))
+                        .saturating_add(usize::from(!gr_idle_clean))
+                        .saturating_add(usize::from(!gv100_bar1_clean))
+                        .saturating_add(usize::from(!bar2_method_bufs_clean)) as u32;
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
                 }
@@ -8984,7 +8788,8 @@ impl LiveEngine {
             self.gpu_id = 0;
         }
         self.pci = core::ptr::null_mut();
-        let retired = pt_clean && hw_clean && bar1_clean && !self.fault_ring.off_unconfirmed();
+        let retired =
+            pt_clean && hw_clean && bar1_clean && !self.fault_ring.off_unconfirmed();
         if retired {
             self.uvm_lifetime = 0;
         }
@@ -9011,15 +8816,10 @@ impl LiveEngine {
     }
 
     fn tlb_root(&self, pdb_phys: u64) -> UvmPageDirectoryRoot {
-        let vidmem = matches!(
-            self.arch_mode,
-            EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_)
-        ) && pdb_phys >= self.vram_floor
+        let vidmem = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(_))
+            && pdb_phys >= self.vram_floor
             && pdb_phys < self.vram_floor.saturating_add(512 * 1024 * 1024);
-        UvmPageDirectoryRoot {
-            phys: pdb_phys,
-            vidmem,
-        }
+        UvmPageDirectoryRoot { phys: pdb_phys, vidmem }
     }
 
     /// Issues an architecture-exact GPU MMU TLB invalidate + FB flush:
@@ -9318,15 +9118,11 @@ impl LiveEngine {
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
-        let word = self
-            .write_pascal_register(PRAMIN_WIN_REG, window)
-            .ok()
+        let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
             .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
         self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved))
-            .then_some(word)
-            .flatten()
+        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
     }
 
     #[inline(never)]
@@ -9462,8 +9258,7 @@ impl LiveEngine {
         let valid = flushed.is_ok()
             && self.pramin_read32_checked(instance + u64::from(pdb.low.offset))
                 == Some(pdb.low.value)
-            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset))
-                == Some(pdb.high.value)
+            && self.pramin_read32_checked(instance + u64::from(pdb.high.offset)) == Some(pdb.high.value)
             && self.pramin_read32_checked(instance + 0x208) == Some(limit as u32)
             && self.pramin_read32_checked(instance + 0x20c) == Some((limit >> 32) as u32)
             && self.pascal_bar1_tables_match(&layout, table, bytes)
@@ -9603,7 +9398,7 @@ impl LiveEngine {
             && binding.ready
             && self.read_pri_register(BAR1_BLOCK) == Some(binding.programmed_block)
             && self.read_pri_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
-        .then_some(binding)
+            .then_some(binding)
     }
 
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
@@ -9732,8 +9527,7 @@ impl LiveEngine {
         self.raw_method_bufs.clear_and_free();
         nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) =
-            nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
+        let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(profile.id, vram_bytes);
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -10186,11 +9980,7 @@ impl LiveEngine {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
         let capture = self.arch_mode.is_pascal() || self.arch_mode.is_maxwell();
-        let uncaptured = if capture {
-            self.queue_pascal_mmu_faults()
-        } else {
-            0
-        };
+        let uncaptured = if capture { self.queue_pascal_mmu_faults() } else { 0 };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
             if capture {
@@ -10566,10 +10356,7 @@ impl LiveEngine {
         }
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
-            let Some(gr_intr) = self
-                .read_pri_register(0x40_0100)
-                .filter(|&value| value != 0)
-            else {
+            let Some(gr_intr) = self.read_pri_register(0x40_0100).filter(|&value| value != 0) else {
                 break;
             };
             if (gr_intr & 0x10) != 0 {
@@ -10738,10 +10525,7 @@ fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatu
             Some(false) => return status::OK,
             Some(true) => {}
         }
-        let waited = crate::clock::LinuxClock
-            .monotonic_ns()
-            .saturating_sub(start)
-            / 1_000;
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
         if waited >= u64::from(budget_us) {
             return status::TIMEOUT;
         }
@@ -11065,9 +10849,7 @@ impl LiveEngine {
             return Err(status::NO_MEMORY);
         }
         let saved_cursor = self.vram_cursor;
-        let vram = self
-            .alloc_vram(bytes_u64, 0x1000)
-            .ok_or(status::NO_MEMORY)?;
+        let vram = self.alloc_vram(bytes_u64, 0x1000).ok_or(status::NO_MEMORY)?;
         let idx = self.method_bufs.len();
         if self
             .method_bufs
@@ -11728,9 +11510,7 @@ impl Engine for LiveEngine {
             return status::INVALID_ARGUMENT;
         }
         if internal {
-            if self
-                .pramin_zero_pascal_checked(address, slot_bytes)
-                .is_err()
+            if self.pramin_zero_pascal_checked(address, slot_bytes).is_err()
                 || self.flush_pascal_bar1().is_err()
                 || self.pramin_read32_checked(address) != Some(0)
                 || self.pramin_read32_checked(address + slot_bytes - 4) != Some(0)
@@ -11881,40 +11661,34 @@ impl Engine for LiveEngine {
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
-            let st = self.append_single_runlist_channel(
-                gpu,
-                nv_rs_core::fifo::RunlistChannel {
-                    tsg: SCRUB_TSG,
-                    channel: SCRUB_CHID,
-                    runqueue: 0,
-                    instance_address: self.scrub_ce.inst_vram,
-                    instance_aperture: Aperture::Video,
-                    userd_address: self.scrub_ce.userd_vram,
-                    userd_aperture: Aperture::Video,
-                    timeslice_scale: 3,
-                    timeslice_timeout: 0x80,
-                },
-            );
+            let st = self.append_single_runlist_channel(gpu, nv_rs_core::fifo::RunlistChannel {
+                tsg: SCRUB_TSG,
+                channel: SCRUB_CHID,
+                runqueue: 0,
+                instance_address: self.scrub_ce.inst_vram,
+                instance_aperture: Aperture::Video,
+                userd_address: self.scrub_ce.userd_vram,
+                userd_aperture: Aperture::Video,
+                timeslice_scale: 3,
+                timeslice_timeout: 0x80,
+            });
             if st != status::OK {
                 return st;
             }
         }
         for i in 0..self.uvm_rl_entries[rl].len() {
             let (tsg, ch, inst, userd) = self.uvm_rl_entries[rl].as_slice()[i];
-            let st = self.append_single_runlist_channel(
-                gpu,
-                nv_rs_core::fifo::RunlistChannel {
-                    tsg,
-                    channel: ch,
-                    runqueue: 0,
-                    instance_address: inst,
-                    instance_aperture: Aperture::Video,
-                    userd_address: userd,
-                    userd_aperture: Aperture::SystemCoherent,
-                    timeslice_scale: 3,
-                    timeslice_timeout: 0x80,
-                },
-            );
+            let st = self.append_single_runlist_channel(gpu, nv_rs_core::fifo::RunlistChannel {
+                tsg,
+                channel: ch,
+                runqueue: 0,
+                instance_address: inst,
+                instance_aperture: Aperture::Video,
+                userd_address: userd,
+                userd_aperture: Aperture::SystemCoherent,
+                timeslice_scale: 3,
+                timeslice_timeout: 0x80,
+            });
             if st != status::OK {
                 return st;
             }
@@ -11940,9 +11714,7 @@ impl Engine for LiveEngine {
             let tsg_len = (header[1] & 0xff) as u8;
             let ts_scale = ((header[0] >> 16) & 0xf) as u8;
             let ts_timeout = ((header[0] >> 24) & 0xff) as u8;
-            let Some(words) =
-                legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout)
-            else {
+            let Some(words) = legacy_fifo::encode_pascal_runlist_tsg(tsg_id, tsg_len, ts_scale, ts_timeout) else {
                 return status::INVALID_ARGUMENT;
             };
             self.write_runlist_entry(&words)
@@ -11958,10 +11730,7 @@ impl Engine for LiveEngine {
     fn runlist_channel(&mut self, _gpu: u32, entry: [u32; 4]) -> NvStatus {
         if self.arch_mode.is_legacy_8b_runlist() {
             // `_nv006009rm` gives GP100 Maxwell's channel entry; the runqueue comes with GP102.
-            let no_runqueue = matches!(
-                self.arch_mode,
-                EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(ChipId::Gp100)
-            );
+            let no_runqueue = matches!(self.arch_mode, EngineArchMode::Maxwell(_) | EngineArchMode::Pascal(ChipId::Gp100));
             let words = if no_runqueue {
                 legacy_fifo::encode_maxwell_runlist_channel(entry)
             } else {
@@ -11992,9 +11761,7 @@ impl Engine for LiveEngine {
         self.runlist_pending[rl][idx] = true;
         if let Err(st) = self
             .pci_write32_checked(RUNLIST_BASE_REG, (buf >> 12) as u32)
-            .and_then(|()| {
-                self.pci_write32_checked(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries)
-            })
+            .and_then(|()| self.pci_write32_checked(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries))
         {
             return st;
         }
@@ -12135,10 +11902,8 @@ impl Engine for LiveEngine {
 
     fn group_on_gpu(&mut self, _gpu: u32, group: u32) -> bool {
         matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-            && nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| {
-                self.read_pri_register(reg)
-            })
-            .unwrap_or(true)
+            && nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
+                .unwrap_or(true)
     }
 
     fn rc_recover_preempt_timeout(
@@ -12151,8 +11916,7 @@ impl Engine for LiveEngine {
     }
 
     fn start_sm_errors(&mut self, _gpu: u32, instance: u64) -> u64 {
-        self.live_irq_ctx()
-            .map_or(0, |irq| irq.sm_errors.start(instance))
+        self.live_irq_ctx().map_or(0, |irq| irq.sm_errors.start(instance))
     }
 
     fn take_sm_errors(
@@ -12523,19 +12287,12 @@ impl LiveEnginePool {
 
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn uvm_lifetime_retired(&self, lifetime: u64) -> bool {
-        self.engines
-            .iter()
-            .all(|engine| engine.uvm_lifetime != lifetime)
+        self.engines.iter().all(|engine| engine.uvm_lifetime != lifetime)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn uvm_engine_with_lifetime(
-        &mut self,
-        gpu_id: u32,
-        lifetime: u64,
-    ) -> Option<&mut LiveEngine> {
-        self.by_gpu_mut(gpu_id)
-            .filter(|engine| engine.uvm_has_lifetime(lifetime))
+    pub(crate) fn uvm_engine_with_lifetime(&mut self, gpu_id: u32, lifetime: u64) -> Option<&mut LiveEngine> {
+        self.by_gpu_mut(gpu_id).filter(|engine| engine.uvm_has_lifetime(lifetime))
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -12547,8 +12304,7 @@ impl LiveEnginePool {
         active_pde3: u64,
     ) -> bool {
         self.uvm_lifetime_retired(backing.lifetime)
-            || self
-                .uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
+            || self.uvm_engine_with_lifetime(backing.gpu_id, backing.lifetime)
                 .is_some_and(|engine| engine.uvm_unmap_sysmem(backing, va, bytes, active_pde3))
     }
 
@@ -12616,10 +12372,7 @@ impl LiveEnginePool {
             let _ = eng.fault_ring.resync(&mut IrqCheckedIo(eng.pci, None));
         }
         UVM_FAULT_INTR_OWNERS.set(gpu_id, own)?;
-        if self
-            .by_gpu(gpu_id)
-            .is_some_and(|eng| eng.fault_ring.enabled)
-        {
+        if self.by_gpu(gpu_id).is_some_and(|eng| eng.fault_ring.enabled) {
             serviced_fault_ring(!own);
         }
         Ok(())
@@ -12904,20 +12657,12 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn reserve_runtime_bar1(
-        &mut self,
-        gpu_id: u32,
-        generation: u64,
-    ) -> Result<usize, i32> {
+    pub(crate) fn reserve_runtime_bar1(&mut self, gpu_id: u32, generation: u64) -> Result<usize, i32> {
         if self.has_retained_recovery(gpu_id) {
             return Err(-16);
         }
-        let slot = self
-            .engines
-            .iter()
-            .position(|engine| {
-                engine.active && engine.gpu_id == gpu_id && engine.pci_generation == generation
-            })
+        let slot = self.engines.iter()
+            .position(|engine| engine.active && engine.gpu_id == gpu_id && engine.pci_generation == generation)
             .or_else(|| self.engines.iter().position(LiveEngine::available))
             .ok_or(-28)?;
         let engine = &mut self.engines[slot];
@@ -12949,29 +12694,23 @@ impl LiveEnginePool {
     }
 
     fn retains_recovery(engine: &LiveEngine, gpu_id: u32) -> bool {
-        engine.gpu_id == gpu_id && !engine.active && engine.has_retirement_work()
+        engine.gpu_id == gpu_id
+            && !engine.active
+            && engine.has_retirement_work()
     }
 
     pub(crate) fn has_retained_recovery(&self, gpu_id: u32) -> bool {
-        self.engines
-            .iter()
-            .any(|engine| Self::retains_recovery(engine, gpu_id))
+        self.engines.iter().any(|engine| Self::retains_recovery(engine, gpu_id))
     }
 
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
-    pub(crate) fn retry_retained_recovery(
-        &mut self,
-        gpu_id: u32,
-        pci: *mut c_void,
-        generation: u64,
-    ) -> bool {
+    pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
         if pci.is_null() || generation == 0 {
             return false;
         }
         #[cfg(test)]
-        let removed =
-            tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) });
+        let removed = tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) });
         #[cfg(not(test))]
         let removed = unsafe { nv_rs_pci_is_removed(pci) };
         if removed {
@@ -12987,8 +12726,7 @@ impl LiveEnginePool {
                 continue;
             }
             if let Some(mut bar1) = engine.deferred_bar1.take() {
-                let retired =
-                    bar1.finish_deferred_runtime_hold(pci, || engine.retry_retirement(pci));
+                let retired = bar1.finish_deferred_runtime_hold(pci, || engine.retry_retirement(pci));
                 if retired.is_err() {
                     engine.gpu_id = gpu_id;
                     engine.deferred_bar1 = Some(bar1);
@@ -13004,12 +12742,7 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    pub(crate) fn defer_pci_removal(
-        &mut self,
-        gpu_id: u32,
-        generation: u64,
-        pci: *mut c_void,
-    ) -> bool {
+    pub(crate) fn defer_pci_removal(&mut self, gpu_id: u32, generation: u64, pci: *mut c_void) -> bool {
         let Some(engine) = self.engines.iter_mut().find(|engine| {
             Self::retains_recovery(engine, gpu_id) && engine.pci_generation == generation
         }) else {
@@ -13021,9 +12754,7 @@ impl LiveEnginePool {
 
     #[cfg(not(nv_rs_edu_guest))]
     pub(crate) fn has_removed_pci(&self, gpu_id: u32) -> bool {
-        self.engines
-            .iter()
-            .any(|engine| engine.gpu_id == gpu_id && !engine.removing_pci.is_null())
+        self.engines.iter().any(|engine| engine.gpu_id == gpu_id && !engine.removing_pci.is_null())
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -13102,9 +12833,7 @@ impl LiveEnginePool {
     pub(crate) fn uvm_system_root_in_use(&self, gpu_id: u32, root: UvmPageDirectoryRoot) -> bool {
         self.engines.iter().filter(|e| e.gpu_id == gpu_id).any(|e| {
             e.external_pd_roots.iter().any(|r| r.root == root)
-                || e.unresolved_pd_migrations
-                    .iter()
-                    .any(|m| m.old == root || m.new == root)
+                || e.unresolved_pd_migrations.iter().any(|m| m.old == root || m.new == root)
         })
     }
 
@@ -13112,31 +12841,18 @@ impl LiveEnginePool {
     pub(crate) fn uvm_fb_backing_in_use(&self, gpu_id: u32, phys: core::ops::Range<u64>) -> bool {
         let contains_root = |root: UvmPageDirectoryRoot| root.vidmem && phys.contains(&root.phys);
         self.engines.iter().filter(|e| e.gpu_id == gpu_id).any(|e| {
-            e.external_pd_roots
-                .as_slice()
-                .iter()
-                .any(|r| contains_root(r.root))
+            e.external_pd_roots.as_slice().iter().any(|r| contains_root(r.root))
                 || e.unresolved_pd_migrations.as_slice().iter().any(|m| {
                     contains_root(m.old)
                         || contains_root(m.new)
                         || (m.recovery_pde3 != 0 && phys.contains(&m.recovery_pde3))
                         || m.copy_pde3_src.is_some_and(|src| phys.contains(&src))
                 })
-                || e.unresolved_pt_detaches
-                    .as_slice()
-                    .iter()
-                    .any(|d| phys.contains(&d.pde3))
-                || e.failed_pte_restores
-                    .as_slice()
-                    .iter()
-                    .any(|r| phys.contains(&r.pdb))
+                || e.unresolved_pt_detaches.as_slice().iter().any(|d| phys.contains(&d.pde3))
+                || e.failed_pte_restores.as_slice().iter().any(|r| phys.contains(&r.pdb))
                 || (e.pending_unmap_invalidation
-                    && (e.pending_unmap_invalidation_overflow
-                        || phys.contains(&e.pending_unmap_invalidation_pdb)))
-                || e.pending_unmap_invalidation_pdbs
-                    .as_slice()
-                    .iter()
-                    .any(|pdb| phys.contains(pdb))
+                    && (e.pending_unmap_invalidation_overflow || phys.contains(&e.pending_unmap_invalidation_pdb)))
+                || e.pending_unmap_invalidation_pdbs.as_slice().iter().any(|pdb| phys.contains(pdb))
         })
     }
 
@@ -13538,9 +13254,11 @@ impl LiveEnginePool {
     /// switch, dirty CE hardware state, pending scheduler restoration, runlist resubmission,
     /// or scrubber restart.
     pub fn any_ce_topology_pending(&self) -> bool {
-        self.engines
-            .iter()
-            .any(|eng| eng.active && eng.nvlink_ready && Self::has_pending_ce_topology(eng))
+        self.engines.iter().any(|eng| {
+            eng.active
+                && eng.nvlink_ready
+                && Self::has_pending_ce_topology(eng)
+        })
     }
 
     fn has_pending_ce_topology(eng: &LiveEngine) -> bool {
@@ -13827,8 +13545,8 @@ impl LiveEnginePool {
                                 if switched {
                                     // Honor any outstanding channel RC scheduler-disable holds:
                                     // never clear a bit still owned by RC recovery.
-                                    let rc_held = eng.scrub_ce.pending_sched_restore_mask
-                                        | eng.hbm_sched_held();
+                                    let rc_held =
+                                        eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                                     let confirmed_async = exposed_async & !rc_held;
                                     let gr0_restore = if (rc_held & 1) == 0 {
                                         eng.ce_topo_gr0_sched_restore
@@ -13930,8 +13648,7 @@ impl LiveEnginePool {
                                 // Preempt or disable confirmation failed: restore prior scheduling
                                 // bits not currently held by channel RC recovery and verify before
                                 // treating hardware as clean.
-                                let rc_held =
-                                    eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
+                                let rc_held = eng.scrub_ce.pending_sched_restore_mask | eng.hbm_sched_held();
                                 let restore_target = sched0 | rc_held;
                                 let verify_mask = disable_mask & !rc_held;
                                 let restore_after = if eng
@@ -13952,8 +13669,8 @@ impl LiveEnginePool {
                                         verify_mask & GV100_ASYNC_CE_RUNLIST_MASK & !sched0;
                                     let promote =
                                         eng.ce_topo_deferred_resubmit_mask & restored_async_enabled;
-                                    eng.ce_topo_deferred_resubmit_mask &= !(promote
-                                        | (verify_mask & GV100_ASYNC_CE_RUNLIST_MASK & sched0));
+                                    eng.ce_topo_deferred_resubmit_mask &=
+                                        !(promote | (verify_mask & GV100_ASYNC_CE_RUNLIST_MASK & sched0));
                                     eng.ce_topo_resubmit_mask |= promote;
                                     if (rc_held & 1) == 0 {
                                         if let Some(orig_gr0_disabled) =
@@ -14119,7 +13836,12 @@ impl LiveEnginePool {
 
     pub fn for_each_nvlink_state(
         &self,
-        mut f: impl FnMut(u32, u32, [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6], Option<[u32; 11]>),
+        mut f: impl FnMut(
+            u32,
+            u32,
+            [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo; 6],
+            Option<[u32; 11]>,
+        ),
     ) {
         for eng in self.engines.iter() {
             if !eng.active {
@@ -14546,9 +14268,7 @@ impl Engine for LiveEnginePool {
         }
         // Also while no copy can start (`copy_ready`): an earlier one may still hold memory that can go.
         let copies = crate::ga10x::get(gpu).is_some()
-            || self
-                .by_gpu(gpu)
-                .is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
+            || self.by_gpu(gpu).is_some_and(|e| e.arch_mode == EngineArchMode::VoltaGv100);
         if copies && unsafe { nv_rs_rmapi_gtt_evict_enabled() } {
             Some(self)
         } else {
@@ -14975,13 +14695,11 @@ impl Engine for LiveEnginePool {
     }
 
     fn confirms_preempt(&mut self, gpu: u32, runlist: u32) -> bool {
-        self.by_gpu_mut(gpu)
-            .is_some_and(|e| e.confirms_preempt(gpu, runlist))
+        self.by_gpu_mut(gpu).is_some_and(|e| e.confirms_preempt(gpu, runlist))
     }
 
     fn group_on_gpu(&mut self, gpu: u32, group: u32) -> bool {
-        self.by_gpu_mut(gpu)
-            .is_none_or(|e| e.group_on_gpu(gpu, group))
+        self.by_gpu_mut(gpu).is_none_or(|e| e.group_on_gpu(gpu, group))
     }
 
     fn rc_recover_preempt_timeout(
@@ -14997,8 +14715,7 @@ impl Engine for LiveEnginePool {
     }
 
     fn start_sm_errors(&mut self, gpu: u32, instance: u64) -> u64 {
-        self.by_gpu_mut(gpu)
-            .map_or(0, |e| e.start_sm_errors(gpu, instance))
+        self.by_gpu_mut(gpu).map_or(0, |e| e.start_sm_errors(gpu, instance))
     }
 
     fn take_sm_errors(
@@ -15179,7 +14896,9 @@ impl Engine for LiveEnginePool {
     /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.
     fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
         #[cfg(not(nv_rs_edu_guest))]
-        if self.by_gpu_mut(gpu).is_none() && crate::gsp_bringup::has_async_scrub_ready_locked(gpu) {
+        if self.by_gpu_mut(gpu).is_none()
+            && crate::gsp_bringup::has_async_scrub_ready_locked(gpu)
+        {
             crate::gsp_bringup::async_scrub_video_memory_locked(gpu, offset, bytes);
         }
         #[cfg(nv_rs_edu_guest)]
@@ -15824,11 +15543,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_pgraph_rc_reserve_slot(_gpu_id: u32, _mark_poll_retry: bool) -> u64 {
-        if RC_RING_FULL.with(Cell::get) {
-            0
-        } else {
-            1
-        }
+        if RC_RING_FULL.with(Cell::get) { 0 } else { 1 }
     }
 
     #[unsafe(no_mangle)]
@@ -15853,10 +15568,7 @@ mod tests {
         warp_esr: u32,
         _reservation_epoch: u64,
     ) {
-        SCHEDULED_RC.with(|v| {
-            v.borrow_mut()
-                .push((inst_ptr, xid_code, ex_mask, detail, warp_esr))
-        });
+        SCHEDULED_RC.with(|v| v.borrow_mut().push((inst_ptr, xid_code, ex_mask, detail, warp_esr)));
     }
 
     std::thread_local! {
@@ -15914,16 +15626,9 @@ mod tests {
         entries: u32,
     ) {
         assert_eq!((dev, phys), (0x77 as *mut c_void, RING_BUS));
-        RINGS_HELD.set(
-            RINGS_HELD
-                .get()
-                .checked_sub(1)
-                .expect("a ring that is not allocated"),
-        );
+        RINGS_HELD.set(RINGS_HELD.get().checked_sub(1).expect("a ring that is not allocated"));
         // SAFETY: what `nv_rs_uvm_alloc_fault_ring` leaked, once.
-        drop(unsafe {
-            Vec::from_raw_parts(cpu.cast::<[u32; 8]>(), entries as usize, entries as usize)
-        });
+        drop(unsafe { Vec::from_raw_parts(cpu.cast::<[u32; 8]>(), entries as usize, entries as usize) });
     }
 
     #[unsafe(no_mangle)]
@@ -16212,13 +15917,11 @@ mod tests {
                 return Ok(self.bar2_bind_status);
             }
             if offset == 0x10_0c10 {
-                return Ok(
-                    if self.reject_sysmem_flush_restore && self.sysmem_flush_addr == 0x1234 {
-                        0xbad0_1234
-                    } else {
-                        self.sysmem_flush_addr
-                    },
-                );
+                return Ok(if self.reject_sysmem_flush_restore && self.sysmem_flush_addr == 0x1234 {
+                    0xbad0_1234
+                } else {
+                    self.sysmem_flush_addr
+                });
             }
             if offset == BUS_FLUSH_REG {
                 if self.bus_flush_pending_reads > 0 {
@@ -16332,9 +16035,7 @@ mod tests {
             use nv_rs_core::gpu::gr_golden as gg;
             self.reg_writes.push((offset, val));
             if self.fail_reg_writes.contains(&offset)
-                || self
-                    .fail_ccsr_command
-                    .is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
+                || self.fail_ccsr_command.is_some_and(|(reg, bit)| reg == offset && val & bit != 0)
             {
                 return Err(status::INVALID_STATE);
             }
@@ -16381,10 +16082,7 @@ mod tests {
             if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 0 && val == 0 {
                 self.ccsr_unbinds.push(offset);
             }
-            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset)
-                && offset % 8 == 4
-                && val & 0x800 != 0
-            {
+            if (CCSR_BASE..CCSR_BASE + 8 * 4096).contains(&offset) && offset % 8 == 4 && val & 0x800 != 0 {
                 self.ccsr_disables.push(offset);
             }
             if matches!(offset, RUNLIST_BASE_REG | RUNLIST_SUBMIT_REG) {
@@ -16431,15 +16129,12 @@ mod tests {
                 self.tlb_pdb_high = val;
             }
             if offset == MMU_INVALIDATE_REG {
-                self.tlb_commands
-                    .push((self.tlb_pdb_low, self.tlb_pdb_high, val));
+                self.tlb_commands.push((self.tlb_pdb_low, self.tlb_pdb_high, val));
                 if self.fail_tlb_remaining > 0 {
                     self.fail_tlb_remaining -= 1;
                     return Err(status::INVALID_STATE);
                 }
-                let fail = (self.require_sysmem_flush
-                    && val & 0x40 != 0
-                    && self.sysmem_flush_addr == 0x1234)
+                let fail = (self.require_sysmem_flush && val & 0x40 != 0 && self.sysmem_flush_addr == 0x1234)
                     || self.fail_tlb_flush
                     || self.fail_tlb_after.is_some_and(|n| self.tlb_flushes >= n);
                 if fail {
@@ -16594,10 +16289,7 @@ mod tests {
             crate::rmapi_node::check_runtime_recovery(pool, gpu, pci, generation)
         };
         assert_eq!(recover(&mut pool), Err(-16));
-        assert_eq!(
-            mock.with(|m| (m.bar1_block, m.read64(pte))),
-            (bound, 0x0004_0001)
-        );
+        assert_eq!(mock.with(|m| (m.bar1_block, m.read64(pte))), (bound, 0x0004_0001));
 
         // Fail a late directory write after the huge PTE has been replaced with sparse.
         mock.with(|m| {
@@ -16612,15 +16304,8 @@ mod tests {
         mock.with(|m| m.fail_write_phys = None);
         assert_eq!(recover(&mut pool), Ok(true));
         assert_eq!(recover(&mut pool), Ok(false));
-        assert_eq!(
-            mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)),
-            (0x100, 0, 7, 0x1234)
-        );
-        assert!(mock.with(|m| m.tlb_commands.contains(&(
-            ((root >> 12) as u32) << 4,
-            0,
-            0x8000_00c5
-        ))));
+        assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root), m.win, m.sysmem_flush_addr)), (0x100, 0, 7, 0x1234));
+        assert!(mock.with(|m| m.tlb_commands.contains(&(((root >> 12) as u32) << 4, 0, 0x8000_00c5))));
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
@@ -16713,19 +16398,13 @@ mod tests {
                 // Neither is a GPU off the bus, nor a PRI error, a completed flush.
                 for dead in [u32::MAX, 0xbad0_0100] {
                     mock.with(|m| m.plain_regs.insert(reg, dead));
-                    assert_eq!(
-                        engine.evict_sysmem_from_l2(0x33),
-                        Err(status::INVALID_STATE)
-                    );
+                    assert_eq!(engine.evict_sysmem_from_l2(0x33), Err(status::INVALID_STATE));
                     mock.with(|m| m.plain_regs.insert(reg, 0));
                 }
             }
             // No BAR0 lease: refuse, never report success.
             engine.pci = core::ptr::null_mut();
-            assert_eq!(
-                engine.evict_sysmem_from_l2(0x33),
-                Err(status::INVALID_STATE)
-            );
+            assert_eq!(engine.evict_sysmem_from_l2(0x33), Err(status::INVALID_STATE));
         });
     }
 
@@ -16911,11 +16590,7 @@ mod tests {
     #[test]
     fn deferred_bar1_waits_for_bar2_disable_after_slots_are_retired() {
         with_deferred_bar1(|mock, pool, slot, pte, _| {
-            pool.engines[slot]
-                .deferred_bar1
-                .as_mut()
-                .unwrap()
-                .require_bar2_disable_for_test();
+            pool.engines[slot].deferred_bar1.as_mut().unwrap().require_bar2_disable_for_test();
             mock.with(|m| {
                 m.bar2_block = 0x8000_0200;
                 m.bar2_unbind_stalled = true;
@@ -16926,10 +16601,7 @@ mod tests {
 
             assert_eq!(recover(pool), Err(-16));
             assert!(pool.has_retained_recovery(7));
-            assert_eq!(
-                mock.with(|m| (m.bar2_block, m.read64(pte))),
-                (0x8000_0200, 0x0004_0001)
-            );
+            assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x8000_0200, 0x0004_0001));
 
             mock.with(|m| {
                 m.bar2_unbind_stalled = false;
@@ -16937,10 +16609,7 @@ mod tests {
             });
             assert_eq!(recover(pool), Err(-16));
             assert!(pool.has_retained_recovery(7));
-            assert_eq!(
-                mock.with(|m| (m.bar2_block, m.read64(pte))),
-                (0x200, 0x0004_0001)
-            );
+            assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x200, 0x0004_0001));
 
             mock.with(|m| m.bar2_bind_status = 0);
             assert_eq!(recover(pool), Ok(true));
@@ -16955,11 +16624,7 @@ mod tests {
             let recover = |pool: &mut LiveEnginePool| {
                 crate::rmapi_node::check_runtime_recovery(pool, 7, mock.pci(), 1)
             };
-            let va = pool.engines[slot]
-                .deferred_bar1
-                .as_mut()
-                .unwrap()
-                .mapped_va_for_test();
+            let va = pool.engines[slot].deferred_bar1.as_mut().unwrap().mapped_va_for_test();
             assert!(va.is_some());
             for (control, submitted) in [(0x8000, false), (0x1_0000, true)] {
                 mock.with(|m| {
@@ -16999,10 +16664,7 @@ mod tests {
                 assert_eq!(recover(pool, 1), Err(-16));
                 let hold = pool.engines[slot].deferred_bar1.as_mut().unwrap();
                 assert!(hold.mapped_va_for_test().is_none());
-                assert_eq!(
-                    mock.with(|m| (m.bar1_block, m.read64(root))),
-                    (0x8000_0100, 0)
-                );
+                assert_eq!(mock.with(|m| (m.bar1_block, m.read64(root))), (0x8000_0100, 0));
             }
             mock.with(|m| m.fail_bar1_write = false);
             assert_eq!(recover(pool, 1), Ok(true));
@@ -17056,11 +16718,7 @@ mod tests {
     /// ring.
     #[cfg(not(nv_rs_edu_guest))]
     fn pool_with_fault_ring(mock: &MockPraminGuard, gp100: bool) -> (Box<LiveEnginePool>, u64) {
-        let switch = if gp100 {
-            GP100_RING_LO
-        } else {
-            GV100_RING_SIZE
-        };
+        let switch = if gp100 { GP100_RING_LO } else { GV100_RING_SIZE };
         mock.with(|m| {
             m.plain_regs.extend([(switch, 0), (0x2a78, 0x1200)]);
             m.latching_regs.push(switch);
@@ -17069,24 +16727,15 @@ mod tests {
         let mut pool = Box::new(LiveEnginePool::new());
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            let active =
-                pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+            let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
             assert_eq!(active, Ok(()));
             // Nothing starts this ring yet, so the test does.
             let engine = &mut pool.engines[0];
             let (phys, cpu) = (&mut engine.fault_ring_phys, &mut engine.fault_ring_cpu);
-            assert_eq!(
-                nv_rs_uvm_alloc_fault_ring(TSG_GPU, 0x1200, phys, cpu, &mut engine.fault_ring_dev),
-                0
-            );
+            assert_eq!(nv_rs_uvm_alloc_fault_ring(TSG_GPU, 0x1200, phys, cpu, &mut engine.fault_ring_dev), 0);
             engine.fault_ring_entries = 0x1200;
             let mut io = IrqCheckedIo(mock.pci(), None);
-            assert_eq!(
-                engine
-                    .fault_ring
-                    .enable_gp100(&mut io, 0x200_0000, 0x1200, false),
-                Ok(())
-            );
+            assert_eq!(engine.fault_ring.enable_gp100(&mut io, 0x200_0000, 0x1200, false), Ok(()));
         } else {
             activate_gv100(&mut pool, mock, &RmTable::new_in());
         }
@@ -17098,37 +16747,14 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    fn start_again(
-        pool: &mut LiveEnginePool,
-        mock: &MockPraminGuard,
-        gp100: bool,
-    ) -> Result<(), i32> {
+    fn start_again(pool: &mut LiveEnginePool, mock: &MockPraminGuard, gp100: bool) -> Result<(), i32> {
         if gp100 {
             let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-            return pool.activate_legacy(
-                TSG_GPU,
-                mock.pci(),
-                profile,
-                0x1000,
-                0x1_0000_0000,
-                false,
-            );
+            return pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
         }
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let (plan, table) = (test_gv100_bar2_plan(), RmTable::new_in());
-        pool.activate(
-            TSG_GPU,
-            mock.pci(),
-            0x1000,
-            0,
-            0,
-            false,
-            0x4_0000_0000,
-            &golden,
-            &plan,
-            &[],
-            &table,
-        )
+        pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], &table)
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -17141,10 +16767,7 @@ mod tests {
             assert_eq!(RINGS_HELD.get(), 0);
             if gp100 {
                 // The interrupt is masked before the ring goes off.
-                let at = |reg| {
-                    mock.with(|m| m.reg_writes.iter().rposition(|w| w.0 == reg))
-                        .unwrap()
-                };
+                let at = |reg| mock.with(|m| m.reg_writes.iter().rposition(|w| w.0 == reg)).unwrap();
                 assert!(at(0x180) < at(switch));
             }
 
@@ -17220,7 +16843,7 @@ mod tests {
     #[test]
     fn v2_engine_pte_writes_match_core_for_4k_64k_and_2m_ranges() {
         use nv_rs_core::mmu::v2_map::{
-            encode_v2_pte, APERTURE_SYSMEM_COHERENT, APERTURE_VIDMEM, PAGE_2M, PAGE_4K, PAGE_64K,
+            APERTURE_SYSMEM_COHERENT, APERTURE_VIDMEM, PAGE_2M, PAGE_4K, PAGE_64K, encode_v2_pte,
         };
 
         let mock = MockPraminGuard::install();
@@ -17237,15 +16860,11 @@ mod tests {
         let base = 0x1_2340_0000;
         for size in [PAGE_4K, PAGE_64K, PAGE_2M] {
             for pte_kind in [0, 0x06, 0x09, 0x0f, 0xff] {
-                for (read_only, volatile) in
-                    [(false, false), (false, true), (true, false), (true, true)]
-                {
+                for (read_only, volatile) in [(false, false), (false, true), (true, false), (true, true)] {
                     for aperture in [APERTURE_VIDMEM, APERTURE_SYSMEM_COHERENT] {
                         let count = size / PAGE_4K;
                         let mapped = if aperture == APERTURE_VIDMEM {
-                            engine.map_vram_in_pdb_full(
-                                root, va, base, size, pte_kind, read_only, volatile, false,
-                            )
+                            engine.map_vram_in_pdb_full(root, va, base, size, pte_kind, read_only, volatile, false)
                         } else {
                             engine.map_sysmem_in_pdb_full(
                                 root, va, base, 0, count, pte_kind, read_only, volatile, false,
@@ -17256,13 +16875,8 @@ mod tests {
                         mock.with(|m| {
                             for index in 0..count {
                                 let phys = base + index * PAGE_4K;
-                                let expected =
-                                    encode_v2_pte(phys, aperture, pte_kind, read_only, volatile);
-                                assert_eq!(
-                                    m.read64(pt + index * 8),
-                                    expected,
-                                    "{size:#x} {aperture} {pte_kind:#x} {index}"
-                                );
+                                let expected = encode_v2_pte(phys, aperture, pte_kind, read_only, volatile);
+                                assert_eq!(m.read64(pt + index * 8), expected, "{size:#x} {aperture} {pte_kind:#x} {index}");
                             }
                         });
                     }
@@ -17328,11 +16942,7 @@ mod tests {
         let mock = MockPraminGuard::install();
         let expected_writes = [(RUNLIST_BASE_REG, 0x40), (RUNLIST_SUBMIT_REG, 0)];
         let runlists = nv_rs_core::rmapi::channel::Table::new();
-        for (fail_offset, writes) in [
-            (BUS_FLUSH_REG, 0),
-            (RUNLIST_BASE_REG, 1),
-            (RUNLIST_SUBMIT_REG, 2),
-        ] {
+        for (fail_offset, writes) in [(BUS_FLUSH_REG, 0), (RUNLIST_BASE_REG, 1), (RUNLIST_SUBMIT_REG, 2)] {
             let mut eng = LiveEngine::new();
             eng.active = true;
             eng.pci = mock.pci();
@@ -17344,23 +16954,14 @@ mod tests {
                 m.runlist_status_reads = 0;
             });
 
-            assert_eq!(
-                eng.uvm_submit_ce_runlist(0, &[], &runlists),
-                status::INVALID_STATE
-            );
-            assert_eq!(
-                mock.with(|m| m.runlist_writes.clone()),
-                expected_writes[..writes]
-            );
+            assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::INVALID_STATE);
+            assert_eq!(mock.with(|m| m.runlist_writes.clone()), expected_writes[..writes]);
             assert_eq!(mock.with(|m| m.runlist_status_reads), 0);
             assert_eq!(eng.runlist_pending[0], [writes != 0, false]);
 
             if writes != 0 {
                 mock.with(|m| m.runlist_status = 1 << 20);
-                assert_eq!(
-                    eng.uvm_submit_ce_runlist(0, &[], &runlists),
-                    status::TIMEOUT
-                );
+                assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::TIMEOUT);
                 assert_eq!(eng.runlist_pending[0], [true, false]);
             }
             mock.with(|m| {
@@ -17370,10 +16971,7 @@ mod tests {
                 m.runlist_status_reads = 0;
             });
             assert_eq!(eng.uvm_submit_ce_runlist(0, &[], &runlists), status::OK);
-            assert_eq!(
-                mock.with(|m| m.runlist_status_reads),
-                1 + usize::from(writes != 0)
-            );
+            assert_eq!(mock.with(|m| m.runlist_status_reads), 1 + usize::from(writes != 0));
             assert_eq!(eng.runlist_pending[0], [false; 2]);
             eng.clear_and_free();
         }
@@ -17398,10 +16996,7 @@ mod tests {
             assert_eq!(entry(0x4_0000), 0x2200_e005, "{mode:?}");
             assert_eq!(entry(0x4_0008), 0xf_ca7c << 32 | channel, "{mode:?}");
             // a length the entry cannot hold
-            assert_eq!(
-                eng.runlist_group(4, [0x8003_0001, 64, 5, 0]),
-                status::INVALID_ARGUMENT
-            );
+            assert_eq!(eng.runlist_group(4, [0x8003_0001, 64, 5, 0]), status::INVALID_ARGUMENT);
             eng.clear_and_free();
         }
     }
@@ -17440,42 +17035,27 @@ mod tests {
         assert_eq!(RmRunlists.submit_runlist(&mut eng, 4, RUNLIST), status::OK);
 
         let uvm = [(10, UVM_CHID, 0x2_0000, 0x3_0000)];
-        assert_eq!(
-            eng.uvm_submit_ce_runlist(RUNLIST, &uvm, &RmRunlists),
-            status::OK
-        );
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &uvm, &RmRunlists), status::OK);
         mock.with(|m| {
-            assert_eq!(
-                &m.runlist_writes[2..],
-                &[
-                    (RUNLIST_BASE_REG, 0x60),
-                    (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 4),
-                ]
-            );
+            assert_eq!(&m.runlist_writes[2..], &[
+                (RUNLIST_BASE_REG, 0x60),
+                (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 4),
+            ]);
             assert_eq!(m.read64(0x6_0018) as u32 & 0xfff, u32::from(UVM_CHID));
             assert_eq!(m.read64(0x6_0038) as u32 & 0xfff, RM_CHID);
         });
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
-        assert_eq!(
-            eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists), status::INVALID_STATE);
         assert_eq!(eng.uvm_rl_entries[RUNLIST as usize].as_slice(), &uvm);
 
         mock.with(|m| m.fail_runlist_write = None);
-        assert_eq!(
-            eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists),
-            status::OK
-        );
+        assert_eq!(eng.uvm_submit_ce_runlist(RUNLIST, &[], &RmRunlists), status::OK);
         mock.with(|m| {
-            assert_eq!(
-                &m.runlist_writes[6..],
-                &[
-                    (RUNLIST_BASE_REG, 0x40),
-                    (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 2),
-                ]
-            );
+            assert_eq!(&m.runlist_writes[6..], &[
+                (RUNLIST_BASE_REG, 0x40),
+                (RUNLIST_SUBMIT_REG, (RUNLIST << 20) | 2),
+            ]);
             assert_eq!(m.read64(0x4_0018) as u32 & 0xfff, RM_CHID);
         });
         eng.clear_and_free();
@@ -17494,18 +17074,9 @@ mod tests {
         let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let va = 0x2000_0000;
         let old_va = va + 0x20_0000;
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0),
-            status::OK
-        );
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, old_va, 0x50_0000, 0x1000, 0),
-            status::OK
-        );
-        let (slot, leaf) = eng
-            .walk_v2_pte4k_with_slot_checked(pdb, old_va)
-            .unwrap()
-            .unwrap();
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0), status::OK);
+        assert_eq!(eng.map_vram_in_pdb(pdb, old_va, 0x50_0000, 0x1000, 0), status::OK);
+        let (slot, leaf) = eng.walk_v2_pte4k_with_slot_checked(pdb, old_va).unwrap().unwrap();
         eng.pramin_write64_checked(slot, 0).unwrap();
         assert!(eng.unresolved_pt_detaches.reserve_one());
         eng.record_unresolved_pt_detach(pdb, 0, slot, leaf, 0x1000, true, true, false);
@@ -17513,17 +17084,11 @@ mod tests {
         assert!(eng.failed_pte_restores.reserve_one());
         let reserved = eng.failed_pte_restores.cap();
         let mut created = AutoKernelVec::new();
-        assert_eq!(
-            eng.prepare_v2_tables_tracked(pdb, &[(va, 1)], &mut created.0),
-            Ok(())
-        );
+        assert_eq!(eng.prepare_v2_tables_tracked(pdb, &[(va, 1)], &mut created.0), Ok(()));
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.free_pt_4k.as_slice().contains(&leaf));
         assert_eq!(eng.failed_pte_restores.cap(), reserved);
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, va, 0x60_0000, 0x1000, 0),
-            status::OK
-        );
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x60_0000, 0x1000, 0), status::OK);
         assert_eq!(eng.failed_pte_restores.cap(), 0);
         eng.clear_and_free();
     }
@@ -17627,29 +17192,14 @@ mod tests {
         let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let va = 0x2000_0000;
 
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0),
-            status::OK
-        );
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 0x1000, 0), status::OK);
         assert_eq!(eng.failed_pte_restores.cap(), 0);
 
-        let (_, pte) = eng
-            .walk_v2_pte4k_with_slot_checked(pdb, va)
-            .unwrap()
-            .unwrap();
-        let restore = FailedPteRestore {
-            pdb,
-            pde0: 0,
-            va,
-            pte_addr: pte,
-            state: PteRecoveryState::MapRollback,
-        };
+        let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
+        let restore = FailedPteRestore { pdb, pde0: 0, va, pte_addr: pte, state: PteRecoveryState::MapRollback };
         assert!(eng.failed_pte_restores.push(restore).is_some());
         let restore_capacity = eng.failed_pte_restores.cap();
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0),
-            status::OK
-        );
+        assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x40_1000, 0x1000, 0), status::OK);
         assert_eq!(eng.unmap_in_pdb(pdb, va + 0x1000, 0x1000), status::OK);
         assert_eq!(eng.failed_pte_restores.as_slice(), &[restore]);
         assert_eq!(eng.failed_pte_restores.cap(), restore_capacity);
@@ -17918,8 +17468,7 @@ mod tests {
             (1u32 << 20, NvStatus(0x65), 0x1234_5000_0000_0005u64),
             (0, status::OK, 0x4),
         ] {
-            let mut eng =
-                pascal_engine_with_mmu_fault(&mock, &[(0x2634, preempt), (0x2100, 0), (0x259c, 0)]);
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, preempt), (0x2100, 0), (0x259c, 0)]);
             mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
             assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), expected);
             assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), wfi);
@@ -17927,8 +17476,7 @@ mod tests {
             eng.clear_and_free();
         }
         // A TSG_PREEMPT word that cannot be read while polling is a failed access, not a timeout.
-        let mut eng =
-            pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0xbadf_5040), (0x2100, 0), (0x259c, 0)]);
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0xbadf_5040), (0x2100, 0), (0x259c, 0)]);
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         eng.clear_and_free();
         // A runlist that skips TSG_PREEMPT (GV100 runlists 1..=5) cycles its scheduling with
@@ -17936,60 +17484,32 @@ mod tests {
         let mut gv = pascal_engine_with_mmu_fault(&mock, &[(0x2630, 0), (0x2100, 0), (0x259c, 0)]);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().latching_regs.push(0x2630));
         gv.arch_mode = EngineArchMode::VoltaGv100;
-        assert!(gv
-            .tracked_tsgs
-            .push(TsgTrack {
-                tsg_id: 6,
-                runlist: 2
-            })
-            .is_some());
+        assert!(gv.tracked_tsgs.push(TsgTrack { tsg_id: 6, runlist: 2 }).is_some());
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         let sched = || MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().plain_regs[&0x2630]);
         assert_eq!(sched(), 0);
         assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
         // A runlist another owner had already disabled stays disabled after the cycle.
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .insert(0x2630, 1 << 2);
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 1 << 2);
         });
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::OK);
         assert_eq!(sched(), 1 << 2);
         assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .insert(0x2630, 0);
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(0x2630, 0);
         });
-        MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .fail_reg_writes
-                .push(0x2630)
-        });
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         // A cycle whose bus flush stays pending is a failed access, never the preempt TIMEOUT
         // that UVM takes for a stop.
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .insert(BUS_FLUSH_REG, 1);
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(BUS_FLUSH_REG, 1);
         });
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .remove(&BUS_FLUSH_REG);
+            m.borrow_mut().as_mut().unwrap().plain_regs.remove(&BUS_FLUSH_REG);
         });
         // A restore that does not stick (the runlist still reads disabled after two tries) is
         // reported, and the runlist stays journaled with its original state (enabled): the
@@ -18009,13 +17529,7 @@ mod tests {
         assert_eq!(sched(), 0);
         assert_eq!(gv.scrub_ce.pending_sched_restore_mask, 0);
         // A failed disable write leaves the runlist as it was and journals nothing it can't undo.
-        MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .fail_reg_writes
-                .push(0x2630)
-        });
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2630));
         assert_eq!(gv.preempt_group_checked(0x100, 6), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         assert_eq!(sched(), 0);
@@ -18031,43 +17545,21 @@ mod tests {
         );
         mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::INVALID_STATE);
-        assert_eq!(
-            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
-            status::INVALID_STATE
-        );
-        assert_eq!(
-            mock.with(|p| p.read64(instance.address + 0x210)),
-            0x1234_5000_0000_0005
-        );
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
         assert_eq!(eng.evict_ctx(0x100, 6, 0x10, instance), status::OK);
         eng.clear_and_free();
         // A failed preempt write is not taken for a completed preempt (the poll would see the
         // pending bit clear), and an unreadable CCSR word fails the disable.
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2634, 0), (0x2100, 0), (0x259c, 0)]);
-        MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .fail_reg_writes
-                .push(0x2634)
-        });
-        assert_eq!(
-            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
-            status::INVALID_STATE
-        );
+        MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.push(0x2634));
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         let ccsr = CCSR_BASE + 4 + 8 * 0x10;
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .insert(ccsr, 0xbadf_5040);
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(ccsr, 0xbadf_5040);
         });
-        assert_eq!(
-            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
         eng.clear_and_free();
         // A TSG preempt that completes while the disable failed: a channel the disable did not
         // reach may be scheduled again, so its WFI pointer stays.
@@ -18083,14 +17575,8 @@ mod tests {
         });
         assert_eq!(eng.preempt_group_checked(0x100, 6), status::OK);
         mock.with(|p| p.write64(instance.address + 0x210, 0x1234_5000_0000_0005));
-        assert_eq!(
-            eng.evict_ctx_checked(0x100, 6, 0x10, instance),
-            status::INVALID_STATE
-        );
-        assert_eq!(
-            mock.with(|p| p.read64(instance.address + 0x210)),
-            0x1234_5000_0000_0005
-        );
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::INVALID_STATE);
+        assert_eq!(mock.with(|p| p.read64(instance.address + 0x210)), 0x1234_5000_0000_0005);
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().unwrap().fail_reg_writes.clear());
         eng.clear_and_free();
     }
@@ -18101,11 +17587,7 @@ mod tests {
     /// Every object a channel constructor asks for: a UVM-owned space and one video USERD block.
     struct TsgResolver;
     impl nv_rs_core::rmapi::channel::Resolver for TsgResolver {
-        fn space(
-            &self,
-            _: u32,
-            handle: u32,
-        ) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
+        fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
@@ -18141,19 +17623,7 @@ mod tests {
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let plan = test_gv100_bar2_plan();
         assert_eq!(
-            pool.activate(
-                TSG_GPU,
-                mock.pci(),
-                0x1000,
-                0,
-                0,
-                false,
-                0x4_0000_0000,
-                &golden,
-                &plan,
-                &[],
-                table
-            ),
+            pool.activate(TSG_GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
             Ok(())
         );
     }
@@ -18168,34 +17638,15 @@ mod tests {
             let mut pool = LiveEnginePool::new();
             if let Some(chip) = chip {
                 let profile = legacy_hal::chip::profile_for_chip(chip);
-                let active = pool.activate_legacy(
-                    TSG_GPU,
-                    mock.pci(),
-                    profile,
-                    0x1000,
-                    0x1_0000_0000,
-                    false,
-                );
+                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
                 assert_eq!(active, Ok(()));
             } else {
                 activate_gv100(&mut pool, &mock, &RmTable::new_in());
             }
             pool.clear_and_free();
-            mock.with(|m| {
-                m.reg_writes
-                    .iter()
-                    .filter(|w| w.0 == CONTROL)
-                    .map(|w| w.1)
-                    .collect::<Vec<_>>()
-            })
+            mock.with(|m| m.reg_writes.iter().filter(|w| w.0 == CONTROL).map(|w| w.1).collect::<Vec<_>>())
         };
-        for chip in [
-            Some(ChipId::Gm107),
-            Some(ChipId::Gm204),
-            Some(ChipId::Gp100),
-            Some(ChipId::Gp104),
-            None,
-        ] {
+        for chip in [Some(ChipId::Gm107), Some(ChipId::Gm204), Some(ChipId::Gp100), Some(ChipId::Gp104), None] {
             assert_eq!(writes(chip, 0), [1], "{chip:?}");
             assert_eq!(writes(chip, 0x100), [0x101], "{chip:?}");
             // running already, or the read gives a fault word
@@ -18206,7 +17657,12 @@ mod tests {
     }
 
     /// [`open_tsg_on`] for NV2080_ENGINE_TYPE_GR0, on runlist 0.
-    fn open_tsg(table: &mut RmTable, pool: &mut LiveEnginePool, handle: u32, channels: u32) -> u32 {
+    fn open_tsg(
+        table: &mut RmTable,
+        pool: &mut LiveEnginePool,
+        handle: u32,
+        channels: u32,
+    ) -> u32 {
         open_tsg_on(table, pool, 1, handle, channels)
     }
 
@@ -18267,25 +17723,15 @@ mod tests {
                 status::OK
             );
             assert!(table.set_context_bound(1, handle + i, true));
-            assert_eq!(
-                table.channel_bind(pool, 1, handle + i, &[engine, 0, 0, 0]),
-                status::OK
-            );
+            assert_eq!(table.channel_bind(pool, 1, handle + i, &[engine, 0, 0, 0]), status::OK);
         }
-        assert_eq!(
-            table.schedule(pool, &TsgResolver, 1, handle, &[1, 0, 0]),
-            status::OK
-        );
+        assert_eq!(table.schedule(pool, &TsgResolver, 1, handle, &[1, 0, 0]), status::OK);
         table.group(1, handle).unwrap().id
     }
 
     fn set_reg(reg: u64, value: u32) {
         MOCK_PRAMIN.with(|m| {
-            m.borrow_mut()
-                .as_mut()
-                .unwrap()
-                .plain_regs
-                .insert(reg, value);
+            m.borrow_mut().as_mut().unwrap().plain_regs.insert(reg, value);
         });
     }
 
@@ -18293,10 +17739,7 @@ mod tests {
     fn waited_us<T>(op: impl FnOnce() -> T) -> (T, u64) {
         let start = crate::clock::LinuxClock.monotonic_ns();
         let result = op();
-        (
-            result,
-            (crate::clock::LinuxClock.monotonic_ns() - start) / 1_000,
-        )
+        (result, (crate::clock::LinuxClock.monotonic_ns() - start) / 1_000)
     }
 
     const GR_ENGINE_STATUS: u64 = 0x2640;
@@ -18320,67 +17763,32 @@ mod tests {
                 for state in [LOADED, SAVING] {
                     set_reg(reg, state | group);
                     set_reg(TSG_PREEMPT_REG, 0);
-                    assert_eq!(
-                        pool.preempt_group(TSG_GPU, group, true, None),
-                        NvStatus(0x65),
-                        "{reg:x} {group}"
-                    );
-                    assert_eq!(
-                        pool.engines[0].preempt_group_checked(TSG_GPU, group),
-                        NvStatus(0x65)
-                    );
-                    assert_eq!(
-                        pool.engines[0].uvm_disable_preempt_ce_channel(group, 3, &[], 0),
-                        NvStatus(0x65)
-                    );
+                    assert_eq!(pool.preempt_group(TSG_GPU, group, true, None), NvStatus(0x65), "{reg:x} {group}");
+                    assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, group), NvStatus(0x65));
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(group, 3, &[], 0), NvStatus(0x65));
                     // Another group's preempt still pending says nothing about group 7.
                     set_reg(TSG_PREEMPT_REG, 1 << 20);
                     assert_eq!(pool.preempt_group(TSG_GPU, 7, true, None), status::OK);
-                    assert_eq!(
-                        pool.engines[0].uvm_disable_preempt_ce_channel(7, 3, &[], 0),
-                        status::OK
-                    );
+                    assert_eq!(pool.engines[0].uvm_disable_preempt_ce_channel(7, 3, &[], 0), status::OK);
                 }
             }
             // A loading context is named by NEXT_ID (27:16), a word with a bare channel id by no
             // group: neither proves group 6 gone.
             set_reg(reg, 5 << 13 | 1 << 12 | 1 << 28 | 6 << 16 | 9);
-            assert_eq!(
-                pool.preempt_group(TSG_GPU, 6, true, None),
-                NvStatus(0x65),
-                "{reg:x}"
-            );
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), NvStatus(0x65), "{reg:x}");
             set_reg(reg, 1 << 13 | 3);
-            assert_eq!(
-                pool.preempt_group(TSG_GPU, 6, true, None),
-                NvStatus(0x65),
-                "{reg:x}"
-            );
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), NvStatus(0x65), "{reg:x}");
             // A word that cannot be read is no answer.
             for lost in [u32::MAX, 0xbadf_5040] {
                 set_reg(reg, lost);
-                assert_eq!(
-                    pool.preempt_group(TSG_GPU, 6, true, None),
-                    status::INVALID_STATE,
-                    "{reg:x}"
-                );
-                assert_eq!(
-                    pool.engines[0].preempt_group_checked(TSG_GPU, 6),
-                    status::INVALID_STATE
-                );
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), status::INVALID_STATE, "{reg:x}");
+                assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
             }
             // Stale ids of an idle unit (CTX_STATUS 0), as captured on a V100.
             set_reg(reg, 0x1006_1006);
-            assert_eq!(
-                pool.preempt_group(TSG_GPU, 6, true, None),
-                status::OK,
-                "{reg:x}"
-            );
+            assert_eq!(pool.preempt_group(TSG_GPU, 6, true, None), status::OK, "{reg:x}");
         }
-        assert_eq!(
-            pool.preempt_group(TSG_GPU + 1, 6, true, None),
-            status::INVALID_STATE
-        );
+        assert_eq!(pool.preempt_group(TSG_GPU + 1, 6, true, None), status::INVALID_STATE);
         pool.clear_and_free();
     }
 
@@ -18394,9 +17802,8 @@ mod tests {
         activate_gv100(&mut pool, &mock, &table);
         // Nonzero PTOP words of a GTX 850M (10de:1391): copy engines on runlists 4 and 0.
         pool.engines[0].ptop_copy = legacy_fifo::pascal_copy_runlists([
-            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e,
-            0x8000000f, 0x1060dd, 0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095,
-            0x8848243e, 0x8000003b, 0x1c80cd,
+            0x8006183e, 0x80000003, 0x400005, 0x90828c3e, 0x80000007, 0x1040ad, 0x9403aa3e, 0x8000000f, 0x1060dd,
+            0x84289e3e, 0x80000043, 0x84085, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd,
         ]);
         for (mode, unconfirmed) in [
             (EngineArchMode::Maxwell(ChipId::Gm107), &[1u32, 2, 3, 5][..]),
@@ -18408,11 +17815,7 @@ mod tests {
             pool.engines[0].arch_mode = mode;
             for runlist in 0..=6 {
                 let confirms = pool.confirms_preempt(TSG_GPU, runlist);
-                assert_eq!(
-                    confirms,
-                    !unconfirmed.contains(&runlist),
-                    "{mode:?} {runlist}"
-                );
+                assert_eq!(confirms, !unconfirmed.contains(&runlist), "{mode:?} {runlist}");
             }
         }
         assert!(!pool.confirms_preempt(TSG_GPU + 1, 0), "no engine");
@@ -18484,8 +17887,7 @@ mod tests {
             let group = open_tsg_on(&mut table, &mut pool, engine, 0x100, 1);
             assert_eq!(pool.engines[0].tsg_runlist_of(group), Some(runlist));
             let block = table.channel(1, 0x101).unwrap().instance.address;
-            let released =
-                |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
+            let released = |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
             // An unreadable PFIFO interrupt word fails the unbind of the free.
             set_reg(0x2100, u32::MAX);
             table.channel_free(&mut pool, 1, 0x101);
@@ -18496,17 +17898,8 @@ mod tests {
             assert!(released(&pool));
             mock.with(|m| {
                 let wrote = |reg: u64| m.reg_writes.iter().any(|w| w.0 == reg);
-                assert!(
-                    !wrote(SCHED_DISABLE_REG),
-                    "{mode:?} {runlist}: {:x?}",
-                    m.reg_writes
-                );
-                assert_eq!(
-                    wrote(TSG_PREEMPT_REG),
-                    runlist == 0,
-                    "{mode:?} {runlist}: {:x?}",
-                    m.reg_writes
-                );
+                assert!(!wrote(SCHED_DISABLE_REG), "{mode:?} {runlist}: {:x?}", m.reg_writes);
+                assert_eq!(wrote(TSG_PREEMPT_REG), runlist == 0, "{mode:?} {runlist}: {:x?}", m.reg_writes);
             });
             pool.clear_and_free();
         }
@@ -18530,10 +17923,7 @@ mod tests {
         set_reg(GR_ENGINE_STATUS, SAVING | 6);
         let ((), us) = waited_us(|| {
             for _ in 0..8 {
-                assert_eq!(
-                    pool.engines[0].preempt_group_checked(TSG_GPU, 6),
-                    NvStatus(0x65)
-                );
+                assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), NvStatus(0x65));
             }
         });
         assert!((800_000..1_500_000).contains(&us), "{us}");
@@ -18563,12 +17953,7 @@ mod tests {
         };
         let maxwell = EngineArchMode::Maxwell(ChipId::Gm107);
         let pascal = EngineArchMode::Pascal(ChipId::Gp102);
-        for (mode, checked) in [
-            (maxwell, false),
-            (maxwell, true),
-            (pascal, false),
-            (pascal, true),
-        ] {
+        for (mode, checked) in [(maxwell, false), (maxwell, true), (pascal, false), (pascal, true)] {
             pool.engines[0].arch_mode = mode;
             let mut wait = |group: u32| {
                 waited_us(|| match checked {
@@ -18598,14 +17983,7 @@ mod tests {
 
             // Adjacent bits and the last id each get one long wait; high bits are not in the id.
             ends_in(100_000);
-            for (group, long) in [
-                (6, true),
-                (7, true),
-                (0xfff, true),
-                (6, false),
-                (7, false),
-                (0x1fff, false),
-            ] {
+            for (group, long) in [(6, true), (7, true), (0xfff, true), (6, false), (7, false), (0x1fff, false)] {
                 assert_eq!(wait(group).1 >= 4_000_000, long, "{group}");
             }
             pool.engines[0].method_buffers_free(TSG_GPU, 6);
@@ -18668,15 +18046,9 @@ mod tests {
             pool.engines[0].preempt_overdue[0] = 1 << 6;
             mock.with(|m| m.fail_reg_writes.push(TSG_PREEMPT_REG));
             for wait in [true, false] {
-                assert_eq!(
-                    pool.preempt_group(TSG_GPU, 6, wait, None),
-                    status::INVALID_STATE
-                );
+                assert_eq!(pool.preempt_group(TSG_GPU, 6, wait, None), status::INVALID_STATE);
             }
-            assert_eq!(
-                pool.engines[0].preempt_group_checked(TSG_GPU, 6),
-                status::INVALID_STATE
-            );
+            assert_eq!(pool.engines[0].preempt_group_checked(TSG_GPU, 6), status::INVALID_STATE);
             assert_eq!(pool.engines[0].preempt_overdue[0], 1 << 6);
 
             mock.with(|m| m.fail_reg_writes.clear());
@@ -18702,10 +18074,7 @@ mod tests {
             // SAFETY: the test holds the pool lock and owns the node. The borrows are not used
             // while `retry_pending_restores` runs.
             let (pool, table) = unsafe {
-                (
-                    &mut *crate::rmapi_node::test_engine_pool(),
-                    &mut (*node.node).classes.channels,
-                )
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
             };
             activate_gv100(pool, &mock, table);
             let stop = |pool: &mut LiveEnginePool, table: &mut RmTable, handle: u32| {
@@ -18733,11 +18102,7 @@ mod tests {
             let (stopped, sibling) = (ccsr(table, 0x201), ccsr(table, 0x202));
             mock.with(|m| m.fail_ccsr_command = Some((sibling, 0x400)));
             let queued = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
-            let expected = if control {
-                status::INVALID_STATE
-            } else {
-                status::OK
-            };
+            let expected = if control { status::INVALID_STATE } else { status::OK };
             assert_eq!(stop(pool, table, 0x201), expected);
             assert_eq!(TEST_BACKING_RECLAIM_QUEUE_COUNT.get(), queued + 1);
             // SAFETY: as above; the test is the only user of the node and the pool.
@@ -18749,16 +18114,8 @@ mod tests {
             });
             assert!(!retry());
             mock.with(|m| {
-                assert!(
-                    m.reg_writes.contains(&(sibling, 0x400)),
-                    "{:x?}",
-                    m.reg_writes
-                );
-                assert!(
-                    !m.reg_writes.iter().any(|w| w.0 == stopped),
-                    "{:x?}",
-                    m.reg_writes
-                );
+                assert!(m.reg_writes.contains(&(sibling, 0x400)), "{:x?}", m.reg_writes);
+                assert!(!m.reg_writes.iter().any(|w| w.0 == stopped), "{:x?}", m.reg_writes);
             });
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
@@ -18774,13 +18131,9 @@ mod tests {
         let table = RmTable::new_in();
         activate_gv100(&mut pool, &mock, &table);
         let reg = CCSR_BASE + 4 + 8 * 3;
-        let modes = [ChipId::Gm107, ChipId::Gm200]
-            .map(EngineArchMode::Maxwell)
-            .into_iter()
-            .chain(
-                [ChipId::Gp100, ChipId::Gp102, ChipId::Gp104, ChipId::Gp107]
-                    .map(EngineArchMode::Pascal),
-            );
+        let modes = [ChipId::Gm107, ChipId::Gm200].map(EngineArchMode::Maxwell).into_iter().chain(
+            [ChipId::Gp100, ChipId::Gp102, ChipId::Gp104, ChipId::Gp107].map(EngineArchMode::Pascal),
+        );
         for mode in modes.chain([EngineArchMode::VoltaGv100]) {
             pool.engines[0].arch_mode = mode;
             let gv100 = mode == EngineArchMode::VoltaGv100;
@@ -18795,11 +18148,7 @@ mod tests {
                     } else {
                         pool.disable(TSG_GPU, 3)
                     };
-                    let expected = if gv100 {
-                        status::INVALID_STATE
-                    } else {
-                        status::OK
-                    };
+                    let expected = if gv100 { status::INVALID_STATE } else { status::OK };
                     assert_eq!(st, expected, "{mode:?} {unreadable:x} {bit:x}");
                     let written = mock.with(|m| m.reg_writes.contains(&(reg, unreadable | bit)));
                     assert_eq!(written, !gv100, "{mode:?} {unreadable:x} {bit:x}");
@@ -18830,14 +18179,8 @@ mod tests {
             status::INVALID_STATE
         );
         mock.with(|m| {
-            assert!(
-                m.reg_writes.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0),
-                "sibling not disabled"
-            );
-            assert!(
-                m.reg_writes.iter().any(|w| w.0 == TSG_PREEMPT_REG),
-                "no preempt"
-            );
+            assert!(m.reg_writes.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "sibling not disabled");
+            assert!(m.reg_writes.iter().any(|w| w.0 == TSG_PREEMPT_REG), "no preempt");
         });
         for command in [0x800, 0x400] {
             mock.with(|m| m.fail_ccsr_command = Some((reg, command)));
@@ -18866,24 +18209,17 @@ mod tests {
             let ch = table.channel(1, 0x101).unwrap();
             (ch.id, ch.instance.address)
         };
-        let released =
-            |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
+        let released = |pool: &LiveEnginePool| pool.engines[0].free_blocks.as_slice().contains(&block);
 
         set_reg(GR_ENGINE_STATUS, SAVING | hung);
         table.channel_free(&mut pool, 1, 0x101);
         table.group_free(&mut pool, 1, 0x100);
         assert!(!released(&pool));
-        assert_eq!(
-            table.set_timeslice(&mut pool, 1, 0x200, &[0; 8]),
-            status::OK
-        );
+        assert_eq!(table.set_timeslice(&mut pool, 1, 0x200, &[0; 8]), status::OK);
         assert!(!released(&pool), "released by another client's schedule");
         table.channel_free(&mut pool, 1, 0x201);
         table.group_free(&mut pool, 1, 0x200);
-        assert!(
-            !released(&pool),
-            "released by another client's channel free"
-        );
+        assert!(!released(&pool), "released by another client's channel free");
         let next = open_tsg(&mut table, &mut pool, 0x300, 1);
         assert_ne!(next, hung);
         assert_ne!(table.channel(1, 0x301).unwrap().id, id);
@@ -18910,10 +18246,7 @@ mod tests {
         let hung = open_tsg(&mut table, &mut pool, 0x100, 1);
         let ch = table.channel(1, 0x101).unwrap();
         let released = |pool: &LiveEnginePool| {
-            pool.engines[0]
-                .free_blocks
-                .as_slice()
-                .contains(&ch.instance.address)
+            pool.engines[0].free_blocks.as_slice().contains(&ch.instance.address)
         };
         set_reg(GR_ENGINE_STATUS, SAVING | hung);
         let mut params = [0u8; 20];
@@ -18926,10 +18259,7 @@ mod tests {
         set_reg(GR_ENGINE_STATUS, 0);
         table.recover_retired_channels(&mut pool, TSG_GPU);
         assert!(released(&pool));
-        assert_eq!(
-            mock.with(|m| m.ccsr_unbinds.clone()),
-            [CCSR_BASE + 8 * u64::from(ch.id)]
-        );
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(ch.id)]);
         pool.clear_and_free();
     }
 
@@ -18944,13 +18274,7 @@ mod tests {
             let mut node = Box::new(crate::rmapi_node::Node::new());
             activate_gv100(&mut pool, &mock, &node.classes.channels);
             let hung = open_tsg(&mut node.classes.channels, &mut pool, 0x100, 1);
-            let old = node
-                .classes
-                .channels
-                .channel(1, 0x101)
-                .unwrap()
-                .instance
-                .address;
+            let old = node.classes.channels.channel(1, 0x101).unwrap().instance.address;
             set_reg(GR_ENGINE_STATUS, SAVING | hung);
             if !freed_after_deactivate {
                 node.classes.channels.channel_free(&mut pool, 1, 0x101);
@@ -18965,30 +18289,13 @@ mod tests {
             // The GPU comes back at the same address.
             set_reg(GR_ENGINE_STATUS, 0);
             assert_eq!(
-                crate::rmapi_node::prepare_runtime_start(
-                    Some(&mut node),
-                    &mut NoOs,
-                    &mut pool,
-                    TSG_GPU,
-                    mock.pci(),
-                    1
-                ),
+                crate::rmapi_node::prepare_runtime_start(Some(&mut node), &mut NoOs, &mut pool, TSG_GPU, mock.pci(), 1),
                 Ok(false)
             );
             activate_gv100(&mut pool, &mock, &node.classes.channels);
             let _ = open_tsg(&mut node.classes.channels, &mut pool, 0x200, 1);
-            assert_eq!(
-                node.classes
-                    .channels
-                    .channel(1, 0x201)
-                    .unwrap()
-                    .instance
-                    .address,
-                old
-            );
-            node.classes
-                .channels
-                .recover_retired_channels(&mut pool, TSG_GPU);
+            assert_eq!(node.classes.channels.channel(1, 0x201).unwrap().instance.address, old);
+            node.classes.channels.recover_retired_channels(&mut pool, TSG_GPU);
             assert!(
                 !pool.engines[0].free_blocks.as_slice().contains(&old),
                 "the new runtime's channel lost its instance block"
@@ -19028,20 +18335,14 @@ mod tests {
             });
             let preempt = writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
             let (before, after) = writes.split_at(preempt);
-            assert!(
-                before.contains(&(stopped, 0x800)) && before.contains(&(sibling, 0x800)),
-                "{writes:x?}"
-            );
+            assert!(before.contains(&(stopped, 0x800)) && before.contains(&(sibling, 0x800)), "{writes:x?}");
             assert!(after.contains(&(sibling, 0x400)), "{writes:x?}");
             assert!(!after.contains(&(stopped, 0x400)), "{writes:x?}");
         }
         pool.clear_and_free();
     }
 
-    fn pascal_engine_with_mmu_fault(
-        mock: &MockPraminGuard,
-        overrides: &[(u64, u32)],
-    ) -> LiveEngine {
+    fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
         MOCK_PRAMIN.with(|m| {
             let mut b = m.borrow_mut();
             let p = b.as_mut().unwrap();
@@ -19081,8 +18382,7 @@ mod tests {
             [0x15, 0x0a],
         ];
         let mock = MockPraminGuard::install();
-        let mut eng =
-            pascal_engine_with_mmu_fault(&mock, &[(0x40_9604, 0x1008_0006), (0x12_006c, 0x10)]);
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x40_9604, 0x1008_0006), (0x12_006c, 0x10)]);
         for (gpc, [pes0, pes1]) in P100.into_iter().enumerate() {
             let base = 0x50_0000 + 0x8000 * gpc as u64;
             set_reg(base + 0x2608, (pes0 | pes1).count_ones());
@@ -19118,11 +18418,7 @@ mod tests {
             assert_eq!(eng.engine_runlist(0, engine), None, "engine {engine:#x}");
         }
         for (engine, runlist) in OTHER {
-            assert_eq!(
-                eng.engine_runlist(0, engine),
-                Some(runlist),
-                "engine {engine:#x}"
-            );
+            assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "engine {engine:#x}");
         }
 
         for mode in [
@@ -19135,11 +18431,7 @@ mod tests {
         ] {
             eng.arch_mode = mode;
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
-                assert_eq!(
-                    eng.engine_runlist(0, engine),
-                    Some(runlist),
-                    "{mode:?} {engine:#x}"
-                );
+                assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
         }
     }
@@ -19150,11 +18442,10 @@ mod tests {
     fn gp100_refuses_copy_engines_without_a_pce() {
         // Nonzero PTOP words of a GP100, as in `pascal_copy_runlists_match_next_p100_and_p104`.
         const PTOP: [u32; 36] = [
-            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e,
-            0x8000004f, 0x41040b5, 0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043,
-            0x84015, 0x8c679c3e, 0x80000037, 0x87095, 0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e,
-            0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5, 0xa525ae3e, 0x8000004f,
-            0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
+            0x8006183e, 0x80000003, 0x400005, 0x98c28c3e, 0x8000004f, 0x1040ad, 0x9ce30e3e, 0x8000004f, 0x41040b5,
+            0xac03aa3e, 0x8000004f, 0x81040dd, 0x84289e3e, 0x80000043, 0x84015, 0x8c679c3e, 0x80000037, 0x87095,
+            0x8848243e, 0x8000003b, 0x1c80cd, 0x9080a63e, 0x8000003b, 0x41cc08d, 0xa1052c3e, 0x8000004f, 0xc1040e5,
+            0xa525ae3e, 0x8000004f, 0x101040ed, 0xa941303e, 0x8000004f, 0x141040f5, 0x94a2083e, 0x8000003b, 0x81d00a5,
         ];
         let mock = MockPraminGuard::install();
         let mut runlists = |chip: ChipId, pci_id: u32| {
@@ -19164,9 +18455,7 @@ mod tests {
                 set_reg(0x2_2700 + 4 * index as u64, word);
             }
             set_reg(0x8_8000, pci_id);
-            let found: Vec<_> = (9..=17)
-                .map(|engine| eng.engine_runlist(0, engine))
-                .collect();
+            let found: Vec<_> = (9..=17).map(|engine| eng.engine_runlist(0, engine)).collect();
             let found: [Option<u32>; 9] = found.try_into().unwrap();
             // An id that did not read is asked for again.
             set_reg(0x8_8000, 0x15f8_10de);
@@ -19174,38 +18463,14 @@ mod tests {
             eng.clear_and_free();
             (found, again)
         };
-        let three = [
-            Some(6),
-            Some(7),
-            Some(0),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ];
-        let six = [
-            Some(6),
-            Some(7),
-            Some(0),
-            Some(8),
-            Some(9),
-            Some(10),
-            None,
-            None,
-            None,
-        ];
+        let three = [Some(6), Some(7), Some(0), None, None, None, None, None, None];
+        let six = [Some(6), Some(7), Some(0), Some(8), Some(9), Some(10), None, None, None];
         assert_eq!(runlists(ChipId::Gp100, 0x15f8_10de), (three, Some(6)));
         // The other GP100 boards keep their table; nobody has shown which engines they lack.
         assert_eq!(runlists(ChipId::Gp100, 0x15f9_10de), (six, Some(6)));
         assert_eq!(runlists(ChipId::Gp102, 0x15f8_10de), (six, Some(6)));
         for bad in [u32::MAX, 0xbadf_1100] {
-            assert_eq!(
-                runlists(ChipId::Gp100, bad),
-                ([None; 9], Some(6)),
-                "{bad:#x}"
-            );
+            assert_eq!(runlists(ChipId::Gp100, bad), ([None; 9], Some(6)), "{bad:#x}");
         }
     }
 
@@ -19218,18 +18483,9 @@ mod tests {
         let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2100, 0), (0x259c, 0)]);
         let base = 0x10_0000u64;
         mock.with(|p| p.write64(base + 8, 0xaaaa_aaaa_bbbb_bbbb));
-        assert_eq!(
-            eng.video_notify_write(0x100, base, 8, &0x1234_5678u32.to_le_bytes()),
-            status::OK
-        );
-        assert_eq!(
-            eng.video_notify_write(0x100, base, 12, &0x0007u16.to_le_bytes()),
-            status::OK
-        );
-        assert_eq!(
-            eng.video_notify_write(0x100, base, 14, &0xffffu16.to_le_bytes()),
-            status::OK
-        );
+        assert_eq!(eng.video_notify_write(0x100, base, 8, &0x1234_5678u32.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 12, &0x0007u16.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 14, &0xffffu16.to_le_bytes()), status::OK);
         assert_eq!(mock.with(|p| p.read64(base + 8)), 0xffff_0007_1234_5678);
         // An empty write touches nothing, also at an unaligned offset; an address that would
         // wrap is refused.
@@ -19254,14 +18510,7 @@ mod tests {
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
         MOCK_PRAMIN.with(|m| {
-            m.borrow()
-                .as_ref()
-                .unwrap()
-                .reg_writes
-                .iter()
-                .filter(|w| w.0 == reg)
-                .map(|w| w.1)
-                .collect()
+            m.borrow().as_ref().unwrap().reg_writes.iter().filter(|w| w.0 == reg).map(|w| w.1).collect()
         })
     }
 
@@ -19275,13 +18524,7 @@ mod tests {
         eng.service_interrupts();
         assert_eq!(
             SCHEDULED_RC.with(|v| v.borrow().clone()),
-            vec![(
-                0x1234_5000,
-                nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                0,
-                0xdead_0000,
-                0x80
-            )]
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0xdead_0000, 0x80)]
         );
         assert!(mock_writes_to(0x259c).contains(&(1 << 3)));
         eng.clear_and_free();
@@ -19309,19 +18552,10 @@ mod tests {
         use nv_rs_core::rmapi::channel::Engine;
         const OLD: u64 = 0x1234_5000;
         const OTHER: u64 = 0x2234_5000;
-        for arch in [
-            EngineArchMode::Pascal(ChipId::Gp102),
-            EngineArchMode::Maxwell(ChipId::Gm107),
-        ] {
+        for arch in [EngineArchMode::Pascal(ChipId::Gp102), EngineArchMode::Maxwell(ChipId::Gm107)] {
             let mock = MockPraminGuard::install();
             SCHEDULED_RC.with(|v| v.borrow_mut().clear());
-            let regs = [
-                (0x259c, 1 << 3 | 1 << 7),
-                (0x2870, 0x2_2345),
-                (0x2874, 0x1000),
-                (0x2878, 0),
-                (0x287c, 0),
-            ];
+            let regs = [(0x259c, 1 << 3 | 1 << 7), (0x2870, 0x2_2345), (0x2874, 0x1000), (0x2878, 0), (0x287c, 0)];
             let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
             eng.arch_mode = arch;
             RC_RING_FULL.with(|f| f.set(true));
@@ -19329,18 +18563,9 @@ mod tests {
             RC_RING_FULL.with(|f| f.set(false));
             assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "{arch:?}");
             let before = mock_writes_to(0x259c).len();
-            eng.instance_free(
-                0x100,
-                0,
-                Instance {
-                    address: OLD,
-                    aperture: Aperture::Video,
-                },
-            );
+            eng.instance_free(0x100, 0, Instance { address: OLD, aperture: Aperture::Video });
             // The hardware clears the units that were written.
-            let cleared = mock_writes_to(0x259c)[before..]
-                .iter()
-                .fold(0, |all, w| all | w);
+            let cleared = mock_writes_to(0x259c)[before..].iter().fold(0, |all, w| all | w);
             mock.with(|m| *m.plain_regs.get_mut(&0x259c).unwrap() &= !cleared);
             // The block can have a new owner now. The worker polls again.
             eng.service_interrupts();
@@ -19360,13 +18585,7 @@ mod tests {
         eng.service_interrupts();
         assert_eq!(
             SCHEDULED_RC.with(|v| v.borrow().clone()),
-            vec![(
-                0x1234_5000,
-                nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                1,
-                0xbad0_0000,
-                0x80
-            )]
+            vec![(0x1234_5000, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 1, 0xbad0_0000, 0x80)]
         );
         eng.clear_and_free();
     }
@@ -19395,12 +18614,7 @@ mod tests {
             for ring_full in [false, true] {
                 let mock = MockPraminGuard::install();
                 RC_RING_FULL.with(|f| f.set(ring_full));
-                let record = [
-                    (0x2870, 0x0007_cbe1),
-                    (0x2874, 0),
-                    (0x2878, 2),
-                    (0x287c, 0x640),
-                ];
+                let record = [(0x2870, 0x0007_cbe1), (0x2874, 0), (0x2878, 2), (0x287c, 0x640)];
                 let mut eng = pascal_engine_with_mmu_fault(&mock, &record);
                 eng.arch_mode = EngineArchMode::Maxwell(chip);
                 MOCK_PRAMIN.with(|m| {
@@ -19420,10 +18634,7 @@ mod tests {
                     assert_eq!(queued, [(0x7cbe_1000, xid, 2, 0, 0x640)], "{chip:?}");
                     assert_eq!(mock_writes_to(0x259c), [1 << 7], "{chip:?}");
                 }
-                assert!(
-                    mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0),
-                    "{chip:?}"
-                );
+                assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0), "{chip:?}");
                 eng.clear_and_free();
             }
         }
@@ -19446,12 +18657,7 @@ mod tests {
         let unit0 = 0x1000_0000 | (unit0_inst >> 12) as u32;
         let mut eng = pascal_engine_with_mmu_fault(
             &mock,
-            &[
-                (0x259c, 0),
-                (0x2800, unit0),
-                (0x2804, 0x4000),
-                (0x280c, 0x10100),
-            ],
+            &[(0x259c, 0), (0x2800, unit0), (0x2804, 0x4000), (0x280c, 0x10100)],
         );
         eng.arch_mode = arch;
         MOCK_PRAMIN.with(|m| {
@@ -19466,10 +18672,8 @@ mod tests {
         writes
     }
 
-    const RC_ISOLATE_ARCHS: [EngineArchMode; 2] = [
-        EngineArchMode::Pascal(ChipId::Gp100),
-        EngineArchMode::Maxwell(ChipId::Gm107),
-    ];
+    const RC_ISOLATE_ARCHS: [EngineArchMode; 2] =
+        [EngineArchMode::Pascal(ChipId::Gp100), EngineArchMode::Maxwell(ChipId::Gm107)];
 
     /// The isolate step clears only the unit its trigger raised (fault id 0): not a unit the RC
     /// ring had no room for, and not a real fault that arrived after the snapshot.
@@ -19478,10 +18682,7 @@ mod tests {
         // Unit 3 pending and the ring full; the trigger raises unit 0; unit 5 faults meanwhile.
         let reads = [1 << 3, (1 << 3) | (1 << 5) | 1];
         for arch in RC_ISOLATE_ARCHS {
-            assert_eq!(
-                trigger_engine_mmu_fault_writes(arch, &reads, true, RECOVERING_INST),
-                [1]
-            );
+            assert_eq!(trigger_engine_mmu_fault_writes(arch, &reads, true, RECOVERING_INST), [1]);
             assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         }
     }
@@ -19492,9 +18693,7 @@ mod tests {
     fn rc_isolate_step_clears_nothing_after_a_failed_bitmap_read() {
         let reads = [0xbadf_5040, (1 << 3) | 1];
         for arch in RC_ISOLATE_ARCHS {
-            assert!(
-                trigger_engine_mmu_fault_writes(arch, &reads, false, RECOVERING_INST).is_empty()
-            );
+            assert!(trigger_engine_mmu_fault_writes(arch, &reads, false, RECOVERING_INST).is_empty());
             assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         }
     }
@@ -19509,13 +18708,7 @@ mod tests {
             trigger_engine_mmu_fault_writes(arch, &[0, 1, 1], false, other);
             assert_eq!(
                 SCHEDULED_RC.with(|v| v.borrow().clone()),
-                vec![(
-                    other,
-                    nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
-                    0,
-                    0x4000,
-                    0x10100
-                )]
+                vec![(other, nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT, 0, 0x4000, 0x10100)]
             );
         }
     }
@@ -19523,8 +18716,7 @@ mod tests {
     #[test]
     fn clamped_pascal_default_root_allocates_down_to_vram_floor() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) =
-            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 128 * 1024 * 1024);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 128 * 1024 * 1024);
         assert_eq!(floor, 112 * 1024 * 1024);
         assert_eq!(cursor, 124 * 1024 * 1024);
 
@@ -19593,13 +18785,8 @@ mod tests {
         let flushes = mock.with(|m| (m.bus_flushes, m.tlb_flushes));
         let cursor = eng.vram_cursor;
         let owned_4k = eng.owned_pt_4k.as_slice().to_vec();
-        let pool_caps = |eng: &LiveEngine| {
-            (
-                eng.free_pt_4k.cap(),
-                eng.free_pt_8k.cap(),
-                eng.owned_pt_4k.cap(),
-            )
-        };
+        let pool_caps =
+            |eng: &LiveEngine| (eng.free_pt_4k.cap(), eng.free_pt_8k.cap(), eng.owned_pt_4k.cap());
         let pool_capacities = pool_caps(&eng);
         let detach_cap = eng.unresolved_pt_detaches.cap();
         let prepared = eng.prepared_map_links.as_slice().to_vec();
@@ -19868,17 +19055,14 @@ mod tests {
         let mock = MockPraminGuard::install();
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
         let mut eng = LiveEngine::new();
-        eng.active = true;
-        eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm204);
-        eng.vram_floor = 0x1000_0000;
+        eng.active      = true;
+        eng.pci         = mock.pci();
+        eng.arch_mode   = EngineArchMode::Maxwell(ChipId::Gm204);
+        eng.vram_floor  = 0x1000_0000;
         eng.vram_cursor = 0x1200_0000;
         let (pde3, pde0) = eng.uvm_create_vas().unwrap();
         let va = (1 << 26) - 0x1000;
-        assert_eq!(
-            eng.uvm_map_range(pde3, pde0, va, 0x8000, 0x3000, false),
-            Some(Ok(()))
-        );
+        assert_eq!(eng.uvm_map_range(pde3, pde0, va, 0x8000, 0x3000, false), Some(Ok(())));
         let (last, first, adjacent) = mock.with(|m| {
             let last = mmu_v1::decode_pde_multi(m.read64(pde3)).addr_small + 0x3fff * 8;
             let first = mmu_v1::decode_pde_multi(m.read64(pde3 + 8)).addr_small;
@@ -19890,20 +19074,14 @@ mod tests {
             m.tlb_commands.clear();
             (last, first, adjacent)
         });
-        assert_eq!(
-            eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3), status::INVALID_STATE);
         mock.with(|m| {
             assert_eq!(m.read64(last), 0);
             assert_ne!(m.read64(first), 0);
             assert!(m.tlb_commands.is_empty());
             m.fail_write_phys = None;
         });
-        assert_eq!(
-            eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3),
-            status::OK
-        );
+        assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x2000, pde3), status::OK);
         mock.with(|m| {
             assert_eq!((m.read64(last), m.read64(first)), (0, 0));
             assert_eq!(m.read64(first + 8), adjacent);
@@ -19961,24 +19139,18 @@ mod tests {
     fn uvm_v2_maps_and_unmaps_only_inside_the_installed_pde0_window() {
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
-        eng.active = true;
-        eng.pci = mock.pci();
-        eng.arch_mode = EngineArchMode::VoltaGv100;
-        eng.vram_floor = 0x1000_0000;
+        eng.active      = true;
+        eng.pci         = mock.pci();
+        eng.arch_mode   = EngineArchMode::VoltaGv100;
+        eng.vram_floor  = 0x1000_0000;
         eng.vram_cursor = 0x1200_0000;
 
         let (pde3, pde0) = eng.uvm_create_vas().unwrap();
         let base = 0x1_0000_0000;
         let end = 0x1_2000_0000;
         let last = end - 0x1000;
-        assert_eq!(
-            eng.uvm_map_range(pde3, pde0, base, 0x8000, 0x1000, false),
-            Some(Ok(()))
-        );
-        assert_eq!(
-            eng.uvm_map_range(pde3, pde0, last, 0x9000, 0x1000, false),
-            Some(Ok(()))
-        );
+        assert_eq!(eng.uvm_map_range(pde3, pde0, base, 0x8000, 0x1000, false), Some(Ok(())));
+        assert_eq!(eng.uvm_map_range(pde3, pde0, last, 0x9000, 0x1000, false), Some(Ok(())));
         let (first_pte, last_pte, before, flushes) = mock.with(|m| {
             let first_pte = (m.read64(pde0 + 8) >> 8) << 12;
             let last_pte = ((m.read64(pde0 + 255 * 16 + 8) >> 8) << 12) + 511 * 8;
@@ -19999,14 +19171,8 @@ mod tests {
             (base, u64::MAX),
             (u64::MAX & !0xfff, 0x1000),
         ] {
-            assert_eq!(
-                eng.uvm_map_range(pde3, pde0, va, 0xa000, bytes, false),
-                None
-            );
-            assert_eq!(
-                eng.uvm_unmap_range(pde3, pde0, va, bytes, 0),
-                status::INVALID_ARGUMENT
-            );
+            assert_eq!(eng.uvm_map_range(pde3, pde0, va, 0xa000, bytes, false), None);
+            assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, bytes, 0), status::INVALID_ARGUMENT);
         }
         assert_eq!(eng.uvm_map_pages(pde3, pde0, end, &[0xa000]), None);
         assert_eq!(eng.uvm_map_pages(pde3, pde0, last, &[0xa000, 0xb000]), None);
@@ -20020,10 +19186,7 @@ mod tests {
         assert_eq!(eng.uvm_map_pages(pde3, pde0, last, &[0xa000]), Some(Ok(())));
         assert_eq!(mock.with(|m| m.read64(last_pte)), 0xa0d);
         assert_eq!(eng.uvm_unmap_range(pde3, pde0, last, 0x1000, 0), status::OK);
-        assert_eq!(
-            mock.with(|m| (m.read64(first_pte), m.read64(last_pte))),
-            (0x80d, 0)
-        );
+        assert_eq!(mock.with(|m| (m.read64(first_pte), m.read64(last_pte))), (0x80d, 0));
     }
 
     #[test]
@@ -20940,7 +20103,16 @@ mod tests {
             m.fail_read_remaining = 1;
         });
         assert_eq!(
-            eng.map_vram_in_pdb_full(pde3, 0x6000_0000, 0x90_0000, 0x1000, 0, false, false, false,),
+            eng.map_vram_in_pdb_full(
+                pde3,
+                0x6000_0000,
+                0x90_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false,
+            ),
             status::OK
         );
         let live_pte_d = mock.with(|m| m.read64(pte4k_d));
@@ -21521,16 +20693,18 @@ mod tests {
         assert!(!eng.free_pt_4k.as_slice().contains(&predicted_pte4k_a));
         assert!(eng.free_pt_8k.is_empty());
         assert_eq!(eng.unresolved_pt_detaches.len(), 2);
-        assert!(eng
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.child_phys == predicted_pte4k_a));
-        assert!(eng
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.child_phys == predicted_pde0_1));
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_a)
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pde0_1)
+        );
 
         // An unrelated map in the same PDB must also retain `[pte4k_a, pde0_1]`.
         assert_eq!(
@@ -21639,19 +20813,10 @@ mod tests {
 
         mock.with(|m| m.fail_tlb_flush = true);
         assert!(!pool.deactivate_gpu(7));
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1),
-            Err(-16)
-        );
-        assert_eq!(
-            pool.engines[0].unresolved_pt_detaches.as_slice()[0].child_generation,
-            generation
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
+        assert_eq!(pool.engines[0].unresolved_pt_detaches.as_slice()[0].child_generation, generation);
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1),
-            Ok(true)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1), Ok(true));
         assert!(pool.engines[0].unresolved_pt_detaches.is_empty());
         assert_eq!(pool.engines[0].owned_pt_4k.cap(), 0);
     }
@@ -21671,14 +20836,8 @@ mod tests {
         eng.vram_cursor = cursor;
         let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let va = 0x2000_0000;
-        assert_eq!(
-            eng.map_space_vram_with_flags(0, pdb, va, 0x40_0000, 0x1000, 0, false, false, false),
-            status::OK
-        );
-        let (_, leaf) = eng
-            .walk_v2_pte4k_with_slot_checked(pdb, va)
-            .unwrap()
-            .unwrap();
+        assert_eq!(eng.map_space_vram_with_flags(0, pdb, va, 0x40_0000, 0x1000, 0, false, false, false), status::OK);
+        let (_, leaf) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
         let stale_pte = leaf + 8;
         let existing_pte = mock.with(|m| {
             m.fail_tlb_remaining = 1;
@@ -21686,20 +20845,7 @@ mod tests {
             m.skip_fail_write_hits = 2;
             m.read64(leaf)
         });
-        assert_eq!(
-            eng.map_space_vram_with_flags(
-                0,
-                pdb,
-                va + 0x1000,
-                0x50_0000,
-                0x1000,
-                0,
-                false,
-                false,
-                false
-            ),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.map_space_vram_with_flags(0, pdb, va + 0x1000, 0x50_0000, 0x1000, 0, false, false, false), status::INVALID_STATE);
         assert_ne!(mock.with(|m| m.read64(stale_pte)), 0);
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(!eng.pending_unmap_invalidation);
@@ -21707,10 +20853,7 @@ mod tests {
         let (lifetime, _) = pool.uvm_engine(7).unwrap();
 
         assert!(!pool.deactivate_gpu(7));
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
         assert_ne!(mock.with(|m| m.read64(stale_pte)), 0);
         assert!(!pool.uvm_lifetime_retired(lifetime));
 
@@ -21718,18 +20861,12 @@ mod tests {
             m.fail_write_phys = None;
             m.fail_tlb_flush = true;
         });
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1), Err(-16));
         assert_eq!(mock.with(|m| m.read64(stale_pte)), 0);
         assert!(!pool.uvm_lifetime_retired(lifetime));
 
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1),
-            Ok(true)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, mock.pci(), 1), Ok(true));
         assert!(pool.uvm_lifetime_retired(lifetime));
         assert_eq!(mock.with(|m| m.read64(leaf)), existing_pte);
     }
@@ -21752,19 +20889,13 @@ mod tests {
         original.with(|m| m.fail_write_phys = Some(pde1_slot));
         assert!(!pool.deactivate_gpu(7));
         original.with(|m| m.removed = true);
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, original.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, original.pci(), 1), Err(-16));
 
         let released_token = original.pci();
         drop(original);
         let replacement = MockPraminGuard::install();
         assert_eq!(replacement.pci(), released_token);
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, 7, replacement.pci(), 2),
-            Err(-16)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, 7, replacement.pci(), 2), Err(-16));
         assert_eq!(replacement.with(|m| m.read64(pde1_slot)), 0);
         assert!(replacement.with(|m| m.tlb_commands.is_empty()));
         pool.clear_and_free();
@@ -21808,18 +20939,11 @@ mod tests {
         drop(original);
         let replacement = MockPraminGuard::install();
         assert_eq!(replacement.pci(), old_pci);
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2),
-            Err(-16)
-        );
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Err(-16));
         assert!(pool.retire_removed_pci(gpu_id, |pci| pci == old_pci));
         assert!(pool.uvm_lifetime_retired(lifetime));
-        assert_eq!(
-            crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2),
-            Ok(false)
-        );
-        assert!(replacement
-            .with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
+        assert_eq!(crate::rmapi_node::check_runtime_recovery(&mut pool, gpu_id, replacement.pci(), 2), Ok(false));
+        assert!(replacement.with(|m| m.tlb_commands.is_empty() && m.bar1_block == 0 && m.bus_flushes == 0));
         let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp100);
         assert_eq!(
             pool.activate_legacy(
@@ -21851,37 +20975,21 @@ mod tests {
             let pdb_a = engine.alloc_vram(0x1000, 0x1000).unwrap();
             let pdb_b = engine.alloc_vram(0x1000, 0x1000).unwrap();
             let va = 0x2000_0000;
-            assert_eq!(
-                engine.map_vram_in_pdb(pdb_a, va, 0x40_0000, 0x3000, 0),
-                status::OK
-            );
-            assert_eq!(
-                engine.map_vram_in_pdb(pdb_b, va, 0x50_0000, 0x1000, 0),
-                status::OK
-            );
-            let (_, pte_a) = engine
-                .walk_v2_pte4k_with_slot_checked(pdb_a, va)
-                .unwrap()
-                .unwrap();
-            let (slot_b, leaf_b) = engine
-                .walk_v2_pte4k_with_slot_checked(pdb_b, va)
-                .unwrap()
-                .unwrap();
+            assert_eq!(engine.map_vram_in_pdb(pdb_a, va, 0x40_0000, 0x3000, 0), status::OK);
+            assert_eq!(engine.map_vram_in_pdb(pdb_b, va, 0x50_0000, 0x1000, 0), status::OK);
+            let (_, pte_a) = engine.walk_v2_pte4k_with_slot_checked(pdb_a, va).unwrap().unwrap();
+            let (slot_b, leaf_b) = engine.walk_v2_pte4k_with_slot_checked(pdb_b, va).unwrap().unwrap();
             assert_eq!(engine.pramin_write64_checked(leaf_b, 0), Ok(()));
             for offset in [0, 8] {
-                assert!(engine
-                    .failed_pte_restores
-                    .push(FailedPteRestore {
-                        pdb: pdb_a,
-                        pde0: 0,
-                        va: va + offset / 8 * 0x1000,
-                        pte_addr: pte_a + offset,
-                        state: PteRecoveryState::MapRollback,
-                    })
-                    .is_some());
+                assert!(engine.failed_pte_restores.push(FailedPteRestore {
+                    pdb: pdb_a,
+                    pde0: 0,
+                    va: va + offset / 8 * 0x1000,
+                    pte_addr: pte_a + offset,
+                    state: PteRecoveryState::MapRollback,
+                }).is_some());
             }
-            engine
-                .record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
+            engine.record_unresolved_pt_detach(pdb_b, 0, slot_b, leaf_b, 0x1000, false, true, false);
             engine.pt_quiescence_unconfirmed = true;
             mock.with(|m| {
                 m.tlb_commands.clear();
@@ -21941,12 +21049,7 @@ mod tests {
             // or 4 contiguous pages starting at va_base + 510 * 0x1000.
             let span_va = va_base + 510 * 0x1000;
             assert_eq!(
-                eng.uvm_map_pages(
-                    pde3,
-                    pde0,
-                    span_va,
-                    &[0x20_0000, 0x21_0000, 0x22_0000, 0x23_0000]
-                ),
+                eng.uvm_map_pages(pde3, pde0, span_va, &[0x20_0000, 0x21_0000, 0x22_0000, 0x23_0000]),
                 Some(Ok(()))
             );
             let pte_addrs: Vec<u64> = (0..4)
@@ -21963,23 +21066,11 @@ mod tests {
 
         {
             let eng = &mut pool.engines[0];
-            let before = pte_addrs
-                .iter()
-                .map(|&pte| mock.with(|m| m.read64(pte)))
-                .collect::<Vec<_>>();
+            let before = pte_addrs.iter().map(|&pte| mock.with(|m| m.read64(pte))).collect::<Vec<_>>();
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
-            assert_eq!(
-                eng.uvm_unmap_range(pde3, pde0, va_base, 4 * 0x1000, 0),
-                status::NO_MEMORY
-            );
+            assert_eq!(eng.uvm_unmap_range(pde3, pde0, va_base, 4 * 0x1000, 0), status::NO_MEMORY);
             assert!(eng.failed_pte_restores.is_empty());
-            assert_eq!(
-                pte_addrs
-                    .iter()
-                    .map(|&pte| mock.with(|m| m.read64(pte)))
-                    .collect::<Vec<_>>(),
-                before
-            );
+            assert_eq!(pte_addrs.iter().map(|&pte| mock.with(|m| m.read64(pte))).collect::<Vec<_>>(), before);
         }
 
         mock.with(|m| {
@@ -21999,25 +21090,14 @@ mod tests {
             assert_ne!(mock.with(|m| m.read64(pte_addrs[3])), 0);
             assert_eq!(eng.failed_pte_restores.len(), 3);
             assert_eq!(
-                eng.failed_pte_restores
-                    .as_slice()
-                    .iter()
-                    .map(|r| (r.va, r.pte_addr))
-                    .collect::<Vec<_>>(),
-                [
-                    (va_base + 0x1000, pte_addrs[1]),
-                    (va_base + 0x2000, 0),
-                    (va_base + 0x3000, 0)
-                ]
+                eng.failed_pte_restores.as_slice().iter().map(|r| (r.va, r.pte_addr)).collect::<Vec<_>>(),
+                [(va_base + 0x1000, pte_addrs[1]), (va_base + 0x2000, 0), (va_base + 0x3000, 0)]
             );
 
             // A subsequent confirmed full invalidation clears `pending_unmap_invalidation`,
             // yet `failed_pte_restores` keeps all 3 uncleared entries so `pt_clean` stays false
             // and `uvm_lifetime` stays pinned on `deactivate()`.
-            assert_eq!(
-                eng.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly),
-                0
-            );
+            assert_eq!(eng.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly), 0);
             assert!(!eng.pending_unmap_invalidation);
             assert_eq!(eng.failed_pte_restores.len(), 3);
             assert!(!eng.pt_quiescence_unconfirmed());
@@ -22143,8 +21223,7 @@ mod tests {
         let pool_eng = pool.by_gpu_mut(7).unwrap();
         let pool_pde3 = pool_eng.alloc_vram(0x1000, 0x1000).unwrap();
         assert_eq!(
-            pool_eng
-                .map_vram_in_pdb_full(pool_pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
+            pool_eng.map_vram_in_pdb_full(pool_pde3, 0x0, 0x40_0000, 0x1000, 0, false, false, false),
             status::OK
         );
         assert_eq!(
@@ -22279,21 +21358,24 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(slot_a)), expected_slot_a);
         assert_eq!(mock.with(|m| m.read64(pte_a_addr)), live_pte_a);
         assert_eq!(eng.unresolved_pt_detaches.len(), 2);
-        assert!(eng
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.child_phys == predicted_pte4k_a));
-        assert!(eng
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.child_phys == predicted_pde0_1));
-        assert!(!eng
-            .unresolved_pt_detaches
-            .as_slice()
-            .iter()
-            .any(|e| e.child_phys == predicted_pte4k_b));
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_a)
+        );
+        assert!(
+            eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pde0_1)
+        );
+        assert!(
+            !eng.unresolved_pt_detaches
+                .as_slice()
+                .iter()
+                .any(|e| e.child_phys == predicted_pte4k_b)
+        );
         eng.clear_and_free();
     }
 
@@ -22526,16 +21608,7 @@ mod tests {
             m.fail_tlb_flush = true;
         });
         assert_eq!(
-            eng2.map_vram_in_pdb_full(
-                pde3_2,
-                0x201f_f000,
-                0x90_0000,
-                0x2000,
-                0,
-                false,
-                false,
-                true
-            ),
+            eng2.map_vram_in_pdb_full(pde3_2, 0x201f_f000, 0x90_0000, 0x2000, 0, false, false, true),
             status::INVALID_STATE
         );
         mock.with(|m| {
@@ -22550,16 +21623,7 @@ mod tests {
         assert!(eng2.unresolved_pt_detaches.as_slice()[0].sparse_adopted);
         // Map a live non-sparse PTE into slot 1 of the same `sparse_adopted` leaf.
         assert_eq!(
-            eng2.map_vram_in_pdb_full(
-                pde3_2,
-                0x2020_1000,
-                0xa0_0000,
-                0x1000,
-                0,
-                false,
-                false,
-                false
-            ),
+            eng2.map_vram_in_pdb_full(pde3_2, 0x2020_1000, 0xa0_0000, 0x1000, 0, false, false, false),
             status::OK
         );
         assert!(!eng2.deactivate());
@@ -22598,10 +21662,7 @@ mod tests {
         // `parent_cleared = false`, parent slot still pointing to `pte4k`.
         let flushes_before = mock.with(|m| m.bus_flushes);
         mock.with(|m| m.fail_bus_flush_after = Some(flushes_before + 3));
-        assert_eq!(
-            eng.unmap_in_pdb_checked(pde3, va, 0x1000, false),
-            status::OK
-        );
+        assert_eq!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
         mock.with(|m| m.fail_bus_flush_after = None);
 
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
@@ -22625,7 +21686,16 @@ mod tests {
 
         // A live PTE in the same leaf must STILL block reclamation during `deactivate()`.
         assert_eq!(
-            eng.map_vram_in_pdb_full(pde3, va + 0x1000, 0x50_0000, 0x1000, 0, false, false, false),
+            eng.map_vram_in_pdb_full(
+                pde3,
+                va + 0x1000,
+                0x50_0000,
+                0x1000,
+                0,
+                false,
+                false,
+                false
+            ),
             status::OK
         );
         eng.retry_unresolved_pt_detaches_for_pdb_impl(pde3, true, PdRetirement::AbandonedOnly);
@@ -22729,10 +21799,7 @@ mod tests {
             status::OK
         );
         mock.with(|m| m.fail_tlb_flush = true);
-        assert_ne!(
-            eng.unmap_in_pdb_checked(pde3, va, 0x1000, false),
-            status::OK
-        );
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va, 0x1000, false), status::OK);
         assert!(eng.unresolved_pt_detaches.is_empty());
         assert!(eng.pending_unmap_invalidation);
         assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
@@ -22789,51 +21856,29 @@ mod tests {
         let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let va = 0x20_0000 - 3 * 0x1000;
         let other_va = 0x40_0000;
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, va, 0x40_0000, 5 * 0x1000, 0),
-            status::OK
-        );
-        assert_eq!(
-            eng.map_vram_in_pdb(pdb, other_va, 0x60_0000, 0x1000, 0),
-            status::OK
-        );
+        assert_eq!(eng.map_vram_in_pdb(pdb, va, 0x40_0000, 5 * 0x1000, 0), status::OK);
+        assert_eq!(eng.map_vram_in_pdb(pdb, other_va, 0x60_0000, 0x1000, 0), status::OK);
         let first_pte = eng.walk_v2_pte4k_checked(pdb, va).unwrap().unwrap() + 509 * 8;
         let next_leaf = eng.walk_v2_pte4k_checked(pdb, 0x20_0000).unwrap().unwrap();
         let flushes = mock.with(|m| m.tlb_flushes);
         {
             let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
-            assert_eq!(
-                eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false),
-                status::NO_MEMORY
-            );
+            assert_eq!(eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false), status::NO_MEMORY);
             assert_eq!(mock.with(|m| m.tlb_flushes), flushes);
             assert_ne!(mock.with(|m| m.read64(first_pte)), 0);
         }
         mock.with(|m| m.fail_write_phys = Some(first_pte + 8));
-        assert_eq!(
-            eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.unmap_in_pdb_checked(pdb, va, 5 * 0x1000, false), status::INVALID_STATE);
         assert_eq!(mock.with(|m| m.tlb_flushes), flushes + 1);
         assert!(!eng.pending_unmap_invalidation);
         assert_eq!(mock.with(|m| m.read64(first_pte)), 0);
         assert_ne!(mock.with(|m| m.read64(first_pte + 8)), 0);
         let restores = eng.failed_pte_restores.as_slice().to_vec();
         assert_eq!(
-            restores
-                .iter()
-                .map(|r| (r.pdb, r.va, r.state))
-                .collect::<Vec<_>>(),
-            core::array::from_fn::<_, 4, _>(|i| (
-                pdb,
-                va + (i as u64 + 1) * 0x1000,
-                PteRecoveryState::UnmapClear
-            ))
+            restores.iter().map(|r| (r.pdb, r.va, r.state)).collect::<Vec<_>>(),
+            core::array::from_fn::<_, 4, _>(|i| (pdb, va + (i as u64 + 1) * 0x1000, PteRecoveryState::UnmapClear))
         );
-        assert_eq!(
-            eng.unmap_in_pdb_checked(pdb, other_va, 0x1000, false),
-            status::OK
-        );
+        assert_eq!(eng.unmap_in_pdb_checked(pdb, other_va, 0x1000, false), status::OK);
         assert_eq!(eng.failed_pte_restores.as_slice(), restores);
 
         mock.with(|m| m.fail_write_phys = None);
@@ -22871,10 +21916,7 @@ mod tests {
 
         // First unmap mutates PTEs and fails TLB invalidation -> records debt.
         mock.with(|m| m.fail_tlb_flush = true);
-        assert_ne!(
-            eng.unmap_in_pdb_checked(pde3, va1, 0x1000, false),
-            status::OK
-        );
+        assert_ne!(eng.unmap_in_pdb_checked(pde3, va1, 0x1000, false), status::OK);
         assert!(eng.pending_unmap_invalidation);
         assert_eq!(eng.pending_unmap_invalidation_pdb, pde3);
 
@@ -23054,43 +22096,21 @@ mod tests {
         let root: Invalidate = |eng| eng.flush_tlb_checked(0x1000).is_ok();
         let bar1: Invalidate = |eng| eng.invalidate_pascal_bar1(0x1000).is_ok();
         let gp100 = EngineArchMode::Pascal(ChipId::Gp100);
-        for (mode, invalidate) in [
-            (gp100, root),
-            (gp100, bar1),
-            (EngineArchMode::VoltaGv100, root),
-        ] {
+        for (mode, invalidate) in [(gp100, root), (gp100, bar1), (EngineArchMode::VoltaGv100, root)] {
             assert_eq!(run(mode, None, invalidate), (true, 2), "{mode:?}");
             assert_eq!(run(mode, Some(1), invalidate), (false, 1), "{mode:?}");
         }
-        for chip in [
-            ChipId::Gp102,
-            ChipId::Gp104,
-            ChipId::Gp106,
-            ChipId::Gp107,
-            ChipId::Gp108,
-        ] {
-            assert_eq!(
-                run(EngineArchMode::Pascal(chip), None, root),
-                (true, 1),
-                "{chip:?}"
-            );
-            assert_eq!(
-                run(EngineArchMode::Pascal(chip), None, bar1),
-                (true, 1),
-                "{chip:?}"
-            );
+        for chip in [ChipId::Gp102, ChipId::Gp104, ChipId::Gp106, ChipId::Gp107, ChipId::Gp108] {
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, root), (true, 1), "{chip:?}");
+            assert_eq!(run(EngineArchMode::Pascal(chip), None, bar1), (true, 1), "{chip:?}");
         }
-        assert_eq!(
-            run(EngineArchMode::Maxwell(ChipId::Gm107), None, root),
-            (true, 1)
-        );
+        assert_eq!(run(EngineArchMode::Maxwell(ChipId::Gm107), None, root), (true, 1));
     }
 
     #[test]
     fn pascal_flush_tlb_checked_requires_mmu_ctrl_bit15_set() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) =
-            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.gpu_id = 24;
@@ -23171,10 +22191,7 @@ mod tests {
             m.mmu_ctrl_val = 0x0001_0000;
             m.mmu_ctrl_post_trigger_val = Some(0x0000_8000);
         });
-        assert_eq!(
-            eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false),
-            status::OK
-        );
+        assert_eq!(eng2.unmap_in_pdb_checked(pde3_2, va, 0x1000, false), status::OK);
         assert!(!eng2.pending_unmap_invalidation);
         assert!(eng2.deactivate());
         assert!(!eng2.pt_quiescence_unconfirmed());
@@ -23283,7 +22300,9 @@ mod tests {
             status::OK
         );
         assert_eq!(
-            eng2.map_vram_in_pdb_full(pde3_2, va_sparse, 0x50_0000, 0x2000, 0, false, false, false),
+            eng2.map_vram_in_pdb_full(
+                pde3_2, va_sparse, 0x50_0000, 0x2000, 0, false, false, false
+            ),
             status::OK
         );
         let (slot_empty2, pte_empty2) = eng2
@@ -23408,8 +22427,7 @@ mod tests {
     #[test]
     fn pascal_flush_tlb_checked_rejects_pri_error_ack_word() {
         let mock = MockPraminGuard::install();
-        let (cursor, floor, _) =
-            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
+        let (cursor, floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 0x1_0000_0000);
         let mut eng = LiveEngine::new();
         eng.active = true;
         eng.gpu_id = 29;
@@ -23668,7 +22686,10 @@ mod tests {
         assert_eq!(eng2.unresolved_pt_detaches.len(), 1);
         assert_eq!(eng2.unresolved_pt_detaches.as_slice()[0].pde3, pdb_a2);
         assert!(!eng2.unresolved_pt_detaches.as_slice()[0].parent_cleared);
-        assert_eq!(mock.with(|m| m.read64(slot_a2)), ((pte_a2 >> 12) << 8) | 2);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_a2)),
+            ((pte_a2 >> 12) << 8) | 2
+        );
         assert_eq!(mock.with(|m| m.read64(slot_b2)), 0);
         eng2.clear_and_free();
 
@@ -23714,7 +22735,10 @@ mod tests {
         assert_eq!(eng3.unresolved_pt_detaches.len(), 1);
         assert_eq!(eng3.unresolved_pt_detaches.as_slice()[0].pde3, pdb_a3);
         assert!(!eng3.unresolved_pt_detaches.as_slice()[0].parent_cleared);
-        assert_eq!(mock.with(|m| m.read64(slot_a3)), ((pte_a3 >> 12) << 8) | 2);
+        assert_eq!(
+            mock.with(|m| m.read64(slot_a3)),
+            ((pte_a3 >> 12) << 8) | 2
+        );
         assert_eq!(mock.with(|m| m.read64(slot_b3)), 0);
         eng3.clear_and_free();
     }
@@ -23850,8 +22874,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_map_rollback_invalidation_persists_into_deactivate_and_keeps_restore_failure_distinct(
-    ) {
+    fn failed_map_rollback_invalidation_persists_into_deactivate_and_keeps_restore_failure_distinct() {
         let mock = MockPraminGuard::install();
         let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
         let va = 0x2000_0000u64;
@@ -23989,7 +23012,10 @@ mod tests {
         );
         // Unmap mutates PTEs but TLB invalidate fails -> sets `pending_unmap_invalidation`.
         mock.with(|m| m.fail_tlb_flush = true);
-        assert_ne!(eng.unmap_in_pdb_checked(pdb, va, 0x1000, false), status::OK);
+        assert_ne!(
+            eng.unmap_in_pdb_checked(pdb, va, 0x1000, false),
+            status::OK
+        );
         assert!(eng.pending_unmap_invalidation);
 
         // A failed map (TLB flush still failing) preserves the failure status and debt.
@@ -24042,7 +23068,10 @@ mod tests {
             .walk_v2_pte4k_with_slot_checked(pdb, va)
             .unwrap()
             .expect("prepared leaf present");
-        assert_eq!(eng.unmap_in_pdb_checked(pdb, va, 0x1000, true), status::OK);
+        assert_eq!(
+            eng.unmap_in_pdb_checked(pdb, va, 0x1000, true),
+            status::OK
+        );
         assert!(
             eng.prepared_map_links
                 .as_slice()
@@ -24137,17 +23166,8 @@ mod tests {
         let (old, pde0) = eng.uvm_create_vas().unwrap();
         let new = eng.alloc_vram(0x1000, 0x1000).unwrap();
         let va = 0x1_0000_0000;
-        let backing = UvmSysmemBacking {
-            cpu_ptr: 0,
-            gpu_id: 0,
-            pde3: old,
-            pde0,
-            lifetime: 0,
-        };
-        assert_eq!(
-            eng.uvm_map_range(old, pde0, va, 0x20_0000, 0x2000, false),
-            Some(Ok(()))
-        );
+        let backing = UvmSysmemBacking { cpu_ptr: 0, gpu_id: 0, pde3: old, pde0, lifetime: 0 };
+        assert_eq!(eng.uvm_map_range(old, pde0, va, 0x20_0000, 0x2000, false), Some(Ok(())));
 
         let table = eng.unmap_leaf_checked(old, pde0, va).unwrap().0;
         mock.with(|m| m.fail_write_phys = Some(table));
@@ -24167,23 +23187,11 @@ mod tests {
             eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[]),
             status::OK
         );
-        assert!(eng
-            .failed_pte_restores
-            .iter()
-            .all(|record| record.pdb == new));
+        assert!(eng.failed_pte_restores.iter().all(|record| record.pdb == new));
 
         assert!(eng.uvm_unmap_sysmem(backing, va, 0x2000, new));
-        assert_eq!(
-            mock.with(|m| (m.read64(table), m.read64(table + 8))),
-            (0, 0)
-        );
-        assert_eq!(
-            eng.failed_pte_restores.as_slice(),
-            &[FailedPteRestore {
-                pdb: new,
-                ..unrelated
-            }]
-        );
+        assert_eq!(mock.with(|m| (m.read64(table), m.read64(table + 8))), (0, 0));
+        assert_eq!(eng.failed_pte_restores.as_slice(), &[FailedPteRestore { pdb: new, ..unrelated }]);
     }
 
     #[test]
@@ -24224,10 +23232,7 @@ mod tests {
             })
             .is_some());
 
-        assert_eq!(
-            eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[]),
-            status::OK
-        );
+        assert_eq!(eng.uvm_set_page_directory(1, video_root(old), video_root(new), Some(old), old, &[]), status::OK);
         assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, new);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].pdb, new);
         assert_eq!(eng.unmap_in_pdb_checked(new, va, 0x1000, false), status::OK);
@@ -24312,14 +23317,7 @@ mod tests {
             m.fail_read_remaining = 1;
         });
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(new),
-                Some(old),
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(new)), orig_new_entry);
@@ -24335,14 +23333,7 @@ mod tests {
         //    rollback restores every modified entry and confirms invalidation, leaving no debt.
         mock.with(|m| m.fail_tlb_remaining = 1);
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(new),
-                Some(old),
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(inst0 + 0x200)), orig_pdb_val);
@@ -24363,14 +23354,7 @@ mod tests {
         eng.pramin_write64(alt, orig_alt_entry);
         mock.with(|m| m.fail_write_phys = Some(inst1 + 0x200));
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(new),
-                Some(old),
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, old);
@@ -24391,37 +23375,16 @@ mod tests {
         // Conflicting migration `old -> alt` AND wrong-aperture retry (`vidmem=false`) must both
         // be refused before any HW write.
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(alt),
-                Some(old),
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(alt), Some(old), old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(mock.with(|m| m.read64(alt)), orig_alt_entry);
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                system_root(new),
-                None,
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), system_root(new), None, old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(new),
-                None,
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), None, old, &[inst0, inst1]),
             status::INVALID_STATE
         );
         assert_eq!(eng.unresolved_pd_migrations.len(), 1);
@@ -24437,14 +23400,7 @@ mod tests {
         //    moves recovery records to `new`, clears `unresolved_pd_migrations`, allows reclaim
         //    on `new`, and deactivates cleanly.
         assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS_1,
-                video_root(old),
-                video_root(new),
-                Some(old),
-                old,
-                &[inst0, inst1]
-            ),
+            eng.uvm_set_page_directory(VAS_1, video_root(old), video_root(new), Some(old), old, &[inst0, inst1]),
             status::OK
         );
         assert!(eng.unresolved_pd_migrations.is_empty());
@@ -24476,14 +23432,7 @@ mod tests {
         let inst2 = eng2.alloc_vram(0x1000, 0x1000).unwrap();
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(
-                VAS_2,
-                video_root(old2),
-                video_root(new2),
-                Some(old2),
-                old2,
-                &[inst2]
-            ),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[inst2]),
             status::INVALID_STATE
         );
         assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
@@ -24513,14 +23462,7 @@ mod tests {
         eng2.pci = mock.pci();
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(
-                VAS_2,
-                video_root(old2),
-                video_root(new2),
-                Some(old2),
-                old2,
-                &[]
-            ),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[]),
             status::INVALID_STATE
         );
         assert_eq!(eng2.unresolved_pd_migrations.len(), 1);
@@ -24542,14 +23484,7 @@ mod tests {
         let pdb_unrelated = 0x2000_2000u64;
         mock.with(|m| m.fail_tlb_flush = true);
         assert_eq!(
-            eng2.uvm_set_page_directory(
-                VAS_2,
-                video_root(old2),
-                video_root(new2),
-                Some(old2),
-                old2,
-                &[inst2]
-            ),
+            eng2.uvm_set_page_directory(VAS_2, video_root(old2), video_root(new2), Some(old2), old2, &[inst2]),
             status::INVALID_STATE
         );
         eng2.record_pending_unmap_invalidation(pdb_a);
@@ -24576,10 +23511,7 @@ mod tests {
     }
 
     fn system_root(phys: u64) -> UvmPageDirectoryRoot {
-        UvmPageDirectoryRoot {
-            phys,
-            vidmem: false,
-        }
+        UvmPageDirectoryRoot { phys, vidmem: false }
     }
 
     #[test]
@@ -24645,10 +23577,7 @@ mod tests {
             assert_eq!(eng.deactivate(), retired);
 
             assert_eq!(mock.with(|m| m.fail_write_remaining), Some(0));
-            assert_eq!(
-                mock.with(|m| m.read64(new.phys)),
-                if retired { saved } else { installed }
-            );
+            assert_eq!(mock.with(|m| m.read64(new.phys)), if retired { saved } else { installed });
             assert_eq!(eng.unresolved_pd_migrations.is_empty(), retired);
             assert_eq!(eng.pt_quiescence_unconfirmed(), !retired);
             eng.clear_and_free();
@@ -24667,11 +23596,9 @@ mod tests {
             eng.vram_floor = floor;
             eng.vram_cursor = cursor;
             let copy_src = eng.alloc_vram(0x1000, 0x1000).unwrap();
-            let child = eng.alloc_vram_pt(0x1000).unwrap();
+            let child    = eng.alloc_vram_pt(0x1000).unwrap();
             assert!(eng.unresolved_pt_detaches.reserve_one());
-            eng.record_unresolved_pt_detach(
-                copy_src, 0, copy_src, child, 0x1000, true, true, false,
-            );
+            eng.record_unresolved_pt_detach(copy_src, 0, copy_src, child, 0x1000, true, true, false);
             assert!(eng.unresolved_pd_migrations.reserve_one());
             eng.record_unresolved_pd_migration(UnresolvedPdMigration {
                 va_space: 1,
@@ -24687,10 +23614,7 @@ mod tests {
             let retired = failed_flushes == 1;
             assert_eq!(eng.deactivate(), retired);
 
-            assert_eq!(
-                mock.with(|m| m.tlb_commands.len()),
-                if retired { 2 } else { 3 }
-            );
+            assert_eq!(mock.with(|m| m.tlb_commands.len()), if retired { 2 } else { 3 });
             assert_eq!(eng.unresolved_pd_migrations.is_empty(), retired);
             assert_eq!(eng.unresolved_pt_detaches.is_empty(), retired);
             assert_eq!(eng.pt_quiescence_unconfirmed(), !retired);
@@ -24728,14 +23652,7 @@ mod tests {
                 restore_new_pde3: Some(saved),
                 abandoned: false,
             });
-            assert!(eng
-                .external_pd_roots
-                .push(ExternalPdRoot {
-                    va_space: 1,
-                    root: old,
-                    abandoned: false
-                })
-                .is_some());
+            assert!(eng.external_pd_roots.push(ExternalPdRoot { va_space: 1, root: old, abandoned: false }).is_some());
             mock.with(|m| {
                 m.fail_write_phys = fail_restore.then_some(new.phys);
                 m.fail_tlb_remaining = if fail_restore { 0 } else { 3 };
@@ -24745,10 +23662,7 @@ mod tests {
 
             mock.with(|m| {
                 assert_eq!(m.tlb_commands.len(), if fail_restore { 1 } else { 4 });
-                assert_eq!(
-                    m.read64(new.phys),
-                    if fail_restore { installed } else { saved }
-                );
+                assert_eq!(m.read64(new.phys), if fail_restore { installed } else { saved });
             });
             assert!(eng.unresolved_pt_detaches.is_empty());
             assert_eq!(eng.unresolved_pd_migrations.is_empty(), !fail_restore);
@@ -24789,14 +23703,7 @@ mod tests {
             assert_eq!(eng.pt_quiescence_unconfirmed(), fail_restore);
             let expected = if fail_restore { &[migration][..] } else { &[] };
             assert_eq!(eng.unresolved_pd_migrations.as_slice(), expected);
-            assert_eq!(
-                mock.with(|m| m.read64(new.phys)),
-                if fail_restore {
-                    installed_entry
-                } else {
-                    saved_entry
-                }
-            );
+            assert_eq!(mock.with(|m| m.read64(new.phys)), if fail_restore { installed_entry } else { saved_entry });
             eng.clear_and_free();
         }
     }
@@ -24846,10 +23753,7 @@ mod tests {
             abandoned: false,
         });
         mock.with(|m| m.fail_tlb_remaining = 1);
-        assert_eq!(
-            eng.uvm_retire_abandoned_pd_migrations(1),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.uvm_retire_abandoned_pd_migrations(1), status::INVALID_STATE);
         assert!(eng.unresolved_pd_migrations.as_slice()[0].abandoned);
         mock.with(|m| m.fail_tlb_after = Some(1));
 
@@ -24873,10 +23777,7 @@ mod tests {
 
         let old = video_root(eng.alloc_vram(0x1000, 0x1000).unwrap());
         let new = video_root(eng.alloc_vram(0x1000, 0x1000).unwrap());
-        let insts = [
-            eng.alloc_vram(0x1000, 0x1000).unwrap(),
-            eng.alloc_vram(0x1000, 0x1000).unwrap(),
-        ];
+        let insts = [eng.alloc_vram(0x1000, 0x1000).unwrap(), eng.alloc_vram(0x1000, 0x1000).unwrap()];
         let sys1 = system_root(old.phys);
         let sys2 = system_root(0x122_0034_5000);
         let new_entry = 0x2345_6702;
@@ -24890,18 +23791,13 @@ mod tests {
             eng.pramin_write64(inst + 0x200, old.phys | 0xc00);
             eng.pramin_write64(inst + 0x2a0, old.phys | 0xc00);
         }
-        let assert_inst_pdb = |expected| {
-            mock.with(|m| {
-                for inst in insts {
-                    assert_eq!(m.read64(inst + 0x200), expected);
-                    assert_eq!(m.read64(inst + 0x2a0), expected);
-                }
-            })
-        };
-        let (parent, child) = eng
-            .walk_v2_pte4k_with_slot_checked(old.phys, 0)
-            .unwrap()
-            .unwrap();
+        let assert_inst_pdb = |expected| mock.with(|m| {
+            for inst in insts {
+                assert_eq!(m.read64(inst + 0x200), expected);
+                assert_eq!(m.read64(inst + 0x2a0), expected);
+            }
+        });
+        let (parent, child) = eng.walk_v2_pte4k_with_slot_checked(old.phys, 0).unwrap().unwrap();
         assert!(eng.unresolved_pt_detaches.reserve_one());
         eng.record_unresolved_pt_detach(old.phys, 0, parent, child, 0x1000, false, true, false);
         let take_commands = || mock.with(|m| core::mem::take(&mut m.tlb_commands));
@@ -24916,16 +23812,10 @@ mod tests {
             m.fail_read_phys = Some(old.phys);
             m.fail_read_remaining = 1;
         });
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, old, sys1, None, old.phys, &insts),
-            status::OK
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, old, sys1, None, old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [old_command]);
         assert_inst_pdb(sys1.phys | 0xc02);
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, sys1, sys2, None, old.phys, &insts),
-            status::OK
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys1, sys2, None, old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [sys1_command]);
         assert_inst_pdb(sys2.phys | 0xc02);
         assert_eq!(mock.with(|m| m.fail_read_remaining), 1);
@@ -24934,57 +23824,32 @@ mod tests {
             m.fail_read_phys = Some(sys2.phys);
             m.fail_tlb_remaining = 1;
         });
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
         assert_eq!(take_commands(), [sys2_command, sys2_command, new_command]);
         assert_inst_pdb(sys2.phys | 0xc02);
         assert_eq!(mock.with(|m| m.read64(new.phys)), new_entry);
         assert!(eng.unresolved_pd_migrations.is_empty());
 
         mock.with(|m| m.fail_tlb_flush = true);
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts),
-            status::INVALID_STATE
-        );
-        assert_eq!(
-            eng.unresolved_pd_migrations.as_slice(),
-            &[UnresolvedPdMigration {
-                va_space: VAS,
-                old: sys2,
-                new,
-                copy_pde3_src: Some(old.phys),
-                recovery_pde3: old.phys,
-                restore_new_pde3: Some(new_entry),
-                abandoned: false,
-            }]
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
+        assert_eq!(eng.unresolved_pd_migrations.as_slice(), &[UnresolvedPdMigration {
+            va_space: VAS,
+            old: sys2,
+            new,
+            copy_pde3_src: Some(old.phys),
+            recovery_pde3: old.phys,
+            restore_new_pde3: Some(new_entry),
+            abandoned: false,
+        }]);
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(
-            eng.uvm_set_page_directory(
-                VAS,
-                video_root(sys2.phys),
-                new,
-                Some(old.phys),
-                old.phys,
-                &insts
-            ),
-            status::INVALID_STATE
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, video_root(sys2.phys), new, Some(old.phys), old.phys, &insts), status::INVALID_STATE);
         assert!(take_commands().is_empty());
         assert_inst_pdb(sys2.phys | 0xc02);
 
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts),
-            status::OK
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, sys2, new, Some(old.phys), old.phys, &insts), status::OK);
         assert_eq!(take_commands(), [sys2_command, new_command]);
         assert_eq!(eng.unresolved_pt_detaches.as_slice()[0].pde3, new.phys);
-        assert_eq!(
-            eng.walk_v2_pte4k_with_slot_checked(new.phys, 0),
-            Ok(Some((parent, child)))
-        );
+        assert_eq!(eng.walk_v2_pte4k_with_slot_checked(new.phys, 0), Ok(Some((parent, child))));
         assert_inst_pdb(new.phys | 0xc00);
         mock.with(|m| {
             assert_eq!(m.read64(new.phys), orig_entry);
@@ -24992,10 +23857,7 @@ mod tests {
             assert_eq!(m.fail_read_remaining, 1);
             m.fail_read_phys = Some(new.phys);
         });
-        assert_eq!(
-            eng.uvm_set_page_directory(VAS, new, new, None, new.phys, &insts),
-            status::OK
-        );
+        assert_eq!(eng.uvm_set_page_directory(VAS, new, new, None, new.phys, &insts), status::OK);
         assert_eq!(take_commands(), [new_command]);
         assert!(eng.unresolved_pd_migrations.is_empty());
         eng.clear_and_free();
@@ -25013,21 +23875,18 @@ mod tests {
 
         fn new() -> Self {
             let lock = crate::rmapi_node::lock_test_engine_pool();
-            Self {
-                pool: crate::rmapi_node::test_engine_pool(),
-                _lock: lock,
-            }
+            Self { pool: crate::rmapi_node::test_engine_pool(), _lock: lock }
         }
 
         fn create_volta_channel_vas(&self, mock: &MockPraminGuard) -> u64 {
             let (pde3, pde0) = unsafe {
                 let eng = &mut (*self.pool).engines[0];
-                eng.active = true;
-                eng.gpu_id = Self::GPU_ID;
-                eng.pci = mock.pci();
-                eng.arch_mode = EngineArchMode::VoltaGv100;
-                eng.vram_floor = 0x1000_0000;
-                eng.vram_cursor = 0x1200_0000;
+                eng.active          = true;
+                eng.gpu_id          = Self::GPU_ID;
+                eng.pci             = mock.pci();
+                eng.arch_mode       = EngineArchMode::VoltaGv100;
+                eng.vram_floor      = 0x1000_0000;
+                eng.vram_cursor     = 0x1200_0000;
                 eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
                 eng.uvm_create_vas().unwrap()
             };
@@ -25067,30 +23926,12 @@ mod tests {
             use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
             // The process the kernel-unit `nv_rs_os_tgid` names, so a bridge call made here may use the client.
             let pid = std::process::id();
-            let caller = Caller {
-                owner: 1,
-                pid,
-                admin: true,
-                gpu_access: 1,
-                pinned: false,
-            };
-            let mut root = Alloc {
-                root: client,
-                parent: 0,
-                new: client,
-                class: 0x41,
-                flags: 0,
-            };
-            assert_eq!(
-                node.server
-                    .alloc(&caller, &mut root, false, &mut [], &mut NoObjects),
-                status::OK
-            );
+            let caller = Caller { owner: 1, pid, admin: true, gpu_access: 1, pinned: false };
+            let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
+            assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
                 let mut handle = handle;
-                node.server
-                    .alloc_internal_resource(client, parent, &mut handle, class)
-                    .unwrap();
+                node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
                 pid,
@@ -25114,9 +23955,7 @@ mod tests {
                 let (sess, _) = reg.session_create().unwrap();
                 let dev = reg.device_create(sess, &uuid).unwrap();
                 let (vas, _) = reg.address_space_create(dev, 0, 1 << 49, false).unwrap();
-                let lifetime = (*self.pool)
-                    .uvm_engine(Self::GPU_ID)
-                    .map_or(0, |(lifetime, _)| lifetime);
+                let lifetime = (*self.pool).uvm_engine(Self::GPU_ID).map_or(0, |(lifetime, _)| lifetime);
                 reg.set_vas_hw_pdb(vas, default, pde0, lifetime);
                 (vas, dev, sess)
             }
@@ -25126,8 +23965,8 @@ mod tests {
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     impl Drop for UvmFfiFixture {
         fn drop(&mut self) {
-            use crate::uvm_interface_ffi::new_iface_registry;
             use crate::uvm_interface_ffi::{nv_rs_uvm_reclaim_backings, test_iface_registry};
+            use crate::uvm_interface_ffi::new_iface_registry;
 
             unsafe {
                 let eng = &mut (*self.pool).engines[0];
@@ -25151,60 +23990,30 @@ mod tests {
         let fixture = UvmFfiFixture::new();
         let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
         // 0xfe stays, as in stock; so does a depth kind on the GB20x, whose entries are written in the version 2 format
-        crate::rmapi_node::check_uvm_kinds(
-            UvmFfiFixture::GPU_ID,
-            0xfe,
-            Some(0x11),
-            |client, handle| {
-                let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
-                let (mut written, mut remaining) = (0, 0);
-                // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
-                unsafe {
-                    assert_eq!(
-                        nv_rs_uvm_iface_dup_memory(
-                            dev,
-                            client,
-                            handle,
-                            &mut duped,
-                            &mut kind,
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                            null_mut(),
-                        ),
-                        status::OK.0
-                    );
-                    assert_eq!(
-                        nv_rs_uvm_iface_get_external_alloc_ptes(
-                            vas,
-                            duped,
-                            0,
-                            0x1000,
-                            0,
-                            0,
-                            0,
-                            0x1000,
-                            &mut pte,
-                            8,
-                            &mut written,
-                            &mut remaining,
-                        ),
-                        status::OK.0
-                    );
-                    assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
-                }
-                assert_eq!((written, pte & 1), (1, 1));
+        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
+            let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
+            let (mut written, mut remaining) = (0, 0);
+            // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
+            unsafe {
                 assert_eq!(
-                    kind,
-                    (pte >> 56) as u32,
-                    "the reply of dup_memory and the PTE"
+                    nv_rs_uvm_iface_dup_memory(
+                        dev, client, handle, &mut duped, &mut kind, null_mut(), null_mut(), null_mut(),
+                        null_mut(), null_mut(), null_mut(), null_mut(),
+                    ),
+                    status::OK.0
                 );
-                Some(kind as u8)
-            },
-        );
+                assert_eq!(
+                    nv_rs_uvm_iface_get_external_alloc_ptes(
+                        vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                    ),
+                    status::OK.0
+                );
+                assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
+            }
+            assert_eq!((written, pte & 1), (1, 1));
+            assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
+            Some(kind as u8)
+        });
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -25212,8 +24021,8 @@ mod tests {
     fn uvm_page_directory_ffi_keeps_dma_backing_when_teardown_wins_before_reclaim() {
         use crate::rmapi_node::{test_after_next_node_unlock, test_engine_pool};
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory,
-            nv_rs_uvm_reclaim_backings, test_system_root_backings, test_system_root_dma,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings,
+            test_system_root_backings, test_system_root_dma,
         };
 
         for retiring in [false, true] {
@@ -25231,10 +24040,7 @@ mod tests {
             if retiring {
                 let iface = unsafe { crate::uvm_interface_ffi::test_iface_registry() };
                 use nv_rs_core::uvm::interface_dispatch::UvmChannelScope;
-                assert_eq!(
-                    iface.begin_channel_scope_destroy(UvmChannelScope::AddressSpace(vas)),
-                    Ok(())
-                );
+                assert_eq!(iface.begin_channel_scope_destroy(UvmChannelScope::AddressSpace(vas)), Ok(()));
             } else {
                 test_after_next_node_unlock(|| {
                     assert!(unsafe { (*test_engine_pool()).deactivate_gpu(UvmFfiFixture::GPU_ID) });
@@ -25245,34 +24051,17 @@ mod tests {
             let mut dma = 0;
             assert_eq!(
                 unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, false, 0, &mut dma) },
-                if retiring {
-                    status::INVALID_STATE.0
-                } else {
-                    status::OK.0
-                }
+                if retiring { status::INVALID_STATE.0 } else { status::OK.0 }
             );
-            assert_eq!(
-                dma,
-                if retiring {
-                    0
-                } else {
-                    test_system_root_dma(phys)
-                }
-            );
+            assert_eq!(dma, if retiring { 0 } else { test_system_root_dma(phys) });
             assert_eq!(test_system_root_backings(), usize::from(!retiring));
             if retiring {
-                assert_eq!(
-                    unsafe { crate::uvm_interface_ffi::nv_rs_uvm_iface_unset_page_directory(vas) },
-                    status::OK.0
-                );
+                assert_eq!(unsafe { crate::uvm_interface_ffi::nv_rs_uvm_iface_unset_page_directory(vas) }, status::OK.0);
                 continue;
             }
             unsafe { nv_rs_uvm_reclaim_backings() };
             assert_eq!(test_system_root_backings(), 1);
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_address_space_destroy(vas) },
-                status::OK.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, status::OK.0);
             assert_eq!(test_system_root_backings(), 0);
         }
     }
@@ -25306,52 +24095,21 @@ mod tests {
         let alias = 4;
         {
             let mut bound = Bound {
-                classes: &mut node.classes,
-                gpus: &mut node.gpus,
-                os: &mut NoOs,
-                engine: &mut NoEngine,
-                nested: &mut [],
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
-            let caller = Caller {
-                owner: 1,
-                pid: 0,
-                admin: true,
-                gpu_access: 1,
-                pinned: false,
-            };
-            let scope = Scope {
-                caller: &caller,
-                owner_of: &|_| Some(1),
-                isolation_of: &|_| Some(1),
-                internal: &|_, _| None,
-            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
-                let object = ObjectRef {
-                    client,
-                    handle,
-                    parent,
-                    class,
-                    internal_class: class,
-                };
-                assert_eq!(
-                    bound.construct(
-                        &object,
-                        nv_rs_core::resources::lookup(class).unwrap(),
-                        params,
-                        &scope
-                    ),
-                    status::OK
-                );
+                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(class).unwrap(), params, &scope), status::OK);
             };
             construct(client, dev, 0x80, &mut [0; 0x38]);
             let mut params = [0; 0x38];
             params[4..8].copy_from_slice(&FLAG_EXTERNALLY_OWNED.to_le_bytes());
             construct(dev, vas, 0x90f1, &mut params);
         }
-        assert_eq!(
-            node.classes.dup_space(client, vas, client, alias),
-            status::OK
-        );
+        assert_eq!(node.classes.dup_space(client, vas, client, alias), status::OK);
         // The class entry a real dup (`Node::dup_object`) records next to the duplicated space.
         let mut dup_entry = node.classes.find(client, vas).unwrap();
         dup_entry.handle = alias;
@@ -25371,20 +24129,13 @@ mod tests {
         );
         let (uvm_vas, uvm_alias) = unsafe {
             let registry = test_iface_registry();
-            let mut gpu =
-                nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor::tesla_v100_32gb([42; 16]);
+            let mut gpu = nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor::tesla_v100_32gb([42; 16]);
             gpu.gpu_id = gpu_id;
             registry.add_probed_gpu(gpu).unwrap();
             let (session, _) = registry.session_create().unwrap();
             let device = registry.device_create(session, &[42; 16]).unwrap();
-            let uvm_vas = registry
-                .dup_address_space(device, client, vas, owner)
-                .unwrap()
-                .0;
-            let uvm_alias = registry
-                .dup_address_space(device, client, alias, owner)
-                .unwrap()
-                .0;
+            let uvm_vas = registry.dup_address_space(device, client, vas, owner).unwrap().0;
+            let uvm_alias = registry.dup_address_space(device, client, alias, owner).unwrap().0;
             (uvm_vas, uvm_alias)
         };
         let phys = 0x1000_0000;
@@ -25397,52 +24148,24 @@ mod tests {
             eng.pci = mock.pci();
             eng.arch_mode = EngineArchMode::VoltaGv100;
         }
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys, 4, false, 0, &mut dma) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys, 4, false, 0, &mut dma) }, status::OK.0);
         assert_eq!(dma, test_system_root_dma(phys));
-        let previous = PageDir {
-            address: dma,
-            entries: 4,
-            sysmem: true,
-        };
-        assert_eq!(
-            unsafe { (*rm.node).classes.page_directory(client, alias) },
-            Some(previous)
-        );
+        let previous = PageDir { address: dma, entries: 4, sysmem: true };
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(previous));
         assert_eq!(
             unsafe { crate::rmapi_node::set_vaspace_page_directory(client, vas, None, true) },
             status::BUSY_RETRY,
         );
-        assert_eq!(
-            unsafe { (*rm.node).classes.page_directory(client, vas) },
-            Some(previous)
-        );
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, vas) }, Some(previous));
         let mut failed_dma = 0;
         mock.with(|m| m.mmu_ctrl_post_trigger_val = Some(0x0001_0000));
         assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_set_page_directory(
-                    uvm_vas,
-                    phys + 0x1000,
-                    8,
-                    false,
-                    0,
-                    &mut failed_dma,
-                )
-            },
+            unsafe { nv_rs_uvm_iface_set_page_directory(uvm_vas, phys + 0x1000, 8, false, 0, &mut failed_dma) },
             status::TIMEOUT.0
         );
         assert_eq!(failed_dma, 0);
-        assert_eq!(
-            unsafe { (*rm.node).classes.page_directory(client, alias) },
-            Some(previous)
-        );
-        assert_eq!(
-            unsafe { test_iface_registry().vas_hw_roots(uvm_vas).unwrap().2.phys },
-            dma
-        );
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, Some(previous));
+        assert_eq!(unsafe { test_iface_registry().vas_hw_roots(uvm_vas).unwrap().2.phys }, dma);
         assert_eq!(test_system_root_backings(), 1);
         mock.with(|m| m.mmu_ctrl_val = 0x0001_8000);
 
@@ -25450,70 +24173,32 @@ mod tests {
             let node = unsafe { &mut *rm.node };
             let eng = unsafe { &mut (*fixture.pool).engines[0] };
             let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
-            eng.active = true;
-            eng.gpu_id = gpu_id;
-            eng.pci = mock.pci();
-            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.active       = true;
+            eng.gpu_id       = gpu_id;
+            eng.pci          = mock.pci();
+            eng.arch_mode    = EngineArchMode::VoltaGv100;
             eng.num_channels = 4096;
-            eng.vram_floor = floor;
-            eng.vram_cursor = cursor;
+            eng.vram_floor   = floor;
+            eng.vram_cursor  = cursor;
             let userd_address = eng.alloc_vram(0x1000, 0x1000).unwrap();
-            node.classes
-                .memory
-                .insert(memory::Object {
-                    client,
-                    handle: userd,
-                    gpu: gpu_id,
-                    size: 0x1000,
-                    p2p: 0,
-                    device_read_only: false,
-                    duped: false,
-                    backing: memory::Backing::Video {
-                        offset: userd_address,
-                        bytes: 0x1000,
-                        page: 0x1000,
-                        pte_kind: 0,
-                        scatter_id: 0,
-                    },
-                })
-                .unwrap();
+            node.classes.memory.insert(memory::Object {
+                client, handle: userd, gpu: gpu_id, size: 0x1000, p2p: 0, device_read_only: false, duped: false,
+                backing: memory::Backing::Video {
+                    offset: userd_address, bytes: 0x1000, page: 0x1000, pte_kind: 0, scatter_id: 0,
+                },
+            }).unwrap();
             let mut bound = Bound {
-                classes: &mut node.classes,
-                gpus: &mut node.gpus,
-                os: &mut NoOs,
-                engine: eng,
-                nested: &mut [],
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: eng, nested: &mut [],
             };
-            let caller = Caller {
-                owner: 1,
-                pid: 0,
-                admin: true,
-                gpu_access: 1,
-                pinned: false,
-            };
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
             let scope = Scope {
-                caller: &caller,
-                owner_of: &|_| Some(1),
-                isolation_of: &|_| Some(1),
+                caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1),
                 internal: &|_, class| Some(0x100 + class),
             };
             let mut construct = |parent, handle, class, params: &mut [u8]| {
-                let object = ObjectRef {
-                    client,
-                    handle,
-                    parent,
-                    class,
-                    internal_class: class,
-                };
-                assert_eq!(
-                    bound.construct(
-                        &object,
-                        nv_rs_core::resources::lookup(class).unwrap(),
-                        params,
-                        &scope
-                    ),
-                    status::OK
-                );
+                let object = ObjectRef { client, handle, parent, class, internal_class: class };
+                assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(class).unwrap(), params, &scope), status::OK);
             };
             let mut group_params = [0; channel::GROUP_PARAMS];
             group_params[12..16].copy_from_slice(&1u32.to_le_bytes());
@@ -25527,59 +24212,22 @@ mod tests {
             channel_params[0x18..0x1c].copy_from_slice(&share.to_le_bytes());
             channel_params[0x20..0x24].copy_from_slice(&userd.to_le_bytes());
             construct(group, channel, channel::CLASS_CHANNEL, &mut channel_params);
-            node.classes
-                .channels
-                .channel(client, channel)
-                .unwrap()
-                .instance
-                .address
+            node.classes.channels.channel(client, channel).unwrap().instance.address
         };
-        let retained = unsafe {
-            test_iface_registry()
-                .retain_channel(uvm_vas, client, channel, owner)
-                .unwrap()
-        };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) },
-            status::OK.0
-        );
-        assert!(unsafe {
-            (*rm.node)
-                .classes
-                .channels
-                .channel(client, channel)
-                .unwrap()
-                .context_bound
-        });
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, channel, owner).unwrap() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_bind_channel_resources(retained, &0, &0x40_0000, 1) }, status::OK.0);
+        assert!(unsafe { (*rm.node).classes.channels.channel(client, channel).unwrap().context_bound });
         assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_release_channel(retained) },
-            status::OK.0
-        );
-        unsafe {
-            (*rm.node).classes.channels.channel_free(
-                &mut (*fixture.pool).engines[0],
-                client,
-                channel,
-            )
-        };
+        assert_eq!(unsafe { nv_rs_uvm_iface_release_channel(retained) }, status::OK.0);
+        unsafe { (*rm.node).classes.channels.channel_free(&mut (*fixture.pool).engines[0], client, channel) };
 
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_address_space_destroy(uvm_vas) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(uvm_vas) }, status::OK.0);
         unsafe { (*rm.node).classes.remove_space(client, vas) };
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_eq!(test_system_root_backings(), 1);
 
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_unset_page_directory(uvm_alias) },
-            status::OK.0
-        );
-        assert_eq!(
-            unsafe { (*rm.node).classes.page_directory(client, alias) },
-            None
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_unset_page_directory(uvm_alias) }, status::OK.0);
+        assert_eq!(unsafe { (*rm.node).classes.page_directory(client, alias) }, None);
         assert_eq!(test_system_root_backings(), 0);
     }
 
@@ -25594,35 +24242,16 @@ mod tests {
         let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let tsg = unsafe {
             let reg = test_iface_registry();
-            reg.set_page_directory(vas, 0x1000_0000, 4, false, 0)
-                .unwrap();
-            reg.tsg_allocate(
-                vas,
-                UvmGpuTsgAllocParams {
-                    engine_type: 1,
-                    engine_index: 0,
-                },
-            )
-            .unwrap()
+            reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
+            reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap()
         };
         let allocate = |num_gp_fifo_entries, userd_phys| {
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries, gp_fifo_loc: 1, gp_put_loc: 1 };
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
             let result = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    userd_phys,
-                    0x4000,
-                    0x1000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
+                    tsg, &params, userd_phys, 0x4000, 0x1000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
                 )
             };
             (result, channel)
@@ -25644,33 +24273,16 @@ mod tests {
             let vas = fixture.create_vas(pde3, pde0);
             let tsg = unsafe {
                 test_iface_registry()
-                    .tsg_allocate(
-                        vas,
-                        UvmGpuTsgAllocParams {
-                            engine_type: 1,
-                            engine_index: 0,
-                        },
-                    )
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                     .unwrap()
             };
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let allocate = |userd_phys| {
                 let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, u64::MAX);
                 let st = unsafe {
                     nv_rs_uvm_iface_channel_allocate(
-                        tsg,
-                        &params,
-                        userd_phys,
-                        0x4000,
-                        0x1000,
-                        &mut channel,
-                        &mut runlist,
-                        &mut chid,
-                        &mut bar0,
+                        tsg, &params, userd_phys, 0x4000, 0x1000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
                     )
                 };
                 (st, channel, bar0)
@@ -25701,49 +24313,20 @@ mod tests {
             eng.pci = mock.pci();
             eng.arch_mode = EngineArchMode::VoltaGv100;
             eng.runlist_bufs[0] = [0x4_0000, 0x6_0000];
+
         }
         let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let (tsg, channel, sibling, params) = unsafe {
             let reg = test_iface_registry();
-            let tsg = reg
-                .tsg_allocate(
-                    vas,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
-                .unwrap();
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let channel = reg.channel_allocate(tsg, params).unwrap();
             let sibling = reg.channel_allocate(tsg, params).unwrap();
             let lifetime = reg.vas_hw_lifetime(vas);
-            reg.channel_set_gpfifo_mapping(
-                channel,
-                UvmFfiFixture::GPU_ID,
-                lifetime,
-                0x2000_0000,
-                0x2000_1000,
-                0x1_0000_0000,
-                0x1000,
-            );
-            reg.channel_set_hw(channel, UvmFfiFixture::GPU_ID, 0, 1, 0x1000, 0x2000)
-                .unwrap();
-            reg.channel_set_hw(sibling, UvmFfiFixture::GPU_ID, 0, 1, 0x3000, 0x4000)
-                .unwrap();
-            reg.channel_set_gpfifo_mapping(
-                sibling,
-                UvmFfiFixture::GPU_ID,
-                lifetime,
-                0x2000_0000,
-                0x2000_1000,
-                0x1_0000_1000,
-                0x1000,
-            );
+            reg.channel_set_gpfifo_mapping(channel, UvmFfiFixture::GPU_ID, lifetime, 0x2000_0000, 0x2000_1000, 0x1_0000_0000, 0x1000);
+            reg.channel_set_hw(channel, UvmFfiFixture::GPU_ID, 0, 1, 0x1000, 0x2000).unwrap();
+            reg.channel_set_hw(sibling, UvmFfiFixture::GPU_ID, 0, 1, 0x3000, 0x4000).unwrap();
+            reg.channel_set_gpfifo_mapping(sibling, UvmFfiFixture::GPU_ID, lifetime, 0x2000_0000, 0x2000_1000, 0x1_0000_1000, 0x1000);
             (tsg, channel, sibling, params)
         };
 
@@ -25751,13 +24334,7 @@ mod tests {
             let handles = [0, channel, sibling];
             let mut live = [u8::MAX; 3];
             assert_eq!(
-                unsafe {
-                    nv_rs_uvm_iface_filter_live_channels(
-                        handles.as_ptr(),
-                        handles.len(),
-                        live.as_mut_ptr(),
-                    )
-                },
+                unsafe { nv_rs_uvm_iface_filter_live_channels(handles.as_ptr(), handles.len(), live.as_mut_ptr()) },
                 status::OK.0
             );
             live
@@ -25775,42 +24352,24 @@ mod tests {
                 m.engine_status_read = read;
                 m.fail_tsg_preempt_write = fail_write;
             });
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_channel_destroy(channel) },
-                expected.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, expected.0);
             assert_eq!(live_channels(), [0, 2, 1]);
             assert!(mock.with(|m| m.runlist_writes.is_empty()));
         }
         mock.with(|m| m.engine_status_read = Ok(0));
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_channel_destroy(channel) },
-            status::INVALID_STATE.0
-        );
-        assert_eq!(
-            mock.with(|m| m.runlist_writes.last().copied()),
-            Some((RUNLIST_SUBMIT_REG, 2))
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
+        assert_eq!(mock.with(|m| m.runlist_writes.last().copied()), Some((RUNLIST_SUBMIT_REG, 2)));
         assert_eq!(live_channels(), [0, 2, 1]);
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) },
-            status::INVALID_STATE.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
         assert_eq!(live_channels(), [0, 2, 2]);
-        assert_eq!(
-            unsafe { test_iface_registry() }.channel_allocate(tsg, params),
-            Err(status::INVALID_STATE)
-        );
+        assert_eq!(unsafe { test_iface_registry() }.channel_allocate(tsg, params), Err(status::INVALID_STATE));
 
         mock.with(|m| m.fail_runlist_write = None);
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert_eq!(live_channels(), [0, 0, 0]);
-        assert_eq!(
-            unsafe { test_iface_registry() }.channel_allocate(tsg, params),
-            Err(status::INVALID_OBJECT_HANDLE)
-        );
+        assert_eq!(unsafe { test_iface_registry() }.channel_allocate(tsg, params), Err(status::INVALID_OBJECT_HANDLE));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -25843,33 +24402,16 @@ mod tests {
             let vas = fixture.create_vas(pde3, pde0);
             let tsg = unsafe {
                 test_iface_registry()
-                    .tsg_allocate(
-                        vas,
-                        UvmGpuTsgAllocParams {
-                            engine_type: 1,
-                            engine_index: 0,
-                        },
-                    )
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                     .unwrap()
             };
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
             assert_eq!(
                 unsafe {
                     nv_rs_uvm_iface_channel_allocate(
-                        tsg,
-                        &params,
-                        0x4000,
-                        0x8000,
-                        0x2000,
-                        &mut channel,
-                        &mut runlist,
-                        &mut chid,
-                        &mut bar0,
+                        tsg, &params, 0x4000, 0x8000, 0x2000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
                     )
                 },
                 status::OK.0
@@ -25884,9 +24426,7 @@ mod tests {
             });
             let mut dma = 0;
             assert_eq!(
-                unsafe {
-                    nv_rs_uvm_iface_set_page_directory(vas, current_pde3, 4, true, 0, &mut dma)
-                },
+                unsafe { nv_rs_uvm_iface_set_page_directory(vas, current_pde3, 4, true, 0, &mut dma) },
                 status::OK.0
             );
             assert_eq!(dma, current_pde3);
@@ -25905,15 +24445,9 @@ mod tests {
             mock.with(|m| m.tlb_commands.clear());
             if fail_invalidation {
                 mock.with(|m| m.fail_tlb_after = Some(m.tlb_flushes + 1));
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) },
-                    status::INVALID_STATE.0
-                );
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
                 assert_eq!(live(), 1);
-                assert_eq!(
-                    unsafe { test_iface_registry().channel_hw_info(channel) },
-                    None
-                );
+                assert_eq!(unsafe { test_iface_registry().channel_hw_info(channel) }, None);
                 let runlist_writes = mock.with(|m| {
                     assert_eq!(m.tlb_commands, [mapped_cmd, active_cmd]);
                     assert_eq!((m.read64(pte4k), m.read64(pte4k + 8)), (0, 0));
@@ -25921,20 +24455,14 @@ mod tests {
                     m.runlist_writes.len()
                 });
                 unsafe { (*fixture.pool).engines[0].active = false };
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_channel_destroy(channel) },
-                    status::INVALID_STATE.0
-                );
+                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::INVALID_STATE.0);
                 assert_eq!(live(), 1);
                 unsafe { (*fixture.pool).engines[0].active = true };
                 mock.with(|m| m.fail_tlb_after = None);
                 assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
                 assert_eq!(mock.with(|m| m.runlist_writes.len()), runlist_writes);
             } else {
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_channel_destroy(channel) },
-                    status::OK.0
-                );
+                assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channel) }, status::OK.0);
             }
             mock.with(|m| {
                 assert_eq!((m.read64(pte4k), m.read64(pte4k + 8)), (0, 0));
@@ -25949,23 +24477,22 @@ mod tests {
     fn uvm_channel_ffi_returns_setup_error_and_retains_pages_until_rollback_is_confirmed() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_filter_live_channels,
-            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_tsg_destroy,
-            nv_rs_uvm_reclaim_backings, test_iface_registry, TEST_FREED_BRIDGE_PAGES,
+            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_tsg_destroy, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
+            TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
-        for (fail_bind, fail_rollback) in
-            [(false, false), (false, true), (true, false), (true, true)]
-        {
+        for (fail_bind, fail_rollback) in [(false, false), (false, true), (true, false), (true, true)] {
             let mock = MockPraminGuard::install();
             let fixture = UvmFfiFixture::new();
             let (pde3, pde0) = unsafe {
                 let eng = &mut (*fixture.pool).engines[0];
-                eng.active = true;
-                eng.gpu_id = UvmFfiFixture::GPU_ID;
-                eng.pci = mock.pci();
-                eng.arch_mode = EngineArchMode::VoltaGv100;
-                eng.vram_floor = 0x1000_0000;
+                eng.active      = true;
+                eng.gpu_id      = UvmFfiFixture::GPU_ID;
+                eng.pci         = mock.pci();
+                eng.arch_mode   = EngineArchMode::VoltaGv100;
+                eng.vram_floor  = 0x1000_0000;
                 eng.vram_cursor = 0x1200_0000;
                 let roots = eng.uvm_create_vas().unwrap();
                 if fail_bind {
@@ -25983,40 +24510,19 @@ mod tests {
             let vas = fixture.create_vas(pde3, pde0);
             let tsg = unsafe {
                 test_iface_registry()
-                    .tsg_allocate(
-                        vas,
-                        UvmGpuTsgAllocParams {
-                            engine_type: 1,
-                            engine_index: 0,
-                        },
-                    )
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                     .unwrap()
             };
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, 0);
             assert_eq!(
                 unsafe {
                     nv_rs_uvm_iface_channel_allocate(
-                        tsg,
-                        &params,
-                        0x4000,
-                        0x8000,
-                        0x2000,
-                        &mut channel,
-                        &mut runlist,
-                        &mut chid,
-                        &mut bar0,
+                        tsg, &params, 0x4000, 0x8000, 0x2000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
                     )
                 },
-                if fail_bind {
-                    status::NO_MEMORY.0
-                } else {
-                    status::INVALID_STATE.0
-                }
+                if fail_bind { status::NO_MEMORY.0 } else { status::INVALID_STATE.0 }
             );
 
             let allocated = tsg + 1;
@@ -26035,34 +24541,19 @@ mod tests {
             assert_eq!(reg.channel_hw_info(allocated), None);
             assert_eq!(
                 reg.channel_gpfifo_mapping(allocated),
-                fail_rollback.then_some((
-                    UvmFfiFixture::GPU_ID,
-                    pde3,
-                    pde3,
-                    pde0,
-                    0x1_0000_0000,
-                    0x2000
-                ))
+                fail_rollback.then_some((UvmFfiFixture::GPU_ID, pde3, pde3, pde0, 0x1_0000_0000, 0x2000))
             );
 
             let handed_off = [(0x4000, 0x1000), (0x8000, 0x2000)];
-            let handoff = || unsafe {
-                nv_rs_uvm_iface_retain_channel_pages(allocated, 0x4000, 0x1000, 0x8000, 0x2000)
-            };
+            let handoff = || unsafe { nv_rs_uvm_iface_retain_channel_pages(allocated, 0x4000, 0x1000, 0x8000, 0x2000) };
             let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
             assert!(take_freed().is_empty());
             if fail_rollback {
                 assert_eq!(handoff(), status::OK.0);
                 assert_eq!(handoff(), status::OK.0);
                 assert!(take_freed().is_empty());
-                assert_eq!(
-                    unsafe { test_iface_registry() }.channel_destroy(allocated),
-                    NvStatus::STATE_IN_USE
-                );
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) },
-                    status::INVALID_STATE.0
-                );
+                assert_eq!(unsafe { test_iface_registry() }.channel_destroy(allocated), NvStatus::STATE_IN_USE);
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_STATE.0);
                 assert_eq!(live(), 1);
                 assert!(take_freed().is_empty());
             }
@@ -26078,10 +24569,7 @@ mod tests {
                     assert!((*fixture.pool).deactivate_gpu(UvmFfiFixture::GPU_ID));
                     nv_rs_uvm_reclaim_backings();
                 }
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) },
-                    status::INVALID_OBJECT_HANDLE.0
-                );
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::INVALID_OBJECT_HANDLE.0);
             } else {
                 assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
             }
@@ -26106,24 +24594,14 @@ mod tests {
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
         let vas = fixture.create_volta_channel_vas(&mock);
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         // Two channels of the pool, then one of another TSG on the same runlist.
         let mut tsg = 0;
         let channels: [(u64, u64); 3] = core::array::from_fn(|i| {
             if i != 1 {
                 // SAFETY: host test, one thread; the fixture owns the registry.
                 tsg = unsafe { test_iface_registry() }
-                    .tsg_allocate(
-                        vas,
-                        UvmGpuTsgAllocParams {
-                            engine_type: 1,
-                            engine_index: 0,
-                        },
-                    )
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                     .unwrap();
             }
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
@@ -26131,15 +24609,8 @@ mod tests {
             // SAFETY: as above; every pointer is to a live local.
             let st = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    phys,
-                    phys + 0x1000,
-                    0x2000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
+                    tsg, &params, phys, phys + 0x1000, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
                 )
             };
             assert_eq!(st, status::OK.0);
@@ -26148,16 +24619,9 @@ mod tests {
         let destroy = |i: usize| {
             mock.with(|m| m.reg_writes.clear());
             // SAFETY: as above.
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_channel_destroy(channels[i].0) },
-                status::OK.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[i].0) }, status::OK.0);
             mock.with(|m| {
-                let preempt = m
-                    .reg_writes
-                    .iter()
-                    .position(|w| w.0 == TSG_PREEMPT_REG)
-                    .unwrap();
+                let preempt = m.reg_writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
                 let (before, after) = m.reg_writes.split_at(preempt);
                 (before.to_vec(), after.to_vec())
             })
@@ -26165,29 +24629,14 @@ mod tests {
         let (stopped, sibling, other) = (channels[1].1, channels[0].1, channels[2].1);
         let (before, after) = destroy(1);
         for reg in [stopped, sibling] {
-            assert!(
-                before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0),
-                "{before:x?}"
-            );
+            assert!(before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "{before:x?}");
         }
-        assert!(
-            after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0),
-            "{after:x?}"
-        );
-        assert!(
-            !after.iter().any(|w| w.0 == stopped && w.1 & 0x400 != 0),
-            "{after:x?}"
-        );
-        assert!(
-            !before.iter().chain(&after).any(|w| w.0 == other),
-            "another TSG's channel"
-        );
+        assert!(after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0), "{after:x?}");
+        assert!(!after.iter().any(|w| w.0 == stopped && w.1 & 0x400 != 0), "{after:x?}");
+        assert!(!before.iter().chain(&after).any(|w| w.0 == other), "another TSG's channel");
         // Alone in its TSG now: the destroyed channel is not touched again.
         let (before, after) = destroy(0);
-        assert!(
-            !before.iter().chain(&after).any(|w| w.0 == stopped),
-            "{before:x?} {after:x?}"
-        );
+        assert!(!before.iter().chain(&after).any(|w| w.0 == stopped), "{before:x?} {after:x?}");
     }
 
     /// A TSG teardown marks every channel of the TSG retiring before the first hardware stop.
@@ -26205,20 +24654,10 @@ mod tests {
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
         let vas = fixture.create_volta_channel_vas(&mock);
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         // SAFETY: host test, one thread; the fixture owns the registry.
         let tsg = unsafe { test_iface_registry() }
-            .tsg_allocate(
-                vas,
-                UvmGpuTsgAllocParams {
-                    engine_type: 1,
-                    engine_index: 0,
-                },
-            )
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
             .unwrap();
         let channels: [(u64, u64); 2] = core::array::from_fn(|i| {
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
@@ -26226,15 +24665,8 @@ mod tests {
             // SAFETY: as above; every pointer is to a live local.
             let st = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    phys,
-                    phys + 0x1000,
-                    0x2000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
+                    tsg, &params, phys, phys + 0x1000, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
                 )
             };
             assert_eq!(st, status::OK.0);
@@ -26247,42 +24679,22 @@ mod tests {
             .is_ok());
         mock.with(|m| m.reg_writes.clear());
         // SAFETY: as above.
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_channel_destroy(channels[0].0) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[0].0) }, status::OK.0);
         let (before, after) = mock.with(|m| {
-            let preempt = m
-                .reg_writes
-                .iter()
-                .position(|w| w.0 == TSG_PREEMPT_REG)
-                .unwrap();
+            let preempt = m.reg_writes.iter().position(|w| w.0 == TSG_PREEMPT_REG).unwrap();
             let (before, after) = m.reg_writes.split_at(preempt);
             (before.to_vec(), after.to_vec())
         });
         for (_, reg) in channels {
-            assert!(
-                before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0),
-                "{before:x?}"
-            );
+            assert!(before.iter().any(|w| w.0 == reg && w.1 & 0x800 != 0), "{before:x?}");
         }
         let sibling = channels[1].1;
-        assert!(
-            !after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0),
-            "{after:x?}"
-        );
+        assert!(!after.iter().any(|w| w.0 == sibling && w.1 & 0x400 != 0), "{after:x?}");
         // Both channels are going, so the runlist that this stop submitted lists neither.
         let submitted = mock.with(|m| m.runlist_writes.last().copied()).unwrap();
-        assert_eq!(
-            (submitted.0, submitted.1 & 0xfffff),
-            (RUNLIST_SUBMIT_REG, 0),
-            "{submitted:x?}"
-        );
+        assert_eq!((submitted.0, submitted.1 & 0xfffff), (RUNLIST_SUBMIT_REG, 0), "{submitted:x?}");
         // SAFETY: as above.
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_channel_destroy(channels[1].0) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_channel_destroy(channels[1].0) }, status::OK.0);
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
@@ -26300,33 +24712,16 @@ mod tests {
         let vas = fixture.create_volta_channel_vas(&mock);
         let tsg = unsafe {
             test_iface_registry()
-                .tsg_allocate(
-                    vas,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
+                .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                 .unwrap()
         };
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         let allocate = |userd, gpfifo| {
             let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, 0);
             let st = unsafe {
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    userd,
-                    gpfifo,
-                    0x2000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
+                    tsg, &params, userd, gpfifo, 0x2000,
+                    &mut channel, &mut runlist, &mut chid, &mut bar0,
                 )
             };
             (st, channel, runlist, chid, bar0)
@@ -26341,41 +24736,25 @@ mod tests {
         };
 
         unsafe { (*fixture.pool).engines[0].active = false };
-        assert_eq!(
-            allocate(0x4000, 0x8000),
-            (status::INVALID_STATE.0, 0, 0, 0, 0)
-        );
+        assert_eq!(allocate(0x4000, 0x8000), (status::INVALID_STATE.0, 0, 0, 0, 0));
         assert_live(tsg + 1, 0);
 
         unsafe { (*fixture.pool).engines[0].active = true };
         mock.with(|m| m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * 64));
-        assert_eq!(
-            allocate(0x4000, 0x8000),
-            (status::INVALID_STATE.0, 0, 0, 0, 0)
-        );
+        assert_eq!(allocate(0x4000, 0x8000), (status::INVALID_STATE.0, 0, 0, 0, 0));
         assert_live(tsg + 2, 0);
 
         mock.with(|m| m.fail_runlist_write = Some(RUNLIST_SUBMIT_REG));
         let (st, pending, runlist, chid, bar0) = allocate(0x4000, 0x8000);
-        assert_eq!(
-            (st, runlist, chid, bar0),
-            (status::INVALID_STATE.0, 0, 0, 0)
-        );
+        assert_eq!((st, runlist, chid, bar0), (status::INVALID_STATE.0, 0, 0, 0));
         assert_ne!(pending, 0);
         assert_live(pending, 1);
         let gpu = UvmFfiFixture::GPU_ID;
         let lifetime = unsafe { test_iface_registry() }.vas_hw_lifetime(vas);
+        assert_eq!(unsafe { test_iface_registry() }.channel_hw_info(pending), Some((gpu, 0, 32, 64)));
+        assert!(unsafe { test_iface_registry() }.channel_gpfifo_mapping(pending).is_some());
         assert_eq!(
-            unsafe { test_iface_registry() }.channel_hw_info(pending),
-            Some((gpu, 0, 32, 64))
-        );
-        assert!(unsafe { test_iface_registry() }
-            .channel_gpfifo_mapping(pending)
-            .is_some());
-        assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000)
-            },
+            unsafe { nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000) },
             status::OK.0,
         );
         let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
@@ -26383,36 +24762,21 @@ mod tests {
 
         mock.with(|m| m.fail_ccsr_write = Some(CCSR_BASE + 4 + 8 * 65));
         let (st, partial_bind, runlist, chid, bar0) = allocate(0x5000, 0xa000);
-        assert_eq!(
-            (st, runlist, chid, bar0),
-            (status::INVALID_STATE.0, 0, 0, 0)
-        );
+        assert_eq!((st, runlist, chid, bar0), (status::INVALID_STATE.0, 0, 0, 0));
         assert_live(partial_bind, 1);
-        assert_eq!(
-            unsafe { test_iface_registry() }.channel_hw_info(partial_bind),
-            Some((gpu, 0, 32, 65))
-        );
+        assert_eq!(unsafe { test_iface_registry() }.channel_hw_info(partial_bind), Some((gpu, 0, 32, 65)));
 
         mock.with(|m| m.fail_runlist_write = None);
         let (st, survivor, runlist, chid, bar0) = allocate(0x6000, 0xc000);
-        assert_eq!(
-            (st, runlist, chid, bar0),
-            (status::OK.0, 0, 66, 0x1000_0000)
-        );
+        assert_eq!((st, runlist, chid, bar0), (status::OK.0, 0, 66, 0x1000_0000));
         assert_live(survivor, 1);
         let mut runlist = [(0, 0, 0, 0); 3];
         let mut insts = [0; 3];
         let iface = unsafe { test_iface_registry() };
         assert_eq!(iface.collect_vas_channel_insts(vas, &mut insts), 3);
-        assert_eq!(
-            iface.collect_runlist_channels(gpu, lifetime, 0, &mut runlist),
-            1
-        );
+        assert_eq!(iface.collect_runlist_channels(gpu, lifetime, 0, &mut runlist), 1);
         assert_eq!(runlist[0], (32, 66, insts[2], 0x6000));
-        assert_eq!(
-            mock.with(|m| m.runlist_writes.last().copied()),
-            Some((RUNLIST_SUBMIT_REG, 2))
-        );
+        assert_eq!(mock.with(|m| m.runlist_writes.last().copied()), Some((RUNLIST_SUBMIT_REG, 2)));
         assert!(take_freed().is_empty());
 
         assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(tsg) }, status::OK.0);
@@ -26429,8 +24793,8 @@ mod tests {
     fn uvm_bridge_exit_handoff_retires_active_channel_before_freeing_pages() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_retain_channel_pages,
-            nv_rs_uvm_reclaim_backings, test_iface_registry, TEST_BACKING_RECLAIM_QUEUE_COUNT,
-            TEST_FREED_BRIDGE_PAGES,
+            nv_rs_uvm_reclaim_backings, test_iface_registry,
+            TEST_BACKING_RECLAIM_QUEUE_COUNT, TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
         use nv_rs_core::uvm::interface_dispatch::UvmChannelState;
@@ -26439,43 +24803,20 @@ mod tests {
         let fixture = UvmFfiFixture::new();
         let vas = fixture.create_volta_channel_vas(&mock);
         let tsg = unsafe { test_iface_registry() }
-            .tsg_allocate(
-                vas,
-                UvmGpuTsgAllocParams {
-                    engine_type: 1,
-                    engine_index: 0,
-                },
-            )
-            .unwrap();
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
-        assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    0x4000,
-                    0x8000,
-                    0x2000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
-                )
-            },
-            status::OK.0
-        );
+        assert_eq!(unsafe {
+            nv_rs_uvm_iface_channel_allocate(
+                tsg, &params, 0x4000, 0x8000, 0x2000,
+                &mut channel, &mut runlist, &mut chid, &mut bar0,
+            )
+        }, status::OK.0);
         let channel_state = || unsafe { test_iface_registry() }.channel_state(channel);
         let slot = unsafe { test_iface_registry() }.channel_slot_index(channel);
         assert!(matches!(channel_state(), UvmChannelState::Active));
 
-        let handoff = || unsafe {
-            nv_rs_uvm_iface_retain_channel_pages(channel, 0x4000, 0x1000, 0x8000, 0x2000)
-        };
+        let handoff = || unsafe { nv_rs_uvm_iface_retain_channel_pages(channel, 0x4000, 0x1000, 0x8000, 0x2000) };
         let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
         let queued_before = TEST_BACKING_RECLAIM_QUEUE_COUNT.get();
         assert_eq!(handoff(), status::OK.0);
@@ -26494,39 +24835,26 @@ mod tests {
         assert!(matches!(channel_state(), UvmChannelState::Missing));
         assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
 
-        let replacement = unsafe { test_iface_registry() }
-            .channel_allocate(tsg, params)
-            .unwrap();
+        let replacement = unsafe { test_iface_registry() }.channel_allocate(tsg, params).unwrap();
         assert_ne!(replacement, channel);
+        assert_eq!(unsafe { test_iface_registry() }.channel_slot_index(replacement), slot);
         assert_eq!(
-            unsafe { test_iface_registry() }.channel_slot_index(replacement),
-            slot
-        );
-        assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_retain_channel_pages(channel, 0x5000, 0x1000, 0xa000, 0x2000)
-            },
+            unsafe { nv_rs_uvm_iface_retain_channel_pages(channel, 0x5000, 0x1000, 0xa000, 0x2000) },
             status::OK.0,
         );
         assert_eq!(take_freed(), [(0x5000, 0x1000), (0xa000, 0x2000)]);
-        assert!(matches!(
-            unsafe { test_iface_registry() }.channel_state(replacement),
-            UvmChannelState::Active
-        ));
+        assert!(matches!(unsafe { test_iface_registry() }.channel_state(replacement), UvmChannelState::Active));
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_channel_retirement_batches_resume_after_stalled_channels() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate,
-            nv_rs_uvm_iface_device_destroy, nv_rs_uvm_iface_session_destroy,
-            nv_rs_uvm_iface_tsg_destroy, nv_rs_uvm_reclaim_backings, test_iface_registry,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_device_destroy,
+            nv_rs_uvm_iface_session_destroy, nv_rs_uvm_iface_tsg_destroy, nv_rs_uvm_reclaim_backings, test_iface_registry,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
-        use nv_rs_core::uvm::interface_dispatch::{
-            UvmChannelScope, UvmChannelState, UvmDestroyParent,
-        };
+        use nv_rs_core::uvm::interface_dispatch::{UvmChannelScope, UvmChannelState, UvmDestroyParent};
 
         for scope_index in 0..4 {
             let mock = MockPraminGuard::install();
@@ -26544,44 +24872,23 @@ mod tests {
             };
             let (vas, device, session) = fixture.create_vas_with_parents(pde3, pde0);
             let tsg = unsafe { test_iface_registry() }
-                .tsg_allocate(
-                    vas,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
-                .unwrap();
+                .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
             let scopes = [
                 UvmChannelScope::Tsg(tsg),
                 UvmChannelScope::AddressSpace(vas),
                 UvmChannelScope::Parent(UvmDestroyParent::Device(device)),
                 UvmChannelScope::Parent(UvmDestroyParent::Session(session)),
             ];
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let channels: [(u64, u64); 5] = core::array::from_fn(|i| {
                 let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
                 let phys = 0x8000 + i as u64 * 0x3000;
-                assert_eq!(
-                    unsafe {
-                        nv_rs_uvm_iface_channel_allocate(
-                            tsg,
-                            &params,
-                            phys,
-                            phys + 0x1000,
-                            0x2000,
-                            &mut channel,
-                            &mut runlist,
-                            &mut chid,
-                            &mut bar0,
-                        )
-                    },
-                    status::OK.0
-                );
+                assert_eq!(unsafe {
+                    nv_rs_uvm_iface_channel_allocate(
+                        tsg, &params, phys, phys + 0x1000, 0x2000,
+                        &mut channel, &mut runlist, &mut chid, &mut bar0,
+                    )
+                }, status::OK.0);
                 (channel, CCSR_BASE + 4 + 8 * u64::from(chid))
             });
             // The first channel disabled after each preempt is the one the batch attempted; the
@@ -26617,25 +24924,15 @@ mod tests {
             });
             unsafe {
                 match scopes[scope_index] {
-                    UvmChannelScope::Tsg(h) => {
-                        assert_eq!(nv_rs_uvm_iface_tsg_destroy(h), status::INVALID_STATE.0)
-                    }
-                    UvmChannelScope::AddressSpace(h) => assert_eq!(
-                        nv_rs_uvm_iface_address_space_destroy(h),
-                        status::INVALID_STATE.0
-                    ),
-                    UvmChannelScope::Parent(UvmDestroyParent::Device(h)) => {
-                        nv_rs_uvm_iface_device_destroy(h)
-                    }
-                    UvmChannelScope::Parent(UvmDestroyParent::Session(h)) => {
-                        assert_eq!(nv_rs_uvm_iface_session_destroy(h), status::INVALID_STATE.0)
-                    }
+                    UvmChannelScope::Tsg(h) => assert_eq!(nv_rs_uvm_iface_tsg_destroy(h), status::INVALID_STATE.0),
+                    UvmChannelScope::AddressSpace(h) => assert_eq!(nv_rs_uvm_iface_address_space_destroy(h), status::INVALID_STATE.0),
+                    UvmChannelScope::Parent(UvmDestroyParent::Device(h)) => nv_rs_uvm_iface_device_destroy(h),
+                    UvmChannelScope::Parent(UvmDestroyParent::Session(h)) => assert_eq!(nv_rs_uvm_iface_session_destroy(h), status::INVALID_STATE.0),
                 }
             }
             assert_attempted(&[0, 1]);
             assert!(channels.iter().all(|&(ch, _)| matches!(
-                unsafe { test_iface_registry() }.channel_state(ch),
-                UvmChannelState::Retiring
+                unsafe { test_iface_registry() }.channel_state(ch), UvmChannelState::Retiring
             )));
             // Scoped destroy does not overwrite the worker's saved cursor (0 -> [0, 1] -> [2, 3]).
             unsafe { nv_rs_uvm_reclaim_backings() };
@@ -26645,44 +24942,25 @@ mod tests {
             // A second scoped destroy while the worker cursor is at slot 2 must not reset it.
             if scope_index == 0 {
                 let extra_tsg = unsafe { test_iface_registry() }
-                    .tsg_allocate(
-                        vas,
-                        UvmGpuTsgAllocParams {
-                            engine_type: 1,
-                            engine_index: 0,
-                        },
-                    )
+                    .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                     .unwrap();
                 let mut extra_channels = [0u64; 3];
                 let mut extra_ccsr = [0u64; 3];
                 for i in 0..3 {
                     let (mut runlist, mut chid, mut bar0) = (0, 0, 0);
                     let phys = 0x20000 + i as u64 * 0x3000;
-                    assert_eq!(
-                        unsafe {
-                            nv_rs_uvm_iface_channel_allocate(
-                                extra_tsg,
-                                &params,
-                                phys,
-                                phys + 0x1000,
-                                0x2000,
-                                &mut extra_channels[i],
-                                &mut runlist,
-                                &mut chid,
-                                &mut bar0,
-                            )
-                        },
-                        status::OK.0
-                    );
+                    assert_eq!(unsafe {
+                        nv_rs_uvm_iface_channel_allocate(
+                            extra_tsg, &params, phys, phys + 0x1000, 0x2000,
+                            &mut extra_channels[i], &mut runlist, &mut chid, &mut bar0,
+                        )
+                    }, status::OK.0);
                     extra_ccsr[i] = CCSR_BASE + 4 + 8 * u64::from(chid);
                 }
                 mock.with(|m| {
                     let _ = core::mem::take(&mut m.reg_writes);
                 });
-                assert_eq!(
-                    unsafe { nv_rs_uvm_iface_tsg_destroy(extra_tsg) },
-                    status::INVALID_STATE.0
-                );
+                assert_eq!(unsafe { nv_rs_uvm_iface_tsg_destroy(extra_tsg) }, status::INVALID_STATE.0);
                 assert_eq!(
                     mock.with(|m| attempted(&core::mem::take(&mut m.reg_writes))),
                     extra_ccsr[..2]
@@ -26696,16 +24974,9 @@ mod tests {
                 for _ in 0..5 {
                     unsafe { nv_rs_uvm_reclaim_backings() };
                 }
-                assert!(channels
-                    .iter()
-                    .all(|&(ch, _)| !unsafe { test_iface_registry() }.has_channel(ch)));
-                assert!(extra_channels
-                    .iter()
-                    .all(|&ch| !unsafe { test_iface_registry() }.has_channel(ch)));
-                assert_eq!(
-                    unsafe { test_iface_registry() }.channel_allocate(tsg, params),
-                    Err(status::INVALID_OBJECT_HANDLE)
-                );
+                assert!(channels.iter().all(|&(ch, _)| !unsafe { test_iface_registry() }.has_channel(ch)));
+                assert!(extra_channels.iter().all(|&ch| !unsafe { test_iface_registry() }.has_channel(ch)));
+                assert_eq!(unsafe { test_iface_registry() }.channel_allocate(tsg, params), Err(status::INVALID_OBJECT_HANDLE));
                 assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_some());
                 continue;
             }
@@ -26713,18 +24984,10 @@ mod tests {
             for indices in [&[4, 0][..], &[1, 2], &[3]] {
                 unsafe { nv_rs_uvm_reclaim_backings() };
                 assert_attempted(indices);
-                assert!(indices
-                    .iter()
-                    .all(|&i| !unsafe { test_iface_registry() }.has_channel(channels[i].0)));
+                assert!(indices.iter().all(|&i| !unsafe { test_iface_registry() }.has_channel(channels[i].0)));
             }
-            assert_eq!(
-                unsafe { test_iface_registry() }.channel_allocate(tsg, params),
-                Err(status::INVALID_OBJECT_HANDLE)
-            );
-            assert_eq!(
-                unsafe { test_iface_registry() }.vas_hw_roots(vas).is_some(),
-                scope_index == 0
-            );
+            assert_eq!(unsafe { test_iface_registry() }.channel_allocate(tsg, params), Err(status::INVALID_OBJECT_HANDLE));
+            assert_eq!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_some(), scope_index == 0);
         }
     }
 
@@ -26732,13 +24995,11 @@ mod tests {
     #[test]
     fn uvm_session_destroy_returns_busy_retry_when_deferred_beyond_batch_limit() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_session_destroy,
-            nv_rs_uvm_reclaim_backings, test_iface_registry,
+            nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_session_destroy, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
-        use nv_rs_core::uvm::interface_dispatch::{
-            UvmChannelState, MAX_UVM_SESSIONS, MAX_UVM_SESSION_COMPLETIONS,
-        };
+        use nv_rs_core::uvm::interface_dispatch::{MAX_UVM_SESSIONS, MAX_UVM_SESSION_COMPLETIONS, UvmChannelState};
 
         let mock = MockPraminGuard::install();
         let fixture = UvmFfiFixture::new();
@@ -26755,19 +25016,9 @@ mod tests {
         };
         let (vas, _device, session) = fixture.create_vas_with_parents(pde3, pde0);
         let tsg = unsafe { test_iface_registry() }
-            .tsg_allocate(
-                vas,
-                UvmGpuTsgAllocParams {
-                    engine_type: 1,
-                    engine_index: 0,
-                },
-            )
+            .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
             .unwrap();
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         let channels: [u64; 3] = core::array::from_fn(|i| {
             let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
             let phys = 0x8000 + i as u64 * 0x3000;
@@ -26805,24 +25056,15 @@ mod tests {
         assert!(!unsafe { test_iface_registry() }.has_channel(channels[2]));
         assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_none());
         assert!(!unsafe { test_iface_registry() }.has_session(session));
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(session) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(session) },
             status::INVALID_OBJECT_HANDLE.0
         );
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(0) },
-            status::INVALID_OBJECT_HANDLE.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(0) }, status::INVALID_OBJECT_HANDLE.0);
 
         let (session, _) = unsafe { test_iface_registry() }.session_create().unwrap();
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(session) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(session) },
             status::INVALID_OBJECT_HANDLE.0
@@ -26832,13 +25074,7 @@ mod tests {
         let defer = |base_phys: u64| {
             let (vas_n, _dev_n, sess_n) = fixture.create_vas_with_parents(pde3, pde0);
             let tsg_n = unsafe { test_iface_registry() }
-                .tsg_allocate(
-                    vas_n,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
+                .tsg_allocate(vas_n, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                 .unwrap();
             for i in 0..3u64 {
                 let (mut ch, mut rl, mut id, mut bar0) = (0, 0, 0, 0);
@@ -26860,10 +25096,7 @@ mod tests {
                     status::OK.0
                 );
             }
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_session_destroy(sess_n) },
-                status::BUSY_RETRY.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(sess_n) }, status::BUSY_RETRY.0);
             sess_n
         };
         let complete = |base_phys| {
@@ -26875,19 +25108,13 @@ mod tests {
         assert!(!unsafe { test_iface_registry() }.has_session(session_a));
         for round in 0..64u64 {
             let session_b = complete(0x40000 + round * 0x10000);
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_session_destroy(session_b) },
-                status::OK.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session_b) }, status::OK.0);
             assert_eq!(
                 unsafe { nv_rs_uvm_iface_session_destroy(session_b) },
                 status::INVALID_OBJECT_HANDLE.0
             );
         }
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(session_a) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session_a) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(session_a) },
             status::INVALID_OBJECT_HANDLE.0
@@ -26905,10 +25132,7 @@ mod tests {
         );
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(unsafe { test_iface_registry() }.has_session(deferred));
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(deferred) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(deferred) }, status::OK.0);
         assert!(!unsafe { test_iface_registry() }.has_session(deferred));
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(deferred) },
@@ -26916,10 +25140,7 @@ mod tests {
         );
         let (replacement, _) = unsafe { test_iface_registry() }.session_create().unwrap();
         for handle in held.iter().chain(&live).copied().chain([replacement]) {
-            assert_eq!(
-                unsafe { nv_rs_uvm_iface_session_destroy(handle) },
-                status::OK.0
-            );
+            assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(handle) }, status::OK.0);
         }
     }
 
@@ -26929,52 +25150,26 @@ mod tests {
         use crate::uvm_interface_ffi::{nv_rs_uvm_iface_session_destroy, test_iface_registry};
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
         use nv_rs_core::uvm::interface_dispatch::{
-            UvmChannelScope, UvmChannelState, UvmDestroyParent, MAX_UVM_SESSION_COMPLETIONS,
+            MAX_UVM_SESSION_COMPLETIONS, UvmChannelScope, UvmChannelState, UvmDestroyParent,
         };
 
         let fixture = UvmFfiFixture::new();
         let (vas, _, session) = fixture.create_vas_with_parents(0, 0);
         let iface = unsafe { test_iface_registry() };
-        let tsg = iface
-            .tsg_allocate(
-                vas,
-                UvmGpuTsgAllocParams {
-                    engine_type: 1,
-                    engine_index: 0,
-                },
-            )
-            .unwrap();
-        let params = UvmGpuChannelAllocParams {
-            num_gp_fifo_entries: 1024,
-            gp_fifo_loc: 1,
-            gp_put_loc: 1,
-        };
+        let tsg = iface.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+        let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
         let channel = iface.channel_allocate(tsg, params).unwrap();
         let held: [u64; MAX_UVM_SESSION_COMPLETIONS] = core::array::from_fn(|_| {
             let (handle, _) = iface.session_create().unwrap();
-            iface
-                .begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(
-                    handle,
-                )))
-                .unwrap();
+            iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(handle))).unwrap();
             assert_eq!(iface.complete_retiring_session(handle, |_| {}), status::OK);
             handle
         });
-        iface
-            .begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(
-                session,
-            )))
-            .unwrap();
+        iface.begin_channel_scope_destroy(UvmChannelScope::Parent(UvmDestroyParent::Session(session))).unwrap();
         assert!(iface.session_is_retiring(session));
-        assert!(matches!(
-            iface.channel_state(channel),
-            UvmChannelState::Retiring
-        ));
+        assert!(matches!(iface.channel_state(channel), UvmChannelState::Retiring));
 
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(session) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(session) }, status::OK.0);
         let iface = unsafe { test_iface_registry() };
         assert!(!iface.has_channel(channel));
         assert!(!iface.has_session(session));
@@ -27005,10 +25200,7 @@ mod tests {
         let acknowledged = defer();
         let unacknowledged = defer();
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(acknowledged) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(acknowledged) }, status::OK.0);
         assert_eq!(
             unsafe { nv_rs_uvm_iface_session_destroy(acknowledged) },
             status::INVALID_OBJECT_HANDLE.0
@@ -27030,10 +25222,7 @@ mod tests {
 
         let next = defer();
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_session_destroy(next) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_session_destroy(next) }, status::OK.0);
 
         let retiring_at_shutdown = defer();
         unsafe {
@@ -27050,8 +25239,8 @@ mod tests {
     #[test]
     fn uvm_root_reclaim_retries_checked_invalidation_on_active_engine() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory,
-            nv_rs_uvm_reclaim_backings, test_iface_registry, test_system_root_backings,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings,
+            test_iface_registry, test_system_root_backings,
         };
 
         let mock = MockPraminGuard::install();
@@ -27073,14 +25262,9 @@ mod tests {
             status::OK.0,
         );
         mock.with(|m| m.fail_tlb_remaining = 1);
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_address_space_destroy(vas) },
-            status::INVALID_STATE.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_address_space_destroy(vas) }, status::INVALID_STATE.0);
         assert!(unsafe { test_iface_registry() }.vas_hw_roots(vas).is_none());
-        let pinned = || unsafe {
-            (*fixture.pool).uvm_system_root_in_use(UvmFfiFixture::GPU_ID, system_root(dma))
-        };
+        let pinned = || unsafe { (*fixture.pool).uvm_system_root_in_use(UvmFfiFixture::GPU_ID, system_root(dma)) };
         assert!(pinned());
         assert_eq!(test_system_root_backings(), 1);
 
@@ -27103,12 +25287,10 @@ mod tests {
     #[test]
     fn uvm_reclaim_finishes_teardown_when_the_last_channel_retires() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate,
-            nv_rs_uvm_iface_device_destroy, nv_rs_uvm_iface_filter_live_channels,
-            nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_session_destroy,
-            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings,
-            reclaim_retired_engine_backings, test_iface_registry, test_system_root_backings,
-            TEST_FREED_BRIDGE_PAGES,
+            nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_device_destroy,
+            nv_rs_uvm_iface_filter_live_channels, nv_rs_uvm_iface_retain_channel_pages, nv_rs_uvm_iface_session_destroy,
+            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_reclaim_backings, reclaim_retired_engine_backings,
+            test_iface_registry, test_system_root_backings, TEST_FREED_BRIDGE_PAGES,
         };
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
@@ -27140,38 +25322,18 @@ mod tests {
                 engine.vram_floor = 0x1000_0000;
                 engine.vram_cursor = 0x1200_0000;
                 engine.runlist_bufs[0] = [0x4_0000, 0x6_0000];
-                crate::rmapi_node::uvm_hw_create_vas(GPU)
-                    .unwrap()
-                    .map(|(pde3, pde0, _)| (pde3, pde0))
-                    .unwrap()
+                crate::rmapi_node::uvm_hw_create_vas(GPU).unwrap().map(|(pde3, pde0, _)| (pde3, pde0)).unwrap()
             };
             let (vas, device, session) = fixture.create_vas_with_parents(pde3, pde0);
-            let tsg_params = UvmGpuTsgAllocParams {
-                engine_type: 1,
-                engine_index: 0,
-            };
-            let tsg = unsafe { test_iface_registry() }
-                .tsg_allocate(vas, tsg_params)
-                .unwrap();
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let tsg_params = UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 };
+            let tsg = unsafe { test_iface_registry() }.tsg_allocate(vas, tsg_params).unwrap();
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let allocate = |userd, gpfifo| {
                 let (mut channel, mut runlist, mut chid, mut bar0) = (0, 0, 0, 0);
                 assert_eq!(
                     unsafe {
                         nv_rs_uvm_iface_channel_allocate(
-                            tsg,
-                            &params,
-                            userd,
-                            gpfifo,
-                            0x2000,
-                            &mut channel,
-                            &mut runlist,
-                            &mut chid,
-                            &mut bar0,
+                            tsg, &params, userd, gpfifo, 0x2000, &mut channel, &mut runlist, &mut chid, &mut bar0,
                         )
                     },
                     status::OK.0,
@@ -27183,9 +25345,7 @@ mod tests {
             let take_freed = || TEST_FREED_BRIDGE_PAGES.with_borrow_mut(core::mem::take);
             let mut dma = 0;
             assert_eq!(
-                unsafe {
-                    nv_rs_uvm_iface_set_page_directory(vas, 0x1000_0000, 4, false, 0, &mut dma)
-                },
+                unsafe { nv_rs_uvm_iface_set_page_directory(vas, 0x1000_0000, 4, false, 0, &mut dma) },
                 status::OK.0,
             );
             assert_eq!(test_system_root_backings(), 1);
@@ -27213,13 +25373,9 @@ mod tests {
             });
             unsafe {
                 match destroy {
-                    Destroy::AddressSpace => {
-                        assert_eq!(nv_rs_uvm_iface_address_space_destroy(vas), expected.0)
-                    }
+                    Destroy::AddressSpace => assert_eq!(nv_rs_uvm_iface_address_space_destroy(vas), expected.0),
                     Destroy::Device => nv_rs_uvm_iface_device_destroy(device),
-                    Destroy::Session => {
-                        assert_eq!(nv_rs_uvm_iface_session_destroy(session), expected.0)
-                    }
+                    Destroy::Session => assert_eq!(nv_rs_uvm_iface_session_destroy(session), expected.0),
                 }
             }
             let mut state = u8::MAX;
@@ -27229,9 +25385,7 @@ mod tests {
             );
             assert_eq!(state, UvmChannelState::Retiring as u8);
             assert_eq!(
-                unsafe {
-                    nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000)
-                },
+                unsafe { nv_rs_uvm_iface_retain_channel_pages(pending, 0x4000, 0x1000, 0x8000, 0x2000) },
                 status::OK.0
             );
             let iface = unsafe { test_iface_registry() };
@@ -27242,34 +25396,15 @@ mod tests {
             assert!(iface.channel_hw_info(pending).is_none());
             assert!(iface.channel_gpfifo_mapping(pending).is_some());
             if destroy != Destroy::AddressSpace {
-                assert_eq!(
-                    iface
-                        .address_space_create(device, 0, 0x1000, false)
-                        .unwrap_err(),
-                    status::INVALID_STATE
-                );
+                assert_eq!(iface.address_space_create(device, 0, 0x1000, false).unwrap_err(), status::INVALID_STATE);
             }
             if destroy == Destroy::Session {
-                assert_eq!(
-                    iface.device_create(session, &[42; 16]),
-                    Err(status::INVALID_STATE)
-                );
+                assert_eq!(iface.device_create(session, &[42; 16]), Err(status::INVALID_STATE));
             }
-            assert_eq!(
-                iface.tsg_allocate(vas, tsg_params),
-                Err(status::INVALID_STATE)
-            );
-            assert_eq!(
-                iface.channel_allocate(tsg, params),
-                Err(status::INVALID_STATE)
-            );
+            assert_eq!(iface.tsg_allocate(vas, tsg_params), Err(status::INVALID_STATE));
+            assert_eq!(iface.channel_allocate(tsg, params), Err(status::INVALID_STATE));
             assert_eq!(test_system_root_backings(), 1);
-            assert!(
-                !unsafe { &(*fixture.pool).engines[0] }
-                    .unresolved_pd_migrations
-                    .as_slice()[0]
-                    .abandoned
-            );
+            assert!(!unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.as_slice()[0].abandoned);
 
             assert!(take_freed().is_empty());
             if keep_failing {
@@ -27296,19 +25431,11 @@ mod tests {
             assert!(!iface.has_channel(pending));
             assert!(!iface.has_channel(sibling));
             assert!(iface.vas_hw_roots(vas).is_none());
-            assert_eq!(
-                iface.device_hw_ids(device).is_some(),
-                destroy == Destroy::AddressSpace
-            );
+            assert_eq!(iface.device_hw_ids(device).is_some(), destroy == Destroy::AddressSpace);
             if destroy == Destroy::Session {
-                assert_eq!(
-                    iface.device_create(session, &[42; 16]),
-                    Err(NV_ERR_INVALID_OBJECT_HANDLE)
-                );
+                assert_eq!(iface.device_create(session, &[42; 16]), Err(NV_ERR_INVALID_OBJECT_HANDLE));
             }
-            assert!(unsafe { &(*fixture.pool).engines[0] }
-                .unresolved_pd_migrations
-                .is_empty());
+            assert!(unsafe { &(*fixture.pool).engines[0] }.unresolved_pd_migrations.is_empty());
             assert_eq!(test_system_root_backings(), 0);
             assert_eq!(take_freed(), [(0x4000, 0x1000), (0x8000, 0x2000)]);
         }
@@ -27325,10 +25452,7 @@ mod tests {
 
         const GPU: u32 = UvmFfiFixture::GPU_ID;
         const FLOOR: u64 = 0x1000_0000;
-        for arch_mode in [
-            EngineArchMode::VoltaGv100,
-            EngineArchMode::Pascal(ChipId::Gp100),
-        ] {
+        for arch_mode in [EngineArchMode::VoltaGv100, EngineArchMode::Pascal(ChipId::Gp100)] {
             let mock = MockPraminGuard::install();
             let fixture = UvmFfiFixture::new();
             let (_, device, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
@@ -27336,14 +25460,7 @@ mod tests {
                 let mut vas = 0u64;
                 let mut info: UvmGpuAddressSpaceInfo = unsafe { core::mem::zeroed() };
                 let rc = unsafe {
-                    nv_rs_uvm_iface_address_space_create(
-                        device,
-                        0,
-                        1 << 49,
-                        false,
-                        &mut vas,
-                        &mut info,
-                    )
+                    nv_rs_uvm_iface_address_space_create(device, 0, 1 << 49, false, &mut vas, &mut info)
                 };
                 (rc, vas)
             };
@@ -27383,12 +25500,9 @@ mod tests {
     fn uvm_native_va_space_rejects_operations_after_engine_restart() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_channel_allocate, nv_rs_uvm_iface_memory_alloc_sys,
-            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory,
-            test_iface_registry,
+            nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory, test_iface_registry,
         };
-        use nv_rs_core::uvm::interface_abi::{
-            UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams,
-        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
 
         const GPU: u32 = UvmFfiFixture::GPU_ID;
         let mock = MockPraminGuard::install();
@@ -27407,73 +25521,33 @@ mod tests {
         let vas = fixture.create_vas(pde3, pde0);
         let tsg = unsafe {
             test_iface_registry()
-                .tsg_allocate(
-                    vas,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
+                .tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                 .unwrap()
         };
         let check_stale = || unsafe {
             let mut alloc_info: UvmGpuAllocInfo = core::mem::zeroed();
             let mut va = u64::MAX;
             assert_eq!(
-                nv_rs_uvm_iface_memory_alloc_sys(
-                    vas,
-                    0x1000,
-                    &0x8000,
-                    1,
-                    &mut va,
-                    &mut alloc_info,
-                    0
-                ),
+                nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, &0x8000, 1, &mut va, &mut alloc_info, 0),
                 status::INVALID_STATE.0
             );
             assert_eq!(va, 0);
-            let params = UvmGpuChannelAllocParams {
-                num_gp_fifo_entries: 1024,
-                gp_fifo_loc: 1,
-                gp_put_loc: 1,
-            };
+            let params = UvmGpuChannelAllocParams { num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1 };
             let (mut channel, mut runlist, mut chid, mut bar0) = (u64::MAX, 0, 0, 0);
             assert_eq!(
                 nv_rs_uvm_iface_channel_allocate(
-                    tsg,
-                    &params,
-                    0x4000,
-                    0x8000,
-                    0x2000,
-                    &mut channel,
-                    &mut runlist,
-                    &mut chid,
-                    &mut bar0,
+                    tsg, &params, 0x4000, 0x8000, 0x2000, &mut channel, &mut runlist, &mut chid, &mut bar0,
                 ),
                 status::INVALID_STATE.0
             );
             assert_eq!((channel, runlist, chid, bar0), (0, 0, 0, 0));
             assert_eq!(
-                crate::rmapi_node::uvm_hw_bind_ce_channel(
-                    GPU,
-                    first_lifetime,
-                    64,
-                    pde3,
-                    0x1_0000_0000,
-                    1024,
-                    0x4000
-                ),
+                crate::rmapi_node::uvm_hw_bind_ce_channel(GPU, first_lifetime, 64, pde3, 0x1_0000_0000, 1024, 0x4000),
                 Err((status::INVALID_STATE, None))
             );
             let mut dma = 0;
-            assert_eq!(
-                nv_rs_uvm_iface_set_page_directory(vas, 0x9000, 4, true, 0, &mut dma),
-                status::INVALID_STATE.0
-            );
-            assert_eq!(
-                nv_rs_uvm_iface_unset_page_directory(vas),
-                status::INVALID_STATE.0
-            );
+            assert_eq!(nv_rs_uvm_iface_set_page_directory(vas, 0x9000, 4, true, 0, &mut dma), status::INVALID_STATE.0);
+            assert_eq!(nv_rs_uvm_iface_unset_page_directory(vas), status::INVALID_STATE.0);
             assert_eq!(dma, 0);
         };
 
@@ -27485,10 +25559,7 @@ mod tests {
         let before = mock.with(|m| (m.vram.clone(), m.tlb_commands.len(), m.runlist_writes.len()));
         let cursor = unsafe { (*fixture.pool).engines[0].vram_cursor };
         check_stale();
-        assert_eq!(
-            mock.with(|m| (m.vram.clone(), m.tlb_commands.len(), m.runlist_writes.len())),
-            before
-        );
+        assert_eq!(mock.with(|m| (m.vram.clone(), m.tlb_commands.len(), m.runlist_writes.len())), before);
         assert_eq!(unsafe { (*fixture.pool).engines[0].vram_cursor }, cursor);
     }
 
@@ -27496,8 +25567,8 @@ mod tests {
     #[test]
     fn uvm_sysmem_ffi_holds_the_va_until_a_failed_map_retires() {
         use crate::uvm_interface_ffi::{
-            nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_free,
-            nv_rs_uvm_reclaim_backings, test_iface_registry,
+            nv_rs_uvm_iface_memory_alloc_sys, nv_rs_uvm_iface_memory_free, nv_rs_uvm_reclaim_backings,
+            test_iface_registry,
         };
         use nv_rs_core::uvm::interface_abi::UvmGpuAllocInfo;
         use nv_rs_core::uvm::interface_dispatch::UVM_HW_PDE0_WINDOW_BASE;
@@ -27518,15 +25589,11 @@ mod tests {
         let alloc = || {
             let mut va = u64::MAX;
             let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
-            let st = unsafe {
-                nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, &0x8000, 1, &mut va, &mut info, 0)
-            };
+            let st = unsafe { nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, &0x8000, 1, &mut va, &mut info, 0) };
             assert_eq!(info.h_phys_handle != 0, st == status::OK.0);
             (st, va)
         };
-        let next_va = || unsafe {
-            test_iface_registry().alloc_internal_gpu_va(UvmFfiFixture::GPU_ID, 0x1000, 0x1000)
-        };
+        let next_va = || unsafe { test_iface_registry().alloc_internal_gpu_va(UvmFfiFixture::GPU_ID, 0x1000, 0x1000) };
         assert_eq!(alloc(), (status::OK.0, UVM_HW_PDE0_WINDOW_BASE));
         assert_eq!(next_va(), Some(UVM_HW_PDE0_WINDOW_BASE + 0x1000));
         unsafe { nv_rs_uvm_iface_memory_free(vas, UVM_HW_PDE0_WINDOW_BASE) };
@@ -27578,48 +25645,19 @@ mod tests {
         let (client, dev) = (1, 2);
         {
             let mut bound = Bound {
-                classes: &mut node.classes,
-                gpus: &mut node.gpus,
-                os: &mut NoOs,
-                engine: &mut NoEngine,
-                nested: &mut [],
+                classes: &mut node.classes, gpus: &mut node.gpus,
+                os: &mut NoOs, engine: &mut NoEngine, nested: &mut [],
             };
-            let caller = Caller {
-                owner: 1,
-                pid: 0,
-                admin: true,
-                gpu_access: 1,
-                pinned: false,
-            };
-            let scope = Scope {
-                caller: &caller,
-                owner_of: &|_| Some(1),
-                isolation_of: &|_| Some(1),
-                internal: &|_, _| None,
-            };
-            let object = ObjectRef {
-                client,
-                handle: dev,
-                parent: client,
-                class: 0x80,
-                internal_class: 0x80,
-            };
-            assert_eq!(
-                bound.construct(
-                    &object,
-                    nv_rs_core::resources::lookup(0x80).unwrap(),
-                    &mut [0; 0x38],
-                    &scope
-                ),
-                status::OK
-            );
+            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            let scope = Scope { caller: &caller, owner_of: &|_| Some(1), isolation_of: &|_| Some(1), internal: &|_, _| None };
+            let object = ObjectRef { client, handle: dev, parent: client, class: 0x80, internal_class: 0x80 };
+            assert_eq!(bound.construct(&object, nv_rs_core::resources::lookup(0x80).unwrap(), &mut [0; 0x38], &scope), status::OK);
         }
         let owner = UvmFfiFixture::bridge_client(node, client, &[(client, dev, 0x80)]);
         let vas = fixture.create_vas(0x2000_0000, 0x2000_1000);
         let channel = unsafe {
             let reg = test_iface_registry();
-            reg.set_page_directory(vas, 0x1000_0000, 4, false, 0)
-                .unwrap();
+            reg.set_page_directory(vas, 0x1000_0000, 4, false, 0).unwrap();
             reg.retain_channel(vas, client, dev, owner).unwrap()
         };
 
@@ -27632,51 +25670,18 @@ mod tests {
         let (mut retained, mut token) = (0, null_mut());
         let st = unsafe {
             nv_rs_uvm_iface_retain_channel_instance(
-                vas,
-                client,
-                dev,
-                &mut retained,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                &mut token,
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
-                null_mut(),
+                vas, client, dev, &mut retained, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
+                null_mut(), null_mut(), &mut token, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
             )
         };
         let refused = cfg!(nv_rs_uvm_abi_620);
-        assert_eq!(
-            st,
-            if refused {
-                status::INVALID_CHANNEL.0
-            } else {
-                status::OK.0
-            }
-        );
+        assert_eq!(st, if refused { status::INVALID_CHANNEL.0 } else { status::OK.0 });
         assert_eq!(retained == 0, refused);
         assert!(token.is_null());
         // A handle stored by a caller the server does not let share the object is refused first.
         let stranger = unsafe {
             test_iface_registry()
-                .retain_channel(
-                    vas,
-                    client,
-                    dev,
-                    nv_rs_core::uvm::interface_dispatch::BridgeOwner {
-                        pid: 0,
-                        admin: false,
-                        ..owner
-                    },
-                )
+                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner { pid: 0, admin: false, ..owner })
                 .unwrap()
         };
         assert_eq!(
@@ -27706,8 +25711,7 @@ mod tests {
         let gpu_id = UvmFfiFixture::GPU_ID;
         UvmFfiFixture::add_rm_gpu(node);
 
-        let (client, dev, vas, group, share, ch, userd) =
-            (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
+        let (client, dev, vas, group, share, ch, userd) = (1u32, 2u32, 3u32, 5u32, 6u32, 7u32, 8u32);
         let (pde3, pde0, bundle_phys, pagepool_phys, inst) = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
@@ -27820,11 +25824,7 @@ mod tests {
             ],
         );
         let uvm_vas = fixture.create_vas(pde3, pde0);
-        let retained = unsafe {
-            test_iface_registry()
-                .retain_channel(uvm_vas, client, ch, owner)
-                .unwrap()
-        };
+        let retained = unsafe { test_iface_registry().retain_channel(uvm_vas, client, ch, owner).unwrap() };
 
         let floor = unsafe {
             let eng = &mut (*fixture.pool).engines[0];
@@ -27840,14 +25840,7 @@ mod tests {
         unsafe {
             let eng = &mut (*fixture.pool).engines[0];
             eng.vram_floor = floor;
-            assert!(
-                !node
-                    .classes
-                    .channels
-                    .channel(client, ch)
-                    .unwrap()
-                    .context_bound
-            );
+            assert!(!node.classes.channels.channel(client, ch).unwrap().context_bound);
             for va in [GOLDEN_BUNDLE_CB_VA, GOLDEN_PAGEPOOL_VA] {
                 assert_eq!(eng.walk_v2_pte4k_checked(pde3, va), Ok(None));
             }
@@ -27860,14 +25853,7 @@ mod tests {
             status::INVALID_STATE.0
         );
         unsafe {
-            assert!(
-                !node
-                    .classes
-                    .channels
-                    .channel(client, ch)
-                    .unwrap()
-                    .context_bound
-            );
+            assert!(!node.classes.channels.channel(client, ch).unwrap().context_bound);
             assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0);
             let eng = &(*fixture.pool).engines[0];
             assert!(eng.pending_unmap_invalidation);
@@ -27887,25 +25873,13 @@ mod tests {
         );
         assert!(mock.with(|m| m.tlb_flushes) > tlb_before);
         unsafe {
-            assert!(
-                node.classes
-                    .channels
-                    .channel(client, ch)
-                    .unwrap()
-                    .context_bound
-            );
+            assert!(node.classes.channels.channel(client, ch).unwrap().context_bound);
             assert_eq!(mock.with(|p| p.read64(inst + 0x210)), 0x40_0004);
             let eng = &(*fixture.pool).engines[0];
-            let b_leaf = eng
-                .walk_v2_pte4k_checked(pde3, GOLDEN_BUNDLE_CB_VA)
-                .unwrap()
-                .unwrap();
+            let b_leaf = eng.walk_v2_pte4k_checked(pde3, GOLDEN_BUNDLE_CB_VA).unwrap().unwrap();
             let b_pte = mock.with(|m| m.read64(b_leaf + ((GOLDEN_BUNDLE_CB_VA >> 12) & 0x1ff) * 8));
             assert_eq!((b_pte >> 8) << 12, bundle_phys);
-            let p_leaf = eng
-                .walk_v2_pte4k_checked(pde3, GOLDEN_PAGEPOOL_VA)
-                .unwrap()
-                .unwrap();
+            let p_leaf = eng.walk_v2_pte4k_checked(pde3, GOLDEN_PAGEPOOL_VA).unwrap().unwrap();
             let p_pte = mock.with(|m| m.read64(p_leaf + ((GOLDEN_PAGEPOOL_VA >> 12) & 0x1ff) * 8));
             assert_eq!((p_pte >> 8) << 12, pagepool_phys);
             assert_eq!(nv_rs_uvm_iface_release_channel(retained), status::OK.0);
@@ -27957,9 +25931,7 @@ mod tests {
         let page = 0x20_0000u64;
         let mut va = 0u64;
         assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_memory_alloc_sys(vas, 4096, &page, 1, &mut va, &mut info, cpu_ptr)
-            },
+            unsafe { nv_rs_uvm_iface_memory_alloc_sys(vas, 4096, &page, 1, &mut va, &mut info, cpu_ptr) },
             status::OK.0
         );
 
@@ -27977,10 +25949,7 @@ mod tests {
         // Once unmap succeeds, backing is freed and no further delayed retry is queued.
         mock.with(|m| m.fail_tlb_flush = false);
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.clone()),
-            [cpu_ptr]
-        );
+        assert_eq!(TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.clone()), [cpu_ptr]);
         assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
     }
 
@@ -28019,13 +25988,7 @@ mod tests {
             let h = reg.access_bits_buf_alloc(dev1).unwrap();
             assert!(reg.access_bits_buf_set_gsp_backed(dev1, h, 101));
             let tsg = reg
-                .tsg_allocate(
-                    vas1,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
+                .tsg_allocate(vas1, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                 .unwrap();
             let params = UvmGpuChannelAllocParams {
                 num_gp_fifo_entries: 1024,
@@ -28058,10 +26021,7 @@ mod tests {
         mock.with(|m| m.engine_status_read = Ok(0));
         TEST_RETIREMENT_RETRY_COUNT.with(|c| c.set(0));
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            take_test_access_bits_calls(),
-            [(UvmFfiFixture::GPU_ID, 101, ab1)]
-        );
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 101, ab1)]);
         assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
 
         // Retry with same session succeeding discards the record.
@@ -28073,10 +26033,7 @@ mod tests {
             calls: Vec::new(),
         }));
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            take_test_access_bits_calls(),
-            [(UvmFfiFixture::GPU_ID, 101, ab1)]
-        );
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 101, ab1)]);
         assert_eq!(TEST_RETIREMENT_RETRY_COUNT.with(|c| c.get()), 1);
         unsafe { nv_rs_uvm_reclaim_backings() };
         assert!(take_test_access_bits_calls().is_empty());
@@ -28089,13 +26046,7 @@ mod tests {
             let h = reg.access_bits_buf_alloc(dev2).unwrap();
             assert!(reg.access_bits_buf_set_gsp_backed(dev2, h, 202));
             let tsg = reg
-                .tsg_allocate(
-                    vas2,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
+                .tsg_allocate(vas2, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 })
                 .unwrap();
             let params = UvmGpuChannelAllocParams {
                 num_gp_fifo_entries: 1024,
@@ -28126,10 +26077,7 @@ mod tests {
         );
         mock.with(|m| m.engine_status_read = Ok(0));
         unsafe { nv_rs_uvm_reclaim_backings() };
-        assert_eq!(
-            take_test_access_bits_calls(),
-            [(UvmFfiFixture::GPU_ID, 202, ab2)]
-        );
+        assert_eq!(take_test_access_bits_calls(), [(UvmFfiFixture::GPU_ID, 202, ab2)]);
 
         set_test_access_bits_session(Some(TestAccessBitsSessionState {
             gpu_id: UvmFfiFixture::GPU_ID,
@@ -28152,12 +26100,8 @@ mod tests {
             nv_rs_uvm_iface_set_page_directory, nv_rs_uvm_iface_unset_page_directory,
             test_iface_registry, test_system_root_backings, test_system_root_dma,
         };
-        use nv_rs_core::uvm::interface_abi::{
-            UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams,
-        };
-        use nv_rs_core::uvm::interface_dispatch::{
-            NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED,
-        };
+        use nv_rs_core::uvm::interface_abi::{UvmGpuAllocInfo, UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use nv_rs_core::uvm::interface_dispatch::{NV_ERR_INVALID_OBJECT_HANDLE, NV_ERR_NOT_SUPPORTED};
 
         const GPU_ID: u32 = UvmFfiFixture::GPU_ID;
         const PAGES: [u64; 1] = [0x1000];
@@ -28177,7 +26121,7 @@ mod tests {
             eng.vram_cursor = cursor;
             let (default, pde0) = eng.uvm_create_vas().unwrap();
             let target = eng.alloc_vram(0x1000, 0x1000).unwrap();
-            let inst = eng.alloc_vram(0x1000, 0x1000).unwrap();
+            let inst   = eng.alloc_vram(0x1000, 0x1000).unwrap();
             eng.pramin_write64(inst + 0x200, default | 0xc00);
             eng.pramin_write64(inst + 0x2a0, default | 0xc00);
             for slot in 0..4 {
@@ -28188,39 +26132,18 @@ mod tests {
         let vas = fixture.create_vas(default, pde0);
         let channel = unsafe {
             let reg = test_iface_registry();
-            let tsg = reg
-                .tsg_allocate(
-                    vas,
-                    UvmGpuTsgAllocParams {
-                        engine_type: 1,
-                        engine_index: 0,
-                    },
-                )
-                .unwrap();
-            let channel = reg
-                .channel_allocate(
-                    tsg,
-                    UvmGpuChannelAllocParams {
-                        num_gp_fifo_entries: 1024,
-                        gp_fifo_loc: 1,
-                        gp_put_loc: 1,
-                    },
-                )
-                .unwrap();
-            reg.channel_set_hw(channel, GPU_ID, 0, 1, inst, 0x2000)
-                .unwrap();
+            let tsg = reg.tsg_allocate(vas, UvmGpuTsgAllocParams { engine_type: 1, engine_index: 0 }).unwrap();
+            let channel = reg.channel_allocate(tsg, UvmGpuChannelAllocParams {
+                num_gp_fifo_entries: 1024, gp_fifo_loc: 1, gp_put_loc: 1,
+            }).unwrap();
+            reg.channel_set_hw(channel, GPU_ID, 0, 1, inst, 0x2000).unwrap();
             channel
         };
 
         let set = |phys, vidmem| {
             let mut dma = 0;
-            let result =
-                unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, vidmem, 0, &mut dma) };
-            let expected = if vidmem {
-                phys
-            } else {
-                test_system_root_dma(phys)
-            };
+            let result = unsafe { nv_rs_uvm_iface_set_page_directory(vas, phys, 4, vidmem, 0, &mut dma) };
+            let expected = if vidmem { phys } else { test_system_root_dma(phys) };
             assert_eq!(dma, if result == status::OK.0 { expected } else { 0 });
             NvStatus(result)
         };
@@ -28266,10 +26189,7 @@ mod tests {
         assert_eq!(set(sysmem_phys, false), status::INVALID_STATE);
         assert_eq!(active(), video_root(default));
         assert_eq!(test_system_root_backings(), 1);
-        assert_eq!(
-            mock.with(|m| m.read64(inst + 0x200)),
-            inst_pdb_value(sysmem)
-        );
+        assert_eq!(mock.with(|m| m.read64(inst + 0x200)), inst_pdb_value(sysmem));
         mock.with(|m| m.fail_write_phys = None);
         assert_eq!(unset(), status::OK);
         assert_eq!(test_system_root_backings(), 0);
@@ -28282,33 +26202,17 @@ mod tests {
         assert_eq!(test_system_root_backings(), 1);
         let mut va = 0;
         let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
-        assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_memory_alloc_sys(
-                    vas,
-                    0x1000,
-                    PAGES.as_ptr(),
-                    1,
-                    &mut va,
-                    &mut info,
-                    0,
-                )
-            },
-            NV_ERR_NOT_SUPPORTED.0
-        );
-        assert_eq!(
-            unsafe {
-                nv_rs_uvm_iface_memory_alloc_sys(vas, 0, PAGES.as_ptr(), 1, &mut va, &mut info, 0)
-            },
-            status::INVALID_ARGUMENT.0
-        );
+        assert_eq!(unsafe {
+            nv_rs_uvm_iface_memory_alloc_sys(vas, 0x1000, PAGES.as_ptr(), 1, &mut va, &mut info, 0)
+        }, NV_ERR_NOT_SUPPORTED.0);
+        assert_eq!(unsafe {
+            nv_rs_uvm_iface_memory_alloc_sys(vas, 0, PAGES.as_ptr(), 1, &mut va, &mut info, 0)
+        }, status::INVALID_ARGUMENT.0);
         assert_eq!(va, 0);
         assert_eq!(info.h_phys_handle, 0);
         let mut cpu = 0;
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_memory_cpu_map(vas, EXPECTED_ALLOC_VA, 0x1000, &mut cpu) },
-            NV_ERR_INVALID_OBJECT_HANDLE.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_cpu_map(vas, EXPECTED_ALLOC_VA, 0x1000, &mut cpu) },
+            NV_ERR_INVALID_OBJECT_HANDLE.0);
 
         assert_eq!(set(target, true), status::OK);
         assert_eq!(active(), video_root(target));
@@ -28332,44 +26236,25 @@ mod tests {
         });
 
         info.b_contiguous_phys_alloc = 1;
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) },
-            status::OK.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) }, status::OK.0);
         let original_offset = info.gpu_phys_offset;
         assert_eq!(set(original_offset + 0x1000, true), status::OK);
         unsafe { nv_rs_uvm_iface_memory_free(vas, va) };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_memory_cpu_map(vas, va, 0x2000, &mut cpu) },
-            NV_ERR_INVALID_OBJECT_HANDLE.0
-        );
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_cpu_map(vas, va, 0x2000, &mut cpu) },
+            NV_ERR_INVALID_OBJECT_HANDLE.0);
 
         let mut gap = info;
         gap.b_contiguous_phys_alloc = 0;
-        unsafe {
-            test_iface_registry()
-                .memory_alloc_sys(vas, (1 << 32) - 0x2000, &mut gap)
-                .unwrap()
-        };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) },
-            status::OK.0
-        );
+        unsafe { test_iface_registry().memory_alloc_sys(vas, (1 << 32) - 0x2000, &mut gap).unwrap() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) }, status::OK.0);
         assert_eq!(info.gpu_phys_offset, original_offset + 0x2000);
         unsafe { nv_rs_uvm_iface_memory_free(vas, va) };
 
         assert_eq!(unset(), status::OK);
         assert!(!unsafe { test_iface_registry().reclaim_pending_fb_frees(|_, _| true) });
 
-        unsafe {
-            test_iface_registry()
-                .memory_alloc_sys(vas, (1 << 32) - 0x4000, &mut gap)
-                .unwrap()
-        };
-        assert_eq!(
-            unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) },
-            status::OK.0
-        );
+        unsafe { test_iface_registry().memory_alloc_sys(vas, (1 << 32) - 0x4000, &mut gap).unwrap() };
+        assert_eq!(unsafe { nv_rs_uvm_iface_memory_alloc_fb(vas, 0x2000, &mut va, &mut info) }, status::OK.0);
         assert_eq!(info.gpu_phys_offset, original_offset);
         assert_eq!(set(original_offset + 0x1000, true), status::OK);
         mock.with(|m| m.fail_tlb_flush = true);
@@ -28381,17 +26266,14 @@ mod tests {
             assert_eq!(reg.channel_destroy(channel), status::OK);
             assert_eq!(reg.address_space_destroy(vas), status::OK);
             assert!(reg.reclaim_pending_fb_frees(|_, _| true));
-            assert_eq!(
-                reg.memory_cpu_map(vas, va, 0x2000),
-                Err(NV_ERR_INVALID_OBJECT_HANDLE)
-            );
+            assert_eq!(reg.memory_cpu_map(vas, va, 0x2000), Err(NV_ERR_INVALID_OBJECT_HANDLE));
         }
     }
 
     #[test]
     fn uvm_set_page_directory_migrates_more_than_32_channels() {
-        use crate::uvm_interface_ffi::new_iface_registry;
         use nv_rs_core::uvm::interface_abi::{UvmGpuChannelAllocParams, UvmGpuTsgAllocParams};
+        use crate::uvm_interface_ffi::new_iface_registry;
         use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
 
         const COUNT: usize = 40;
@@ -28411,7 +26293,9 @@ mod tests {
             .unwrap();
         let (sess, _) = reg.session_create().unwrap();
         let dev = reg.device_create(sess, &uuid).unwrap();
-        let (vas, _) = reg.address_space_create(dev, 0, 1u64 << 49, false).unwrap();
+        let (vas, _) = reg
+            .address_space_create(dev, 0, 1u64 << 49, false)
+            .unwrap();
         let tsg = reg
             .tsg_allocate(
                 vas,
@@ -28444,14 +26328,7 @@ mod tests {
         assert_eq!(collected.len(), COUNT);
 
         assert_eq!(
-            eng.uvm_set_page_directory(
-                vas,
-                video_root(old),
-                video_root(new),
-                Some(old),
-                old,
-                collected
-            ),
+            eng.uvm_set_page_directory(vas, video_root(old), video_root(new), Some(old), old, collected),
             status::OK
         );
         let expected_pdb = u64::from(((new as u32) & !0xfff) | 0xc00) | ((new >> 32) << 32);
@@ -28509,6 +26386,7 @@ mod tests {
             let expected = nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, 0, false, false);
             assert_eq!(mock.with(|m| m.read64(next_pde0)), expected);
             assert_eq!(mock.with(|m| m.read64(next_pde0 + 8)), 0);
+
 
             // Never publish `bar1_ext_bytes` when a PDE0/PDE1 write failed.
             assert_eq!(eng.bar1_ext_bytes, 0);
@@ -28690,8 +26568,7 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn first_open_retries_retained_runlist_and_invalidation_before_unbind_and_lifetime_retirement()
-    {
+    fn first_open_retries_retained_runlist_and_invalidation_before_unbind_and_lifetime_retirement() {
         use crate::rmapi_node::check_runtime_recovery;
 
         const GPU: u32 = 47;
@@ -28725,16 +26602,10 @@ mod tests {
             m.removed = true;
         });
         let writes = mock.with(|m| m.runlist_writes.len());
-        assert_eq!(
-            check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         assert_eq!(mock.with(|m| m.runlist_writes.len()), writes);
         mock.with(|m| m.removed = false);
-        assert_eq!(
-            check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         let eng = &pool.engines[0];
         assert!(!eng.active && eng.pci.is_null());
         assert_eq!(eng.tracked_channels.as_slice(), &[CHANNEL]);
@@ -28746,22 +26617,13 @@ mod tests {
             m.hub_fault_status = 0x8000_0000;
             m.clear_runlist_preempt_on_ce_reset = true;
         });
-        assert_eq!(
-            check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-            Err(-16)
-        );
+        assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
         assert!(!pool.uvm_lifetime_retired(lifetime));
         assert!(pool.engines[0].tracked_channels.is_empty());
-        assert_eq!(
-            mock.with(|m| m.ccsr_unbinds.clone()),
-            [CCSR_BASE + 8 * u64::from(CHANNEL)]
-        );
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.clone()), [CCSR_BASE + 8 * u64::from(CHANNEL)]);
 
         mock.with(|m| m.fail_tlb_flush = false);
-        assert_eq!(
-            check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-            Ok(true)
-        );
+        assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Ok(true));
         assert!(!pool.has_retained_recovery(GPU));
         assert!(pool.uvm_lifetime_retired(lifetime));
         let eng = &pool.engines[0];
@@ -28808,17 +26670,11 @@ mod tests {
             assert!(pool.has_retained_recovery(GPU));
             assert!(!pool.uvm_lifetime_retired(lifetime));
             assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
-            assert_eq!(
-                check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-                Err(-16)
-            );
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Err(-16));
             assert_eq!(pool.engines[0].tracked_channels.as_slice(), &CHANNELS);
 
             mock.with(|m| m.plain_regs.insert(LAST, 0));
-            assert_eq!(
-                check_runtime_recovery(&mut pool, GPU, mock.pci(), 1),
-                Ok(true)
-            );
+            assert_eq!(check_runtime_recovery(&mut pool, GPU, mock.pci(), 1), Ok(true));
             assert!(pool.uvm_lifetime_retired(lifetime));
             assert!(pool.engines[0].tracked_channels.is_empty());
         }
@@ -29359,8 +27215,7 @@ mod tests {
                 Some(Ok(()))
             );
             let pde0_slot = pde0 + ((va >> 21) & 0xff) * 16 + 8;
-            let pte4k =
-                ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
+            let pte4k = ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
             mock.with(|m| m.fail_write_phys = Some(pte4k));
             assert_eq!(
                 eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
@@ -29398,8 +27253,7 @@ mod tests {
                 Some(Ok(()))
             );
             let pde0_slot = pde0 + ((va >> 21) & 0xff) * 16 + 8;
-            let pte4k =
-                ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
+            let pte4k = ((mock.with(|m| m.read64(pde0_slot)) >> 8) << 12) + ((va >> 12) & 0x1ff) * 8;
             mock.with(|m| m.fail_write_phys = Some(pte4k));
             assert_eq!(
                 eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
@@ -29409,17 +27263,11 @@ mod tests {
                 m.fail_write_phys = None;
                 m.fail_tlb_after = Some(m.tlb_flushes + 1);
             });
-            assert_ne!(
-                eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
-                status::OK
-            );
+            assert_ne!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3), status::OK);
             assert!(eng.has_pending_unmap_invalidation_for(pde3));
             assert!(eng.has_pending_unmap_invalidation_for(extra_pde3));
             mock.with(|m| m.fail_tlb_after = None);
-            assert_eq!(
-                eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3),
-                status::OK
-            );
+            assert_eq!(eng.uvm_unmap_range(pde3, pde0, va, 0x1000, extra_pde3), status::OK);
             assert!(!eng.pending_unmap_invalidation);
             assert!(eng.deactivate());
             (lifetime, pde3, pde0, extra_pde3)
@@ -29527,10 +27375,7 @@ mod tests {
 
         // Slot 3: genuinely empty PDE0 entry (0, 0) still counts as unmapped and returns OK.
         let va_empty = 0x60_0000u64;
-        assert_eq!(
-            eng.walk_v2_pte4k_with_slot_checked(pde3, va_empty),
-            Ok(None)
-        );
+        assert_eq!(eng.walk_v2_pte4k_with_slot_checked(pde3, va_empty), Ok(None));
         assert_eq!(eng.walk_v2_pte4k_checked(pde3, va_empty), Ok(None));
         assert_eq!(
             eng.unmap_in_pdb_checked(pde3, va_empty, 0x1000, false),
@@ -29587,10 +27432,7 @@ mod tests {
             assert_eq!(pci_read32_checked(pci, 0x88004), Ok(4));
 
             mock.with(|m| m.sysmem_flush_addr = 0x1234);
-            pool.engines[slot]
-                .deferred_bar1
-                .as_mut()
-                .unwrap()
+            pool.engines[slot].deferred_bar1.as_mut().unwrap()
                 .seed_programmed_flush_for_test(pci, 0x1234, true);
             mock.with(|m| m.reject_sysmem_flush_restore = true);
             assert_eq!(recover(pool), Err(-16));
@@ -29737,9 +27579,7 @@ mod tests {
         }
         assert_eq!(eng.vram_cursor, cursor_before);
         assert!(eng.tracked_channels.is_empty());
-        assert!(mock.with(|m| m.ccsr_writes.is_empty()
-            && m.ccsr_unbinds.is_empty()
-            && m.ccsr_disables.is_empty()));
+        assert!(mock.with(|m| m.ccsr_writes.is_empty() && m.ccsr_unbinds.is_empty() && m.ccsr_disables.is_empty()));
 
         // Normal bind succeeds and records the channel; re-binding the same hw_chid
         // hits the duplicate check without allocating even under OOM.
@@ -29833,8 +27673,7 @@ mod tests {
         assert!(!legacy.active);
         assert!(legacy.pci.is_null());
         assert_eq!(legacy.gpu_id, 0);
-        let (expected_cursor, _, _) =
-            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 32 * 1024 * 1024);
+        let (expected_cursor, _, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 32 * 1024 * 1024);
         assert_eq!(legacy.vram_cursor, expected_cursor - 0x1000);
         assert!(legacy.runlist_bufs.iter().flatten().all(|&a| a == 0));
 
@@ -30180,10 +28019,7 @@ mod tests {
             for p in 0..16u64 {
                 let got = m.read64(pt4k_phys + (grp3 * 16 + p) * 8);
                 let expected = leaf_pte(0x12_3000 + (p % 3) * BAR1_PAGE_4K, false);
-                assert_eq!(
-                    got, expected,
-                    "K4 3-page entry {p} must match stock modulo-page indexing"
-                );
+                assert_eq!(got, expected, "K4 3-page entry {p} must match stock modulo-page indexing");
             }
         });
 
@@ -30624,14 +28460,7 @@ mod tests {
         const UNREGISTERED_GPU: u32 = 0x00fa_0001;
 
         assert_eq!(
-            Engine::scrub_video_memory_for_kind(
-                &mut pool,
-                UNREGISTERED_GPU,
-                0x1000,
-                0,
-                0,
-                &runlists
-            ),
+            Engine::scrub_video_memory_for_kind(&mut pool, UNREGISTERED_GPU, 0x1000, 0, 0, &runlists),
             status::OK
         );
         assert_eq!(
@@ -30698,20 +28527,8 @@ mod tests {
         let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
         let plan = test_gv100_bar2_plan();
         let blocks = |pool: &mut LiveEnginePool, pages: &[(u32, u64)]| {
-            pool.activate(
-                G,
-                mock.pci(),
-                0x18_0000,
-                0,
-                0,
-                false,
-                0x4_0000_0000,
-                &golden,
-                &plan,
-                pages,
-                &table,
-            )
-            .unwrap();
+            pool.activate(G, mock.pci(), 0x18_0000, 0, 0, false, 0x4_0000_0000, &golden, &plan, pages, &table)
+                .unwrap();
             let e = &pool.engines[0];
             [
                 (e.dummy_page, 0x1000),
@@ -30725,13 +28542,7 @@ mod tests {
         };
         let clean = blocks(&mut pool, &[(G + 1, 0x3_fcff_f000)]);
         let recorded = [
-            0x3_fcff_f000,
-            0x3_fcbf_f000,
-            0x3_fca7_f000,
-            0x3_fca7_6000,
-            0x3_fca5_6000,
-            0x3_fc0d_3000,
-            0x3_fc0b_d000,
+            0x3_fcff_f000, 0x3_fcbf_f000, 0x3_fca7_f000, 0x3_fca7_6000, 0x3_fca5_6000, 0x3_fc0d_3000, 0x3_fc0b_d000,
         ];
         assert_eq!(clean.map(|(base, _)| base), recorded);
         // Retire the first and the last page of each of these blocks.
@@ -30751,26 +28562,16 @@ mod tests {
             assert_eq!(e.alloc_vram_pt_for_root(0x1000, true), expected);
             e.vram_cursor = top;
             let (pci, vram_cursor, retired_pages) = (e.pci, &mut e.vram_cursor, &e.retired_pages);
-            let mut io = Gv100Bar1Io {
-                pci,
-                live: true,
-                vram_floor: floor,
-                vram_cursor,
-                retired_pages,
-                last_alloc: None,
-            };
+            let mut io =
+                Gv100Bar1Io { pci, live: true, vram_floor: floor, vram_cursor, retired_pages, last_alloc: None };
             assert_eq!(io.alloc_pt_page(), expected);
             io.free_pt_page(page - 0x1000);
             assert_eq!(e.vram_cursor, top);
         }
         // A Pascal GPU that gets the slot later starts without the list.
         let gp100 = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(ChipId::Gp100);
-        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false)
-            .unwrap();
-        assert_eq!(
-            e.retired_pages.block_below(top, 0x1000, 0x1000, 0),
-            Some(page)
-        );
+        e.activate_legacy(G, mock.pci(), gp100, 0x1000, 0x1_0000_0000, false).unwrap();
+        assert_eq!(e.retired_pages.block_below(top, 0x1000, 0x1000, 0), Some(page));
         pool.clear_and_free();
     }
 
@@ -30799,8 +28600,7 @@ mod tests {
         assert_eq!(eng.internal_window_used_bytes(), 0);
 
         // Legacy window initializes vram_cursor_init identically and reports 0 used initially.
-        let (leg_cursor, leg_floor, _) =
-            nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 16u64 << 30);
+        let (leg_cursor, leg_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(ChipId::Gp100, 16u64 << 30);
         eng.vram_cursor = leg_cursor;
         eng.vram_cursor_init = leg_cursor;
         eng.vram_floor = leg_floor;
@@ -31854,8 +29654,8 @@ mod tests {
         packet[4] = 0x1111_2222;
         packet[5] = 1;
         packet[6] = 64; // NV_PFAULT_MMU_ENG_ID_GRAPHICS
-                        // fault_type=1 (fatal), replayable (bit 7), client 0x0b,
-                        // virtual write access (bits 19:16 = 1), replayable_en (bit 30), valid (bit 31).
+        // fault_type=1 (fatal), replayable (bit 7), client 0x0b,
+        // virtual write access (bits 19:16 = 1), replayable_en (bit 30), valid (bit 31).
         packet[7] = 1 | (1 << 7) | (0x0b << 8) | (1 << 16) | (1 << 30) | (1 << 31);
         packet
     }
@@ -31919,9 +29719,7 @@ mod tests {
         assert_eq!(summary.coalesced_count, 2);
         assert_eq!(summary.cancelled, 2);
         assert_eq!(first_gpu_id, GPU_A);
-        let first = summary
-            .first_cancelled
-            .expect("first cancelled fault identified");
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
         assert_eq!(first.inst_ptr, INST_A);
         assert_eq!(
             mock.with(|m| {
@@ -31977,9 +29775,7 @@ mod tests {
         assert_eq!(summary.raw_fetched, 2);
         assert_eq!(summary.coalesced_count, 2);
         assert_eq!(summary.cancelled, 2);
-        let first = summary
-            .first_cancelled
-            .expect("first cancelled fault identified");
+        let first = summary.first_cancelled.expect("first cancelled fault identified");
         assert_eq!(first.inst_ptr, CH0_INST);
         assert_eq!(
             mock.with(|m| {
@@ -32074,10 +29870,7 @@ mod tests {
         });
 
         let (s2, g2) = pool.service_all_replayable_faults(&mut mapper).unwrap();
-        assert_eq!(
-            g2, GPU_B,
-            "round-robin must deliver GPU_B before GPU_A again"
-        );
+        assert_eq!(g2, GPU_B, "round-robin must deliver GPU_B before GPU_A again");
         assert_eq!(s2.first_cancelled.unwrap().inst_ptr, INST_B);
         assert_eq!(s2.pages_mapped, 1, "GPU_B serviceable fault must be mapped");
 
@@ -32161,10 +29954,7 @@ mod tests {
         pool.set_fault_intr_owner(GPU, true).unwrap();
         assert!(!pool.any_fault_buffer_enabled());
         assert!(!pool.gpu_fault_buffer_enabled(GPU));
-        assert!(
-            pool.service_all_replayable_faults(&mut mapper).is_none(),
-            "the ring is stock's"
-        );
+        assert!(pool.service_all_replayable_faults(&mut mapper).is_none(), "the ring is stock's");
         assert_eq!(pool.engines[0].fault_ring.cached_get, 0);
 
         // stock consumed packets 0..5 and wrote GET; the GPU wrote two more
@@ -32178,10 +29968,7 @@ mod tests {
         pool.set_fault_intr_owner(GPU, false).unwrap();
         assert!(pool.any_fault_buffer_enabled());
         assert_eq!(
-            (
-                pool.engines[0].fault_ring.cached_get,
-                pool.engines[0].fault_ring.cached_put
-            ),
+            (pool.engines[0].fault_ring.cached_get, pool.engines[0].fault_ring.cached_put),
             (5, 7)
         );
         let (s, g) = pool.service_all_replayable_faults(&mut mapper).unwrap();
@@ -32211,10 +29998,7 @@ mod tests {
         mock.with(|m| m.fail_reg_writes.push(get));
 
         assert!(pool.set_fault_intr_owner(GPU, true).is_err());
-        assert!(
-            pool.gpu_fault_buffer_enabled(GPU),
-            "the ring stays nvidia_rs's"
-        );
+        assert!(pool.gpu_fault_buffer_enabled(GPU), "the ring stays nvidia_rs's");
         assert!(pool.engines[0].fault_ring.pending_get_sync);
 
         mock.with(|m| m.fail_reg_writes.clear());
@@ -32241,11 +30025,7 @@ mod tests {
         );
         assert!(!owners.owns(BASE + MAX_UVM_GPUS as u32));
         assert_eq!(owners.set(BASE, false), Ok(true));
-        assert_eq!(
-            owners.set(BASE + MAX_UVM_GPUS as u32, true),
-            Ok(true),
-            "a released slot is reused"
-        );
+        assert_eq!(owners.set(BASE + MAX_UVM_GPUS as u32, true), Ok(true), "a released slot is reused");
     }
 
     /// The SM errors belong to one instance block of one GPU. They must not reach the next channel
@@ -32302,9 +30082,7 @@ mod tests {
         let since = pool.start_sm_errors(GPUS[0].1, BLOCKS[0]);
         assert_eq!(left(&mut pool, GPUS[0].1), []);
         pool.engines[GPUS[0].0].sm_error(BLOCKS[0], &SmError::new(stamp, 6, [1; 12]));
-        pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |error| {
-            panic!("{error:?}")
-        });
+        pool.take_sm_errors(GPUS[0].1, BLOCKS[0], since, &mut |error| panic!("{error:?}"));
         assert_eq!(left(&mut pool, GPUS[0].1), []);
         assert_eq!(notes(), []);
 
@@ -32335,14 +30113,7 @@ mod tests {
             for round in 0..2 {
                 if gp104 {
                     let profile = legacy_hal::chip::profile_for_chip(ChipId::Gp104);
-                    let active = pool.activate_legacy(
-                        TSG_GPU,
-                        mock.pci(),
-                        profile,
-                        0x1000,
-                        0x1_0000_0000,
-                        false,
-                    );
+                    let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
                     assert_eq!(active, Ok(()));
                 } else {
                     activate_gv100(&mut pool, &mock, &RmTable::new_in());
@@ -32406,10 +30177,7 @@ mod tests {
             },
         );
 
-        let mut reported = vec![(
-            s1.first_cancelled.unwrap().inst_ptr,
-            s1.first_cancelled.unwrap().page_va,
-        )];
+        let mut reported = vec![(s1.first_cancelled.unwrap().inst_ptr, s1.first_cancelled.unwrap().page_va)];
         while let Some((s, g)) = pool.service_all_replayable_faults(&mut mapper) {
             assert_eq!(g, GPU);
             let Some(f) = s.first_cancelled else {
@@ -32431,12 +30199,18 @@ mod tests {
         eng.active = true;
         let userd_addr = 0x0010_0000u64;
         mock.with(|m| m.fail_write_phys = Some(userd_addr));
-        assert_eq!(eng.userd_clear(0, userd_addr, 512), status::INVALID_STATE);
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
         mock.with(|m| {
             m.fail_write_phys = None;
             m.fail_bus_flush_after = Some(m.bus_flushes);
         });
-        assert_eq!(eng.userd_clear(0, userd_addr, 512), status::INVALID_STATE);
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
         mock.with(|m| m.fail_bus_flush_after = None);
         assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
@@ -32444,11 +30218,7 @@ mod tests {
     /// Every object the channel constructors of the context-switch timeout test ask for.
     struct RcResolver;
     impl nv_rs_core::rmapi::channel::Resolver for RcResolver {
-        fn space(
-            &self,
-            _: u32,
-            handle: u32,
-        ) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
+        fn space(&self, _: u32, handle: u32) -> Result<nv_rs_core::rmapi::channel::SpaceInfo, NvStatus> {
             Ok(nv_rs_core::rmapi::channel::SpaceInfo {
                 handle,
                 space: nv_rs_core::rmapi::vaspace::VaSpace {
@@ -32498,44 +30268,14 @@ mod tests {
         const SAVE_CE_GROUP: u32 = 0x9008_d007;
         // (case, first words of the graphics engine, its later words, copy engine, A torn down)
         let cases: [(&str, &[u32], u32, u32, bool); 9] = [
-            (
-                "copy engine stuck, graphics running A",
-                &[],
-                VALID_A,
-                SAVE_CE_GROUP,
-                false,
-            ),
+            ("copy engine stuck, graphics running A", &[], VALID_A, SAVE_CE_GROUP, false),
             ("graphics stuck loading B", &[], LOAD_B, 0, false),
-            (
-                "normal switch, timed-out one is over",
-                &[SAVE_A],
-                LOAD_B,
-                0,
-                false,
-            ),
+            ("normal switch, timed-out one is over", &[SAVE_A], LOAD_B, 0, false),
             ("switch over before the worker ran", &[], VALID_A, 0, false),
-            (
-                "copy engine and graphics stuck",
-                &[],
-                SAVE_A,
-                SAVE_CE_GROUP,
-                false,
-            ),
-            (
-                "graphics status unreadable",
-                &[SAVE_A],
-                0xbadf_5040,
-                0,
-                false,
-            ),
+            ("copy engine and graphics stuck", &[], SAVE_A, SAVE_CE_GROUP, false),
+            ("graphics status unreadable", &[SAVE_A], 0xbadf_5040, 0, false),
             ("graphics stuck saving A", &[], SAVE_A, 0, true),
-            (
-                "graphics stuck before the save of A",
-                &[],
-                SWITCH_A,
-                0,
-                true,
-            ),
+            ("graphics stuck before the save of A", &[], SWITCH_A, 0, true),
             ("graphics stuck loading A", &[], LOAD_A, 0, true),
         ];
         unsafe extern "C" {
@@ -32548,27 +30288,12 @@ mod tests {
             let node = crate::rmapi_node::test_rmapi_node();
             // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
             let (pool, table) = unsafe {
-                (
-                    &mut *crate::rmapi_node::test_engine_pool(),
-                    &mut (*node.node).classes.channels,
-                )
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
             };
             let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
             let plan = test_gv100_bar2_plan();
             assert_eq!(
-                pool.activate(
-                    GPU,
-                    mock.pci(),
-                    0x1000,
-                    0,
-                    0,
-                    false,
-                    0x4_0000_0000,
-                    &golden,
-                    &plan,
-                    &[],
-                    table
-                ),
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
                 Ok(())
             );
             let next = Cell::new(0xcaf0_0000);
@@ -32613,10 +30338,7 @@ mod tests {
                     status::OK
                 );
                 assert!(table.set_context_bound(1, group + 1, true));
-                assert_eq!(
-                    table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]),
-                    status::OK
-                );
+                assert_eq!(table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]), status::OK);
                 assert_eq!(table.group(1, group).unwrap().id, id);
             }
             let inst = table.channel(1, 0x101).unwrap().instance.address;
@@ -32650,16 +30372,9 @@ mod tests {
             assert!(!stale && !retry, "{case}");
             // SAFETY: as above.
             let (pool, table) = unsafe {
-                (
-                    &mut *crate::rmapi_node::test_engine_pool(),
-                    &(*node.node).classes.channels,
-                )
+                (&mut *crate::rmapi_node::test_engine_pool(), &(*node.node).classes.channels)
             };
-            assert_eq!(
-                table.channel(1, 0x101).unwrap().enabled,
-                !torn_down,
-                "{case}"
-            );
+            assert_eq!(table.channel(1, 0x101).unwrap().enabled, !torn_down, "{case}");
             assert!(table.channel(1, 0x201).unwrap().enabled, "{case}");
             assert_eq!(tsg, if torn_down { 0 } else { u32::MAX }, "{case}");
 
@@ -32672,16 +30387,7 @@ mod tests {
             // SAFETY: as above, without the optional outputs.
             let table = unsafe {
                 crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
-                    GPU,
-                    runtime_gen,
-                    inst,
-                    XID,
-                    INFO,
-                    none,
-                    none,
-                    none,
-                    no_flag,
-                    no_flag,
+                    GPU, runtime_gen, inst, XID, INFO, none, none, none, no_flag, no_flag,
                 );
                 &(*node.node).classes.channels
             };
