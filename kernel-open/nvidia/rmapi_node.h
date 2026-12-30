@@ -244,5 +244,8 @@ bool nv_rs_rmapi_lock_park_enabled(void);
 /* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
 bool nv_rs_rmapi_evict_mapped_enabled(void);
 size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
+void nv_rs_rmapi_retry_io_retire_for_gpu_checked(u32 gpu_id, bool hardware_quiesced);
+void nv_rs_rmapi_gpu_io_quiesced_locked(u32 gpu_id);
+void nv_rs_rmapi_gpu_io_quiesced_unlocked(u32 gpu_id);
 
 #endif
