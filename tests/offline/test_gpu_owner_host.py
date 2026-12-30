@@ -486,8 +486,10 @@ struct pci_bus {
 struct pci_dev {
     struct device dev;
     struct pci_bus *bus;
+    struct pci_bus *subordinate;
     struct pci_dev *upstream_bridge;
     unsigned int devfn;
+    u8 hdr_type;
     bool is_virtfn;
     bool is_pcie;
     int cfg_size;
@@ -504,12 +506,15 @@ struct pci_dev {
     int dsn_cfg_hdr_reads;
 };
 
+#define PCI_HEADER_TYPE_BRIDGE 1
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
 static inline const char *dev_name(const struct device *dev) { return dev->init_name; }
 static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain : 0; }
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
 static inline u64 pci_get_dsn(struct pci_dev *dev) { return dev->dsn; }
+struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from);
+void pci_dev_put(struct pci_dev *dev);
 int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val);
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
@@ -759,6 +764,9 @@ static struct {
     enum mock_hwmon_state aer_hwmon_state;
     bool bar1_trigger_aer;
     unsigned int bar1_reads;
+    struct pci_dev *pci_devs[8];
+    unsigned int pci_dev_count;
+    int pci_dev_refs;
 } M;
 
 static void reset_mock(void)
@@ -808,6 +816,8 @@ static void reset_mock(void)
     M.aer_before_runtime_ready = NULL;
     M.bar1_trigger_aer = false;
     M.bar1_reads = 0;
+    M.pci_dev_count = 0;
+    M.pci_dev_refs = 0;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -1087,6 +1097,35 @@ bool cancel_delayed_work_sync(struct delayed_work *dw) {
     return true;
 }
 bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
+
+struct pci_dev *pci_get_device(unsigned int vendor, unsigned int device, struct pci_dev *from) {
+    unsigned int start = 0;
+    if (from) {
+        M.pci_dev_refs--;
+        for (unsigned int i = 0; i < M.pci_dev_count; i++) {
+            if (M.pci_devs[i] == from) {
+                start = i + 1;
+                break;
+            }
+        }
+    }
+    for (unsigned int i = start; i < M.pci_dev_count; i++) {
+        struct pci_dev *cand = M.pci_devs[i];
+        if (!cand)
+            continue;
+        if ((vendor == 0xffffu || cand->vendor == vendor) &&
+            (device == 0xffffu || cand->device == device)) {
+            M.pci_dev_refs++;
+            return cand;
+        }
+    }
+    return NULL;
+}
+
+void pci_dev_put(struct pci_dev *dev) {
+    if (dev)
+        M.pci_dev_refs--;
+}
 
 int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) {
     if (!dev || !val || where < 0 || where > dev->cfg_size - 4)
@@ -1644,6 +1683,53 @@ static void test_metadata_clamps_and_sha256(void)
     bridge.lnkctl2 = 0x0032u;
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == 0);
     assert(bridge.lnkctl2_writes == 1 && bridge.lnkctl2 == 0x0033u); /* preserves upper bits */
+
+    /* PCI-wide bridge identity presence scan for safe renumbering vs replacement */
+    struct pci_dev br_a = {
+        .bus = &bus, .devfn = (0x01u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x8086u, .device = 0x2f08u, .dsn = 0x1111222233334444ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev br_b = {
+        .bus = &bus, .devfn = (0x02u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x8086u, .device = 0x2f08u, .dsn = 0x5555666677778888ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev br_nodsn = {
+        .bus = &bus, .devfn = (0x03u << 3) | 0u, .hdr_type = PCI_HEADER_TYPE_BRIDGE,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_SIZE,
+        .vendor = 0x10deu, .device = 0x0be5u, .dsn = 0ULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    struct pci_dev ep_same_vid = {
+        .bus = &bus, .devfn = (0x04u << 3) | 0u, .hdr_type = 0,
+        .is_pcie = true, .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
+        .vendor = 0x1022u, .device = 0x1483u, .dsn = 0x9999aaaabbbbccccULL,
+        .dsn_cfg_fail_where = -1,
+    };
+    M.pci_devs[0] = &br_a;
+    M.pci_devs[1] = &br_b;
+    M.pci_devs[2] = &br_nodsn;
+    M.pci_devs[3] = &ep_same_vid;
+    M.pci_dev_count = 4;
+    M.pci_dev_refs = 0;
+    assert(nv_rs_pci_bridge_identity_present(0u, 0ULL) == -EINVAL);
+    assert(nv_rs_pci_bridge_identity_present(~0u, 0ULL) == -EINVAL);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x5555666677778888ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0ULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x10221483u, 0x9999aaaabbbbccccULL) == 0);
+    br_b.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    br_b.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == -EIO);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    br_b.dsn_cfg_fail_where = -1;
+    assert(M.pci_dev_refs == 0);
+    M.pci_dev_count = 0;
 
     /* Boot input SHA-256 validation & failure output preservation */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };

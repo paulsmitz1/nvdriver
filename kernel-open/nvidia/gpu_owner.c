@@ -820,6 +820,48 @@ int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
     return nv_rs_pci_bridge_identity(bridge, bdf_key_out, vid_did_out, dsn_out);
 }
 
+/*
+ * Check whether any PCIe bridge/port in the system still matches the saved
+ * (expected_vid_did, expected_dsn) identity at any BDF.
+ *
+ * Returns:
+ *   1 if a matching PCIe bridge is present,
+ *   0 if the completed scan proved no matching PCIe bridge is present,
+ *  <0 (-EINVAL/-EIO) if expected_vid_did is invalid or any candidate bridge's
+ *     DSN could not be read (fail-closed: caller keeps the retained record).
+ */
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn)
+{
+    u16 vendor = (u16)(expected_vid_did >> 16);
+    u16 device = (u16)(expected_vid_did & 0xffffu);
+    struct pci_dev *bridge = NULL;
+    bool saw_read_error = false;
+
+    if (expected_vid_did == 0 || expected_vid_did == ~0U ||
+        vendor == 0 || vendor == 0xffffu || device == 0xffffu)
+        return -EINVAL;
+
+    while ((bridge = pci_get_device(vendor, device, bridge)) != NULL) {
+        u64 dsn = 0;
+        int rc;
+
+        if (!pci_is_pcie(bridge) || !bridge->bus)
+            continue;
+        if (bridge->hdr_type != PCI_HEADER_TYPE_BRIDGE && !bridge->subordinate)
+            continue;
+        rc = nv_rs_pci_read_dsn_checked(bridge, &dsn);
+        if (rc != 0) {
+            saw_read_error = true;
+            continue;
+        }
+        if (dsn == expected_dsn) {
+            pci_dev_put(bridge);
+            return 1;
+        }
+    }
+    return saw_read_error ? -EIO : 0;
+}
+
 static int nv_rs_pci_bridge_write_target_gen(struct pci_dev *bridge, u32 target_gen)
 {
     u32 lnkcap = 0, max_gen;

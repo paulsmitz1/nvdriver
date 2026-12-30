@@ -194,6 +194,7 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 int nv_rs_pci_upstream_identity(struct nv_rs_pci *pci, u64 *bdf_key_out,
                                 u32 *vid_did_out, u64 *dsn_out);
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn);
 int nv_rs_pci_upstream_restore_target_gen(struct nv_rs_pci *pci, u32 target_gen,
                                           u64 expected_bdf_key,
                                           u32 expected_vid_did,

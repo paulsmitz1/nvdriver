@@ -341,6 +341,12 @@ int nv_rs_pci_upstream_identity(struct nv_rs_pci *p,u64 *bdf_key_out,u32 *vid_di
  if(dsn_out)*dsn_out=0;
  return 0;
 }
+int nv_rs_pci_bridge_identity_present(u32 expected_vid_did,u64 expected_dsn)
+{
+ (void)expected_dsn;
+ if(expected_vid_did==0||expected_vid_did==~0u)return -22;
+ return 0;
+}
 static atomic_bool fixture_dma_revoked;
 static atomic_uint fixture_dma_revoke_after;
 void fixture_suspend_dma_revoke(bool revoked)
