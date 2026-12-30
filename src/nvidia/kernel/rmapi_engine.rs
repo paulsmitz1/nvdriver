@@ -15394,6 +15394,10 @@ impl LiveEngine {
         .unwrap_or(false)
     }
 
+    /// Passes [`Self::wait_for_irq_batch_queued`] allows before it gives up: about one second of
+    /// `nv_rs_os_busy_us` and `nv_rs_os_sleep_us` waits.
+    const IRQ_BATCH_WAIT_MAX_SPINS: u32 = 2_000;
+
     /// `instance_free` with a seam for the test of the interrupt-thread capture race: `while_waiting`
     /// runs on each wait pass while an IRQ batch is in flight.
     fn instance_free_waiting(
@@ -15421,10 +15425,12 @@ impl LiveEngine {
             // A Pascal MMU fault is cleared from its unit when the IRQ thread captures it, before
             // the pass queues its batch. Wait until that batch is queued, then cancel this block's
             // faults: the unit pending check above cannot see one still in the batch.
+            // When the batch does not queue within the bound, the block stays out of reuse.
+            let mut batch_queued = true;
             if self.arch_mode.is_pascal()
                 && let Some(irq) = self.live_irq_ctx()
             {
-                self.wait_for_irq_batch_queued(irq, while_waiting);
+                batch_queued = self.wait_for_irq_batch_queued(irq, while_waiting);
             }
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
             // instance address before returning the block to the free pool so a late
@@ -15440,7 +15446,7 @@ impl LiveEngine {
             } else {
                 true
             };
-            if retired && pascal_mmu_faults_cleared {
+            if retired && pascal_mmu_faults_cleared && batch_queued {
                 self.release_block(instance.address);
             }
         }
@@ -15450,14 +15456,19 @@ impl LiveEngine {
     /// boundary that needs it: `instance_free` before cancelling a freed block's faults, or a
     /// channel start before giving the channel its new restart number. The IRQ thread needs
     /// neither the RM node lock nor a `LiveEngine` borrow, and this holds neither its
-    /// `state_lock` nor the RC queue lock, so it cannot block the pass it waits for.
+    /// `state_lock` nor the RC queue lock, so it cannot block the pass it waits for. Returns
+    /// `false` when the batch is still in flight after [`IRQ_BATCH_WAIT_MAX_SPINS`] passes, so a
+    /// stuck pass cannot hang the caller, which holds the RM node mutex; the caller then defers.
     fn wait_for_irq_batch_queued(
         &self,
         irq: &LiveIrqContext,
         while_waiting: &mut dyn FnMut(),
-    ) {
+    ) -> bool {
         let mut spins = 0u32;
         while irq.batch_in_flight.load(Ordering::Acquire) != 0 {
+            if spins == Self::IRQ_BATCH_WAIT_MAX_SPINS {
+                return false;
+            }
             while_waiting();
             if irq.batch_in_flight.load(Ordering::Acquire) == 0 {
                 break;
@@ -15476,6 +15487,7 @@ impl LiveEngine {
             }
             spins = spins.saturating_add(1);
         }
+        true
     }
 
     /// `end_mmu_faults` with a seam for the test of the interrupt-thread capture race:
@@ -15531,11 +15543,13 @@ impl LiveEngine {
         // before it queues its batch. Wait until it has queued the batch before the channel
         // starts, so the record keeps the restart number from before this start and recovery
         // drops it instead of stopping the restarted channel. Only Pascal passes capture them.
+        // When the batch does not queue within the bound, the start is refused with `BUSY_RETRY`.
         if result == status::OK
             && self.arch_mode.is_pascal()
             && let Some(irq) = self.live_irq_ctx()
+            && !self.wait_for_irq_batch_queued(irq, while_waiting)
         {
-            self.wait_for_irq_batch_queued(irq, while_waiting);
+            result = status::BUSY_RETRY;
         }
         result
     }
@@ -28017,6 +28031,33 @@ mod tests {
         // Both work: the start goes ahead.
         assert_eq!(eng.end_mmu_faults_waiting(0x100, INST, &mut || {}), status::OK);
         SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose interrupt batch never queues is refused with `BUSY_RETRY`
+    /// after the bounded wait instead of spinning under the RM node lock, and succeeds once the
+    /// batch has queued.
+    #[test]
+    fn pascal_channel_start_is_refused_when_an_irq_batch_never_queues() {
+        const GPU: u32 = 0x1063;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let waits = Cell::new(0u32);
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || waits.set(waits.get() + 1)),
+            status::BUSY_RETRY
+        );
+        assert_eq!(waits.get(), LiveEngine::IRQ_BATCH_WAIT_MAX_SPINS);
+        irq.batch_in_flight.store(0, Ordering::Release);
+        assert_eq!(
+            eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {}),
+            status::OK
+        );
         eng.clear_and_free();
     }
 
