@@ -1120,7 +1120,7 @@ impl LiveIrqContext {
             }
             if outcome.stuck_mask != 0 {
                 // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
-                unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, outcome.stuck_mask) };
+                unsafe { irq_storm_note(pci, outcome.stuck_mask) };
             }
             let pmc0 = if outcome.stuck_mask != 0 {
                 pci_read32_checked(pci, u64::from(PMC_INTR_0)).unwrap_or(u32::MAX)
@@ -1175,9 +1175,8 @@ impl LiveIrqContext {
             pmc0,
         );
         unsafe {
-            nv_rs_bringup_note(
+            irq_storm_note(
                 pci,
-                NOTE_IRQ_STORM,
                 if last_err.0 != 0 {
                     last_err.0
                 } else {
@@ -1527,7 +1526,7 @@ fn mask_all_pmc_irqs_or_note_pci(pci: *mut c_void) -> bool {
     let mut io = IrqCheckedIo(pci, None);
     if StormGuardedServicer::mask_all(&mut io).is_err() {
         // SAFETY: `pci` is live while the caller holds `nv_rs_rmapi_lock` on an active GPU.
-        unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+        unsafe { irq_storm_note(pci, (-5i32) as u32) };
         return false;
     }
     true
@@ -1639,7 +1638,7 @@ pub(crate) unsafe fn is_irq_all_bank_fail_closed(handle: *mut c_void) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn note_irq_rearm_failure(pci: *mut c_void, err: i32) {
     if !pci.is_null() {
-        unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, err as u32) };
+        unsafe { irq_storm_note(pci, err as u32) };
     }
 }
 
@@ -1853,6 +1852,27 @@ const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
 const NOTE_GOLDEN_STAT: u32 = 0x474f_0004;
 const NOTE_IRQ_SERVICED: u32 = 0x4952_0001;
 const NOTE_IRQ_STORM: u32 = 0x4952_0002;
+
+// Diagnostic (variant p4/no4650-claude): the first IRQ-storm note of a boot is followed by the PMC and
+// PGRAPH interrupt state. Note codes 0x4954_00NN, value = register (or read rc), NN = index below.
+static IRQ_STORM_DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(not(test))]
+const IRQ_STORM_DUMP_OFFSETS: [u64; 8] = [0x200, 0x1100, 0x1140, 0x9084, 0x9088, 0x908c, 0x100, 0x140];
+/// Records `NOTE_IRQ_STORM` with `value`, and on the first storm of a boot the dump registers.
+fn irq_storm_note(pci: *mut c_void, value: u32) {
+    // SAFETY: `pci` is the live handle the caller holds, as for every bringup note.
+    unsafe { nv_rs_bringup_note(pci, NOTE_IRQ_STORM, value) };
+    #[cfg(not(test))]
+    if !IRQ_STORM_DUMPED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        for (i, off) in IRQ_STORM_DUMP_OFFSETS.iter().enumerate() {
+            let mut v: u32 = 0;
+            // SAFETY: `pci` is live as above; the read is a plain BAR0 read.
+            let rc = unsafe { nv_rs_pci_read32_irq(pci, *off, &mut v) };
+            let val = if rc == 0 { v } else { rc as u32 };
+            unsafe { nv_rs_bringup_note(pci, 0x4954_0000 | i as u32, val) };
+        }
+    }
+}
 const NOTE_PGRAPH_EXCEPTION: u32 = 0x4952_0003;
 const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// An SM error was dropped: the table of the GPU was full, or the recovery had no memory for it. The
@@ -3603,7 +3623,7 @@ impl LiveEngine {
         }
         if !self.disarm_pgraph_irq_inner(false) {
             // SAFETY: `self.pci` is live while `self.active` holds.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
+            unsafe { irq_storm_note(self.pci, (-16i32) as u32) };
             return false;
         }
         if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
@@ -3616,7 +3636,7 @@ impl LiveEngine {
         if raw.is_null() || r#gen == 0 {
             if !drained {
                 // SAFETY: `self.pci` is live while `self.active` holds.
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                unsafe { irq_storm_note(self.pci, (-5i32) as u32) };
                 return false;
             }
             #[cfg(not(nv_rs_edu_guest))]
@@ -3627,7 +3647,7 @@ impl LiveEngine {
             if !drained {
                 let _ = self.mask_all_or_fail_close_cold_owner(raw);
                 // SAFETY: `self.pci` is live while `self.active` holds.
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                unsafe { irq_storm_note(self.pci, (-5i32) as u32) };
                 return false;
             }
             #[cfg(not(nv_rs_edu_guest))]
@@ -3686,7 +3706,7 @@ impl LiveEngine {
                 let arm_err = unsafe { nv_rs_irq_arm(raw) };
                 if arm_err != 0 {
                     // SAFETY: `self.pci` is live while `self.active` holds.
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
+                    unsafe { irq_storm_note(self.pci, arm_err as u32) };
                     let _ = self.disarm_pgraph_irq_inner(false);
                     arm_failed = true;
                 } else {
@@ -3706,7 +3726,7 @@ impl LiveEngine {
                 // cold owner) before returning from the failed bind path.
                 let _ = self.mask_all_or_fail_close_cold_owner(raw);
                 // SAFETY: `self.pci` is live while `self.active` holds.
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
+                unsafe { irq_storm_note(self.pci, err as u32) };
                 arm_failed = true;
             }
         } else {
@@ -3717,7 +3737,7 @@ impl LiveEngine {
             arm_failed = true;
             if !drained {
                 // SAFETY: `self.pci` is live while `self.active` holds.
-                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+                unsafe { irq_storm_note(self.pci, (-5i32) as u32) };
             }
         }
         if self.irq_servicer.stuck_mask != 0 {
@@ -3734,7 +3754,7 @@ impl LiveEngine {
                 pmc0,
             );
             // SAFETY: `self.pci` is live while `self.active` holds.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+            unsafe { irq_storm_note(self.pci, self.irq_servicer.stuck_mask) };
         }
         if arm_failed {
             return false;
@@ -3938,12 +3958,12 @@ impl LiveEngine {
                 0,
                 pmc0,
             );
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+            unsafe { irq_storm_note(self.pci, self.irq_servicer.stuck_mask) };
         }
         if !drained {
             let _ = self.mask_all_or_fail_close_cold_owner(self.irq_handle);
             // SAFETY: `self.pci` is live while `self.active` holds.
-            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+            unsafe { irq_storm_note(self.pci, (-5i32) as u32) };
             return false;
         }
         // While a live IRQ handle is bound, the caller resets the retry counter only

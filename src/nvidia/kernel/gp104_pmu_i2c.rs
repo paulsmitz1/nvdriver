@@ -2769,31 +2769,61 @@ fn poll_fecs_mb0<R: RegisterIo>(io: &mut R, pred: impl Fn(u32) -> bool) -> Resul
 }
 
 #[inline(never)]
-fn start_gr_falcons_and_discover<R: RegisterIo>(io: &mut R) -> Result<u32, (i32, u32)> {
+fn start_gr_falcons_and_discover<R: RegisterIo>(io: &mut R, pci: *mut c_void) -> Result<u32, (i32, u32)> {
     use legacy_hal::pre_gsp_boot::{
         valid_legacy_fecs_ctx_size, FECS_FALCON_BASE, FECS_METHOD_DISCOVER_IMAGE_SIZE,
         FECS_METHOD_DISCOVER_PM_IMAGE_SIZE, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_WATCHDOG, GPCCS_FALCON_BASE,
     };
+    diag_step(pci, true, 1);
     clear_fecs_mb0(io).map_err(|e| (e, 0x100))?;
+    diag_step(pci, false, 1);
+    diag_step(pci, true, 2);
     io.write32(GPCCS_DMACTL, 0).and_then(|_| io.write32(FECS_DMACTL, 0)).map_err(|_| (-5, 0x101))?;
+    diag_step(pci, false, 2);
+    diag_step(pci, true, 3);
     start_falcon_cpu(io, GPCCS_FALCON_BASE).map_err(|e| (e, 0x103))?;
+    diag_step(pci, false, 3);
+    diag_step(pci, true, 4);
     start_falcon_cpu(io, FECS_FALCON_BASE).map_err(|e| (e, 0x104))?;
+    diag_step(pci, false, 4);
+    diag_step(pci, true, 5);
     poll_fecs_mb0(io, |v| v & 1 != 0).map_err(|e| (e, io.read32(gr_golden::FECS_MAILBOX0).unwrap_or(u32::MAX)))?;
+    diag_step(pci, false, 5);
+    diag_step(pci, true, 6);
     let pending = io.read32(0x40_9c18).unwrap_or(u32::MAX);
     if !legacy_hal::readable_u32(pending) { return Err((-5, 0x105)); }
     if pending != 0 { for (r, v) in [(0x40_9c20, pending), (0x40_9858, u32::MAX), (0x40_0100, 0x0008_0000)] { io.write32(r, v).map_err(|_| (-5, 0x105))?; } }
+    diag_step(pci, false, 6);
+    diag_step(pci, true, 7);
     clear_fecs_mb0(io).map_err(|e| (e, 0x106))?;
+    diag_step(pci, false, 7);
+    diag_step(pci, true, 8);
     io.write32(gr_golden::FECS_METHOD_DATA, 0x3fff_ffff).and_then(|_| io.write32(gr_golden::FECS_METHOD_PUSH, FECS_METHOD_WATCHDOG)).map_err(|_| (-5, 0x107))?;
+    diag_step(pci, false, 8);
     let mut main_bytes = 0u32;
-    for method in [FECS_METHOD_DISCOVER_IMAGE_SIZE, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE] {
+    for (k, method) in [FECS_METHOD_DISCOVER_IMAGE_SIZE, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE].into_iter().enumerate() {
+        diag_step(pci, true, 9 + k as u32);
         clear_fecs_mb0(io).map_err(|e| (e, 0x200 | method))?;
         io.write32(gr_golden::FECS_METHOD_DATA, 0).and_then(|_| io.write32(gr_golden::FECS_METHOD_PUSH, method)).map_err(|_| (-5, 0x200 | method))?;
         let sz = poll_fecs_mb0(io, |v| v != 0).map_err(|e| (e, 0x300 | method))?;
         if method == FECS_METHOD_DISCOVER_IMAGE_SIZE { main_bytes = sz; }
+        diag_step(pci, false, 9 + k as u32);
     }
+    diag_step(pci, true, 12);
     if !valid_legacy_fecs_ctx_size(main_bytes) || main_bytes > pmu_i2c::GOLDEN_CTX_MAX_BYTES || main_bytes & 3 != 0 { return Err((-22, main_bytes)); }
+    diag_step(pci, false, 12);
     Ok(main_bytes)
 }
+
+/// Diagnostic step notes (p4/d507-diag): 0x4d53_00NN when step NN is entered, 0x4d54_00NN when it returns.
+#[cfg(not(test))]
+fn diag_step(pci: *mut c_void, enter: bool, n: u32) {
+    let base: u32 = if enter { 0x4d53_0000 } else { 0x4d54_0000 };
+    // SAFETY: `pci` is the live GPU handle of the caller's lease; the note copies immediate words.
+    unsafe { nv_rs_bringup_note(pci, base | n, 0) };
+}
+#[cfg(test)]
+fn diag_step(_pci: *mut c_void, _enter: bool, _n: u32) {}
 
 #[inline(never)]
 fn bootstrap_gr_falcons(guard: &mut LockedGpuRegisters, inner: &mut SessionInner) -> Result<u32, (i32, u32)> {
@@ -2882,6 +2912,21 @@ fn boot_gr_init(
     let mut topo_buf = HeapBuf::alloc(mem::size_of::<gp106_gr_init::Topology>()).ok_or(-12)?;
     // SAFETY: `topo_buf` is zeroed, page-aligned, exclusively owned `HeapBuf` covering `Topology` (all integer fields).
     let topo = unsafe { &mut *(topo_buf.as_mut_slice().as_mut_ptr() as *mut gp106_gr_init::Topology) };
+    {
+        use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PGRAPH};
+        let pmc = guard.read(NV_PMC_ENABLE).unwrap_or(u32::MAX);
+        // SAFETY: `pci` is valid for this GPU lease; the note copies immediate words.
+        unsafe { nv_rs_bringup_note(pci, 0x4d50_0001, pmc) };
+        if legacy_hal::readable_u32(pmc) && pmc & NV_PMC_ENABLE_PGRAPH == 0 {
+            let ok = {
+                let mut bus = Bus(guard);
+                write_pmc_enable(&mut bus, pmc | NV_PMC_ENABLE_PGRAPH, true) && wait_pgraph_falcon_scrub(&mut bus)
+            };
+            // SAFETY: as above.
+            unsafe { nv_rs_bringup_note(pci, 0x4d50_0002, ok as u32) };
+        }
+    }
+    diag_step(pci, true, 18);
     let packed = match run_gp104_gr_init_topo(&mut Bus(guard), &lists, &mut inner.pgraph_restore, topo) {
         Ok(p) => p,
         Err((err, detail)) => {
@@ -2889,10 +2934,15 @@ fn boot_gr_init(
             return Err(err);
         }
     };
+    diag_step(pci, false, 18);
     note(NOTE_STAGE_GP104_GR_INIT, packed);
+    diag_step(pci, true, 19);
     let sctl = bootstrap_gr_falcons(guard, inner).map_err(|(e, d)| { note(0x39, d); e })?;
+    diag_step(pci, false, 19);
     note(NOTE_STAGE_GP104_GR_FALCONS, sctl);
-    let main_ctx_bytes = start_gr_falcons_and_discover(&mut Bus(guard)).map_err(|(e, d)| { note(0x3a, d); e })?;
+    diag_step(pci, true, 20);
+    let main_ctx_bytes = start_gr_falcons_and_discover(&mut Bus(guard), pci).map_err(|(e, d)| { note(0x3a, d); e })?;
+    diag_step(pci, false, 20);
     note(NOTE_STAGE_GP104_FECS_READY, main_ctx_bytes);
     let golden_base = inner.golden_base.ok_or(-28).inspect_err(|_| note(0x3b, 0x1000_001c))?;
     stage_golden_vram(guard, &mut inner.pramin, golden_base, main_ctx_bytes).inspect_err(|&e| note(0x3b, 0x1000_0000 | (-e) as u32))?;
@@ -5768,16 +5818,16 @@ mod tests {
                 }
             }
             let mut m = FecsMock { mb0: 0, cpuctl: FALCON_CPUCTL_ALIAS_EN, pending: 4, main_sz: 0x9_6400, ctrl: 0x0020_8001, pmc: 0x7121, writes: std::vec::Vec::new() };
-            assert_eq!(start_gr_falcons_and_discover(&mut m), Ok(0x9_6400));
+            assert_eq!(start_gr_falcons_and_discover(&mut m, core::ptr::null_mut()), Ok(0x9_6400));
             assert!(m.writes.contains(&(GPCCS_FALCON_BASE + FALCON_CPUCTL_ALIAS, 2)) && m.writes.contains(&(FECS_FALCON_BASE + FALCON_CPUCTL_ALIAS, 2)) && m.writes.contains(&(0x40_9c20, 4)) && m.writes.contains(&(gr_golden::FECS_METHOD_PUSH, 0x21)));
             assert_eq!(invalidate_pascal_mmu_pdb(&mut m, gbase + K4, pmu_bar2::INVALIDATE_SPACE), Ok(()));
             assert!(m.writes.contains(&(MMU_INVALIDATE_PDB, (((gbase + K4) >> 12) as u32) << 4)) && m.writes.contains(&(MMU_INVALIDATE, pmu_bar2::INVALIDATE_SPACE)) && quiesce_pgraph_for_stop(&mut m) == Ok(()));
             assert!(m.writes.contains(&(0x40_0500, 0)) && m.writes.contains(&(0x40_013c, 0)) && m.writes.contains(&(0x40_9c24, 0)));
             let mut bad = FecsMock { mb0: 0, cpuctl: 0, pending: 0, main_sz: pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4, ctrl: 0xbadf_1200, pmc: 0x6121, writes: std::vec::Vec::new() };
-            assert_eq!(start_gr_falcons_and_discover(&mut bad), Err((-22, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4)));
+            assert_eq!(start_gr_falcons_and_discover(&mut bad, core::ptr::null_mut()), Err((-22, pmu_i2c::GOLDEN_CTX_MAX_BYTES + 4)));
             assert!(bad.writes.contains(&(FECS_FALCON_BASE + FALCON_CPUCTL, 2)) && invalidate_pascal_mmu_pdb(&mut bad, gbase + K4, pmu_bar2::INVALIDATE_SPACE) == Err(-5) && quiesce_pgraph_for_stop(&mut bad) == Ok(()));
             let mut fault = FecsMock { mb0: 0, cpuctl: 0xbadf_1201, pending: 0, main_sz: 0x9_6400, ctrl: 0, pmc: 0, writes: std::vec::Vec::new() };
-            assert_eq!(start_gr_falcons_and_discover(&mut fault), Err((-5, 0x103)));
+            assert_eq!(start_gr_falcons_and_discover(&mut fault, core::ptr::null_mut()), Err((-5, 0x103)));
         }
     }
 }
