@@ -5606,17 +5606,19 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                                     );
                                 }
                                 UpstreamPortProbe::Verified(cur)
-                        if upstream_port_physically_replaced(
-                            slots[idx].pending.upstream_port,
-                            cur,
-                        ) =>
-                    {
-                        // Original bridge at this BDF was physically replaced; drop the
-                        // obsolete upstream obligation without creating a zombie bridge slot.
-                        slots[idx].pending.upstream_tls = None;
-                        slots[idx].pending.upstream_port = None;
-                    }
-                    UpstreamPortProbe::Verified(_) | UpstreamPortProbe::Absent => {
+                                    if upstream_port_physically_replaced(
+                                        slots[idx].pending.upstream_port,
+                                        cur,
+                                    ) =>
+                                {
+                                    // Original bridge at this BDF was physically replaced and the
+                                    // endpoint belongs to a different GPU; retire the whole slot so
+                                    // the replacement GPU can reserve cleanly on its first open.
+                                    puts += usize::from(retire_retained_legacy_pcie_slot(
+                                        &mut slots[idx],
+                                    ));
+                                }
+                                UpstreamPortProbe::Verified(_) | UpstreamPortProbe::Absent => {
                                     // Verified replacement GPU under a different/absent bridge:
                                     // retire the old endpoint's BAR0 baselines, but keep the
                                     // original upstream port's bridge-only obligation unowned so
@@ -8832,6 +8834,54 @@ mod pm_tests {
             ),
             RetainedLegacyPcieLoad::None
         );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        // When both the GPU and its upstream bridge are physically replaced at the same BDF,
+        // Pass 2 retires the whole endpoint+bridge slot so the replacement GPU reserves cleanly
+        // on its first opt-in open without hitting UnresolvedRecovery.
+        let endpoint_and_bridge_pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+            xve_aspm: Some(0x3),
+            upstream_tls: Some(1),
+            upstream_port: Some(bridge_orig),
+            ..EMPTY_PENDING_LEGACY_PCIE
+        };
+        let gpu_id_orig = LegacyPcieIdentity {
+            dsn: 0x7777_8888,
+            silicon_uuid: [0x11; 16],
+            boot0: 0x1340_00a1,
+        };
+        let gpu_id_replaced = LegacyPcieIdentity {
+            dsn: 0x9999_aaaa,
+            silicon_uuid: [0x22; 16],
+            boot0: 0x1340_00a1,
+        };
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_id_orig,
+            609,
+            true,
+            &endpoint_and_bridge_pending,
+            zb_get,
+            zb_put,
+        ));
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id_replaced,
+                UpstreamPortProbe::Verified(bridge_replaced_dsn),
+                610,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::None
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            reserve_legacy_pcie_slot_with_hooks(id, gpu_id_replaced, 610, zb_get, zb_put),
+            ReserveLegacyPcieSlot::Reserved
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        release_unused_legacy_pcie_slot_with_hooks(id, 610, zb_put);
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
     }
 }
