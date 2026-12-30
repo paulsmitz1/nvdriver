@@ -140,6 +140,9 @@ impl Gp104PmuI2cRecovery {
     /// `NV_PMC_ENABLE_PGRAPH` started enabled, was disabled during GR reset, and
     /// still needs re-enabling.
     const PGRAPH_RESTORE_ENABLED: u8 = 1 << 2;
+    /// `NV_PMC_ENABLE_PGRAPH` started enabled, GR init failed, and PGRAPH still
+    /// needs a full reset-and-enable cycle before reporting clean.
+    const PGRAPH_RESTORE_RESET_ENABLED: u8 = 1 << 3;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -164,7 +167,11 @@ impl Gp104PmuI2cRecovery {
                 | Self::SEC2_PRESENT
                 | Self::DMA_RETAINED)
             == 0
-            && (self.gr_flags & (Self::PGRAPH_RESTORE_GATED | Self::PGRAPH_RESTORE_ENABLED)) == 0
+            && (self.gr_flags
+                & (Self::PGRAPH_RESTORE_GATED
+                    | Self::PGRAPH_RESTORE_ENABLED
+                    | Self::PGRAPH_RESTORE_RESET_ENABLED))
+                == 0
     }
 
     pub(crate) const fn wpr_unresolved(self) -> bool {
@@ -232,8 +239,9 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_pgraph_restore_gated(&mut self, value: bool) {
         if value {
-            self.gr_flags =
-                (self.gr_flags & !Self::PGRAPH_RESTORE_ENABLED) | Self::PGRAPH_RESTORE_GATED;
+            self.gr_flags = (self.gr_flags
+                & !(Self::PGRAPH_RESTORE_ENABLED | Self::PGRAPH_RESTORE_RESET_ENABLED))
+                | Self::PGRAPH_RESTORE_GATED;
         } else {
             self.gr_flags &= !Self::PGRAPH_RESTORE_GATED;
         }
@@ -245,10 +253,25 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_pgraph_restore_enabled(&mut self, value: bool) {
         if value {
-            self.gr_flags =
-                (self.gr_flags & !Self::PGRAPH_RESTORE_GATED) | Self::PGRAPH_RESTORE_ENABLED;
+            self.gr_flags = (self.gr_flags
+                & !(Self::PGRAPH_RESTORE_GATED | Self::PGRAPH_RESTORE_RESET_ENABLED))
+                | Self::PGRAPH_RESTORE_ENABLED;
         } else {
             self.gr_flags &= !Self::PGRAPH_RESTORE_ENABLED;
+        }
+    }
+
+    pub(crate) const fn pgraph_restore_reset_enabled(self) -> bool {
+        self.gr_flags & Self::PGRAPH_RESTORE_RESET_ENABLED != 0
+    }
+
+    pub(crate) fn set_pgraph_restore_reset_enabled(&mut self, value: bool) {
+        if value {
+            self.gr_flags = (self.gr_flags
+                & !(Self::PGRAPH_RESTORE_GATED | Self::PGRAPH_RESTORE_ENABLED))
+                | Self::PGRAPH_RESTORE_RESET_ENABLED;
+        } else {
+            self.gr_flags &= !Self::PGRAPH_RESTORE_RESET_ENABLED;
         }
     }
 
@@ -366,7 +389,8 @@ impl Gp104PmuI2cRecovery {
                 | Self::DMA_RETAINED);
         self.gr_flags |= extra.gr_flags & Self::WPR_HAS_GR_CLIENTS;
         const PGRAPH_RESTORE_MASK: u8 = Gp104PmuI2cRecovery::PGRAPH_RESTORE_GATED
-            | Gp104PmuI2cRecovery::PGRAPH_RESTORE_ENABLED;
+            | Gp104PmuI2cRecovery::PGRAPH_RESTORE_ENABLED
+            | Gp104PmuI2cRecovery::PGRAPH_RESTORE_RESET_ENABLED;
         if (self.gr_flags & PGRAPH_RESTORE_MASK) == 0 {
             self.gr_flags |= extra.gr_flags & PGRAPH_RESTORE_MASK;
         }
