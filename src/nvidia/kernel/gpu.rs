@@ -5867,7 +5867,9 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                 if slots.iter().any(|s| {
                     s.occupied
                         && s.pending.upstream_tls.is_some()
-                        && (s.owner_gen == 0 || s.owner_gen == new_owner_gen)
+                        && (s.owner_gen == 0
+                            || s.owner_gen == new_owner_gen
+                            || (bdf_key.is_some() && s.pending.upstream_port.is_some()))
                         && upstream_port_matches_failed_probe(s.pending.upstream_port, bdf_key)
                 }) {
                     return LoadAttempt::Done(RetainedLegacyPcieLoad::UnverifiedBridge, puts);
@@ -6033,7 +6035,9 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                 if slots.iter().any(|s| {
                     s.occupied
                         && s.pending.upstream_tls.is_some()
-                        && (s.owner_gen == 0 || s.owner_gen == new_owner_gen)
+                        && (s.owner_gen == 0
+                            || s.owner_gen == new_owner_gen
+                            || (bdf_key.is_some() && s.pending.upstream_port.is_some()))
                         && upstream_port_matches_failed_probe(s.pending.upstream_port, bdf_key)
                 }) {
                     return LoadAttempt::Done(RetainedLegacyPcieLoad::UnverifiedBridge, puts);
@@ -9793,6 +9797,48 @@ mod pm_tests {
                 rd_absent,
             ),
             RetainedLegacyPcieLoad::UnverifiedBridge
+        );
+        // Failed bridge probe on a known BDF also blocks on a foreign-owned bridge restore,
+        // while an unknown BDF (`None`) retains the owner-generation check.
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_bridge_probe(
+                id_other,
+                gpu_b,
+                UpstreamPortProbe::ReadFailed {
+                    bdf_key: Some(br_reduced_zero.bdf_key),
+                },
+                729,
+                rd_get,
+                rd_put,
+                rd_absent,
+            ),
+            RetainedLegacyPcieLoad::UnverifiedBridge
+        );
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_bridge_probe(
+                id_other,
+                gpu_b,
+                UpstreamPortProbe::ReadFailed {
+                    bdf_key: Some(br_reduced_zero.bdf_key ^ 0x100),
+                },
+                729,
+                rd_get,
+                rd_put,
+                rd_absent,
+            ),
+            RetainedLegacyPcieLoad::None
+        );
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_bridge_probe(
+                id_other,
+                gpu_b,
+                UpstreamPortProbe::ReadFailed { bdf_key: None },
+                729,
+                rd_get,
+                rd_put,
+                rd_absent,
+            ),
+            RetainedLegacyPcieLoad::None
         );
         clear_retained_legacy_pcie_restore_with_hooks(id, 728, rd_put);
         assert_eq!(REDUCED_PINS.load(Ordering::Acquire), 0);

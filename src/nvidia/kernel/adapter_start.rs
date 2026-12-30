@@ -6156,15 +6156,28 @@ enum RetainedGddr5xLookup {
     UnresolvedIdentity,
 }
 
-fn gddr5x_slot_matches_verified(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gddr5xReserve {
+    Reserved,
+    TableFull,
+    UnresolvedIdentity,
+}
+
+fn gddr5x_slot_matches_identity(
     slot: &RetainedGddr5xBaseline,
     ident: crate::gpu::LegacyPcieIdentity,
 ) -> bool {
     slot.occupied
-        && slot.boot0 != 0
         && slot.identity.is_verifiable()
         && crate::gpu::match_endpoint_identity(slot.identity, ident)
             == crate::gpu::RetainedLegacyPcieMatch::SameVerified
+}
+
+fn gddr5x_slot_matches_verified(
+    slot: &RetainedGddr5xBaseline,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    slot.boot0 != 0 && gddr5x_slot_matches_identity(slot, ident)
 }
 
 fn gddr5x_slot_is_unresolved(
@@ -6172,7 +6185,7 @@ fn gddr5x_slot_is_unresolved(
     bdf_key: u64,
     ident: crate::gpu::LegacyPcieIdentity,
 ) -> bool {
-    if !slot.occupied || slot.boot0 == 0 {
+    if !slot.occupied {
         return false;
     }
     if slot.identity.is_verifiable() {
@@ -6183,36 +6196,116 @@ fn gddr5x_slot_is_unresolved(
     }
 }
 
+fn update_gddr5x_slot_identity(
+    slot: &mut RetainedGddr5xBaseline,
+    bdf_key: u64,
+    owner_gen: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) {
+    slot.bdf_key = bdf_key;
+    slot.owner_gen = owner_gen;
+    if slot.identity.dsn == 0 && ident.dsn != 0 {
+        slot.identity.dsn = ident.dsn;
+    }
+    if nv_rs_core::le::idx::eq(&slot.identity.silicon_uuid, &[0u8; 16])
+        && !nv_rs_core::le::idx::eq(&ident.silicon_uuid, &[0u8; 16])
+    {
+        nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
+    }
+    if slot.identity.boot0 == 0 && ident.boot0 != 0 {
+        slot.identity.boot0 = ident.boot0;
+    }
+}
+
+fn clear_gddr5x_slot(slot: &mut RetainedGddr5xBaseline) {
+    slot.occupied = false;
+    slot.bdf_key = 0;
+    slot.owner_gen = 0;
+    slot.identity.dsn = 0;
+    nv_rs_core::le::idx::zero(&mut slot.identity.silicon_uuid);
+    slot.identity.boot0 = 0;
+    slot.boot0 = 0;
+    slot.config3 = 0;
+    slot.config4 = 0;
+}
+
+fn reserve_gddr5x_baseline_slot(
+    bdf_key: u64,
+    owner_gen: u64,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> Gddr5xReserve {
+    if !ident.is_verifiable() {
+        return Gddr5xReserve::UnresolvedIdentity;
+    }
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return Gddr5xReserve::UnresolvedIdentity;
+    }
+    for slot in slots.iter_mut() {
+        if gddr5x_slot_matches_identity(slot, ident) {
+            update_gddr5x_slot_identity(slot, bdf_key, owner_gen, ident);
+            return Gddr5xReserve::Reserved;
+        }
+    }
+    for slot in slots.iter_mut() {
+        if !slot.occupied {
+            slot.occupied = true;
+            slot.bdf_key = bdf_key;
+            slot.owner_gen = owner_gen;
+            slot.identity.dsn = ident.dsn;
+            nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
+            slot.identity.boot0 = ident.boot0;
+            slot.boot0 = 0;
+            slot.config3 = 0;
+            slot.config4 = 0;
+            return Gddr5xReserve::Reserved;
+        }
+    }
+    Gddr5xReserve::TableFull
+}
+
+fn release_gddr5x_reservation(ident: crate::gpu::LegacyPcieIdentity, owner_gen: u64) {
+    let _lock = RetainedGddr5xLockGuard::lock();
+    // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.boot0 == 0
+            && slot.owner_gen == owner_gen
+            && gddr5x_slot_matches_identity(slot, ident)
+        {
+            clear_gddr5x_slot(slot);
+            return;
+        }
+    }
+}
+
 fn retain_gddr5x_baseline_with_identity(
     bdf_key: u64,
     owner_gen: u64,
     ident: crate::gpu::LegacyPcieIdentity,
     snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
-) {
-    if !ident.is_verifiable() {
-        return;
+) -> bool {
+    if !ident.is_verifiable() || snap.boot0 == 0 {
+        return false;
     }
     let _lock = RetainedGddr5xLockGuard::lock();
     // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
     let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
     for slot in slots.iter_mut() {
-        if gddr5x_slot_matches_verified(slot, ident) {
-            // Preserve the original factory snapshot if already retained; update BDF/owner
-            // and corroborate any newly readable DSN/UUID on this already-verified record.
-            slot.bdf_key = bdf_key;
-            slot.owner_gen = owner_gen;
-            if slot.identity.dsn == 0 && ident.dsn != 0 {
-                slot.identity.dsn = ident.dsn;
+        if gddr5x_slot_matches_identity(slot, ident) {
+            // Preserve the original factory snapshot if already retained; populate if reserved.
+            update_gddr5x_slot_identity(slot, bdf_key, owner_gen, ident);
+            if slot.boot0 == 0 {
+                slot.boot0 = snap.boot0;
+                slot.config3 = snap.config3;
+                slot.config4 = snap.config4;
             }
-            if nv_rs_core::le::idx::eq(&slot.identity.silicon_uuid, &[0u8; 16])
-                && !nv_rs_core::le::idx::eq(&ident.silicon_uuid, &[0u8; 16])
-            {
-                nv_rs_core::le::idx::copy(&mut slot.identity.silicon_uuid, &ident.silicon_uuid);
-            }
-            if slot.identity.boot0 == 0 && ident.boot0 != 0 {
-                slot.identity.boot0 = ident.boot0;
-            }
-            return;
+            return true;
         }
     }
     // Never overwrite or shadow an unresolved factory baseline record.
@@ -6220,7 +6313,7 @@ fn retain_gddr5x_baseline_with_identity(
         .iter()
         .any(|slot| gddr5x_slot_is_unresolved(slot, bdf_key, ident))
     {
-        return;
+        return false;
     }
     for slot in slots.iter_mut() {
         if !slot.occupied {
@@ -6233,9 +6326,10 @@ fn retain_gddr5x_baseline_with_identity(
             slot.boot0 = snap.boot0;
             slot.config3 = snap.config3;
             slot.config4 = snap.config4;
-            return;
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -6244,7 +6338,7 @@ fn retain_gddr5x_baseline(
     pci: *mut core::ffi::c_void,
     snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
 ) {
-    retain_gddr5x_baseline_with_identity(
+    let _ = retain_gddr5x_baseline_with_identity(
         gddr5x_pci_key(pci),
         lease.legacy_pcie_owner_gen(),
         lease.legacy_pcie_endpoint_identity(),
@@ -6294,15 +6388,7 @@ fn clear_retained_gddr5x_baseline(lease: &GpuLease, pci: *mut core::ffi::c_void)
     let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
     for slot in slots.iter_mut() {
         if gddr5x_slot_matches_verified(slot, ident) {
-            slot.occupied = false;
-            slot.bdf_key = 0;
-            slot.owner_gen = 0;
-            slot.identity.dsn = 0;
-            nv_rs_core::le::idx::zero(&mut slot.identity.silicon_uuid);
-            slot.identity.boot0 = 0;
-            slot.boot0 = 0;
-            slot.config3 = 0;
-            slot.config4 = 0;
+            clear_gddr5x_slot(slot);
             return;
         }
     }
@@ -6329,30 +6415,42 @@ fn run_pascal_gddr5x_startup_stage(
         }
         RetainedGddr5xLookup::None => {}
     }
+    let target = resolve_opt_in_gddr5x_profile(pci);
+    if target == nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile::Stock {
+        return Ok(());
+    }
     let ident = lease.legacy_pcie_endpoint_identity();
     if !ident.is_verifiable() {
         return Ok(());
     }
-    match apply_opt_in_gddr5x_timings(pci, guard) {
-        Gddr5xApplyOutcome::Unchanged => Ok(()),
-        Gddr5xApplyOutcome::Applied(snap) => {
-            retain_gddr5x_baseline_with_identity(
-                gddr5x_pci_key(pci),
-                lease.legacy_pcie_owner_gen(),
-                ident,
-                snap,
-            );
+    let bdf_key = gddr5x_pci_key(pci);
+    let owner_gen = lease.legacy_pcie_owner_gen();
+    match reserve_gddr5x_baseline_slot(bdf_key, owner_gen, ident) {
+        Gddr5xReserve::Reserved => {}
+        Gddr5xReserve::TableFull => return Ok(()),
+        Gddr5xReserve::UnresolvedIdentity => return Err(-5),
+    }
+    match apply_opt_in_gddr5x_timings(target, guard) {
+        Gddr5xApplyOutcome::Unchanged => {
+            release_gddr5x_reservation(ident, owner_gen);
             Ok(())
         }
+        Gddr5xApplyOutcome::Applied(snap) => {
+            if retain_gddr5x_baseline_with_identity(bdf_key, owner_gen, ident, snap) {
+                Ok(())
+            } else {
+                let _ = nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap);
+                release_gddr5x_reservation(ident, owner_gen);
+                Err(-5)
+            }
+        }
         Gddr5xApplyOutcome::RollbackFailed(snap) => {
-            retain_gddr5x_baseline_with_identity(
-                gddr5x_pci_key(pci),
-                lease.legacy_pcie_owner_gen(),
-                ident,
-                snap,
-            );
+            let stored = retain_gddr5x_baseline_with_identity(bdf_key, owner_gen, ident, snap);
             if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
                 clear_retained_gddr5x_baseline(lease, pci);
+                release_gddr5x_reservation(ident, owner_gen);
+            } else if !stored {
+                release_gddr5x_reservation(ident, owner_gen);
             }
             Err(-5)
         }
@@ -6365,37 +6463,47 @@ enum Gddr5xApplyOutcome {
     RollbackFailed(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
 }
 
-/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+/// Resolves the effective opt-in GDDR5X timing profile for `pci`.
 /// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
 #[inline(never)]
-fn apply_opt_in_gddr5x_timings(
+fn resolve_opt_in_gddr5x_profile(
     pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-) -> Gddr5xApplyOutcome {
-    use nv_rs_core::gpu::gddr5x_timings::{
-        Gddr5xTimingError, Gddr5xTimingProfile, apply_profile, effective_profile_for_bdf,
-    };
+) -> nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile {
+    use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingProfile, effective_profile_for_bdf};
+    // SAFETY: reads read-only module parameter and copies bounded BDF map into local buffer.
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
+    // SAFETY: `map_buf` has capacity 256 bytes and `nv_rs_gddr5x_timing_map_copy` writes at most `cap` bytes.
     let map_len = unsafe { nv_rs_gddr5x_timing_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 256) }
         .min(256);
     let mut dom = 0u16;
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
-        && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
-    {
-        let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+    // SAFETY: `pci` is a live PCI handle and out-pointers are valid stack slots.
+    if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        // SAFETY: `nv_rs_gddr5x_timing_map_copy` initialized the first `map_len` bytes.
+        let map_slice =
+            unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
         effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
     } else {
         Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-    };
+    }
+}
+
+/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+#[inline(never)]
+fn apply_opt_in_gddr5x_timings(
+    target: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile,
+    guard: &mut LockedGpuRegisters,
+) -> Gddr5xApplyOutcome {
+    use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingError, Gddr5xTimingProfile, apply_profile};
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }
     match apply_profile(guard, target) {
         Ok(outcome) => {
+            // SAFETY: logging helper takes only scalar values.
             unsafe {
                 nv_rs_gddr5x_timing_log(
                     outcome.profile.as_u32(),
@@ -8527,5 +8635,46 @@ mod pm_verify_tests {
             assert_eq!(fixture_mmio_get(cfg3), factory.config3);
             assert_eq!(fixture_mmio_get(cfg4), factory.config4);
         }
+
+        // An active reservation blocks a concurrent same-boot0 device with non-overlapping
+        // identity (UUID-only vs DSN-only) before any timing writes, and releases cleanly.
+        let ident_uuid_only = gpu::LegacyPcieIdentity {
+            dsn: 0,
+            silicon_uuid: [0x5au8; 16],
+            boot0: 0x1340_00a1,
+        };
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key, 20, ident_a),
+            super::Gddr5xReserve::Reserved
+        );
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key ^ 0x200, 21, ident_uuid_only),
+            super::Gddr5xReserve::UnresolvedIdentity
+        );
+        super::release_gddr5x_reservation(ident_a, 20);
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key ^ 0x200, 21, ident_uuid_only),
+            super::Gddr5xReserve::Reserved
+        );
+        super::release_gddr5x_reservation(ident_uuid_only, 21);
+
+        // Full 16-slot table rejects new reservations with `TableFull` so startup skips tuning.
+        for i in 0..16u64 {
+            let id_i = gpu::LegacyPcieIdentity {
+                dsn: 0x1000_0000 + i + 1,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1340_00a1,
+            };
+            assert!(super::retain_gddr5x_baseline_with_identity(
+                bdf_key ^ ((i + 1) << 12),
+                30 + i,
+                id_i,
+                factory
+            ));
+        }
+        assert_eq!(
+            super::reserve_gddr5x_baseline_slot(bdf_key, 50, ident_a),
+            super::Gddr5xReserve::TableFull
+        );
     }
 }
