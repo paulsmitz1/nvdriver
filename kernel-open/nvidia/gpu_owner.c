@@ -734,11 +734,13 @@ int nv_rs_pci_upstream_get_target_gen(struct nv_rs_pci *pci)
 /*
  * Checked PCIe Device Serial Number reader. Walks the PCIe extended capability
  * list with checked config-space dword reads instead of pci_find_ext_capability()
- * so a transient header read error or all-ones (0xffffffff) link-down response
- * returns -EIO rather than masquerading as genuine DSN absence. Returns 0 with
- * *dsn_out = 0 when the device genuinely has no DSN capability, 0 with
- * *dsn_out = dsn on a valid read, or -EIO on any config read failure or
- * malformed capability walk.
+ * so a transient header read error, all-ones (0xffffffff) link-down response, or
+ * inaccessible extended config space (cfg_size <= PCI_CFG_SPACE_SIZE) returns
+ * -EIO rather than masquerading as genuine DSN absence. Returns 0 with
+ * *dsn_out = 0 only when extended config space is readable and confirms the
+ * PCIe device has no DSN capability (or the device is non-PCIe), 0 with
+ * *dsn_out = dsn on a valid read, or -EIO on any config read failure,
+ * inaccessible extended config space, or malformed capability walk.
  */
 static int nv_rs_pci_read_dsn_checked(struct pci_dev *pdev, u64 *dsn_out)
 {
@@ -753,7 +755,7 @@ static int nv_rs_pci_read_dsn_checked(struct pci_dev *pdev, u64 *dsn_out)
     if (!pci_is_pcie(pdev))
         return 0;
     if (pdev->cfg_size <= PCI_CFG_SPACE_SIZE)
-        return 0;
+        return -EIO;
 
     while (ttl-- > 0) {
         int next;
@@ -857,10 +859,6 @@ int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn)
             continue;
         rc = nv_rs_pci_read_dsn_checked(bridge, &dsn);
         if (rc != 0) {
-            saw_read_error = true;
-            continue;
-        }
-        if (expected_dsn != 0 && bridge->cfg_size <= PCI_CFG_SPACE_SIZE) {
             saw_read_error = true;
             continue;
         }

@@ -5963,15 +5963,19 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                         );
                     }
                     RetainedLegacyPcieMatch::DifferentDevice => {
+                        if has_unverified_endpoint_recovery(slots, ident) {
+                            return LoadAttempt::Done(
+                                RetainedLegacyPcieLoad::UnverifiedIdentity,
+                                puts,
+                            );
+                        }
                         if slots[idx].pending.upstream_tls.is_some() {
                             match current_upstream {
                                 UpstreamPortProbe::ReadFailed { .. } => {
-                                    let load = if has_unverified_endpoint_recovery(slots, ident) {
-                                        RetainedLegacyPcieLoad::UnverifiedIdentity
-                                    } else {
-                                        RetainedLegacyPcieLoad::UnverifiedBridge
-                                    };
-                                    return LoadAttempt::Done(load, puts);
+                                    return LoadAttempt::Done(
+                                        RetainedLegacyPcieLoad::UnverifiedBridge,
+                                        puts,
+                                    );
                                 }
                                 UpstreamPortProbe::Verified(cur)
                                     if upstream_port_matches_slot(
@@ -6002,12 +6006,10 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                                         cur,
                                     ) =>
                                 {
-                                    let load = if has_unverified_endpoint_recovery(slots, ident) {
-                                        RetainedLegacyPcieLoad::UnverifiedIdentity
-                                    } else {
-                                        RetainedLegacyPcieLoad::UnverifiedBridge
-                                    };
-                                    return LoadAttempt::Done(load, puts);
+                                    return LoadAttempt::Done(
+                                        RetainedLegacyPcieLoad::UnverifiedBridge,
+                                        puts,
+                                    );
                                 }
                                 UpstreamPortProbe::Verified(cur)
                                     if upstream_port_proven_replaced(
@@ -9021,6 +9023,73 @@ mod pm_tests {
             clear_retained_legacy_pcie_restore_with_hooks(id_other_bdf, base_gen + 2, pin_put);
             assert_eq!(PINS.load(Ordering::Acquire), 0);
         }
+
+        // Pass 2 upstream-match fail-closed: when a GPU with DSN-only identity differing from
+        // the combined endpoint+bridge slot at `id` rebinds under that same bridge while another
+        // UUID-only endpoint slot remains unverified for it, Pass 2 must return
+        // `UnverifiedIdentity` and leave both retained slots unchanged.
+        let id_dsn_a = LegacyPcieIdentity {
+            dsn: 0xaaaa_1111_2222_3333,
+            silicon_uuid: [0u8; 16],
+            boot0: id_vfio_a.boot0,
+        };
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            id_dsn_a,
+            445,
+            true,
+            &endpoint_and_bridge,
+            pin_get,
+            pin_put,
+        ));
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id_other_bdf,
+            id_vfio_a,
+            446,
+            true,
+            &endpoint_only,
+            pin_get,
+            pin_put,
+        ));
+        assert_eq!(PINS.load(Ordering::Acquire), 2);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                id_dsn_only,
+                UpstreamPortProbe::Verified(bridge_port),
+                447,
+                pin_get,
+                pin_put,
+            ),
+            RetainedLegacyPcieLoad::UnverifiedIdentity
+        );
+        assert_eq!(PINS.load(Ordering::Acquire), 2);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                id_dsn_a,
+                UpstreamPortProbe::Verified(bridge_port),
+                448,
+                pin_get,
+                pin_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(endpoint_and_bridge)
+        );
+        clear_retained_legacy_pcie_restore_with_hooks(id, 448, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id_other_bdf,
+                id_vfio_a,
+                UpstreamPortProbe::Verified(other_bridge_port),
+                449,
+                pin_get,
+                pin_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(endpoint_only)
+        );
+        clear_retained_legacy_pcie_restore_with_hooks(id_other_bdf, 449, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 
     #[test]

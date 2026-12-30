@@ -1669,10 +1669,27 @@ static void test_metadata_clamps_and_sha256(void)
     bridge.dsn_cfg_hdr_reads = 0;
     assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
     bridge.dsn_cfg_hdr_after_fail = 0;
-    /* Standard 256-byte config space (no ext caps) is genuine DSN absence, not -EIO. */
+    /* Inaccessible extended config space (cfg_size <= 256) cannot verify DSN absence: fail closed (-EIO). */
     bridge.cfg_size = PCI_CFG_SPACE_SIZE;
+    u_bdf = 0;
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO &&
+           u_bdf != 0ULL && u_dsn == 0ULL);
+    bridge.lnkctl2_writes = 0;
+    assert(nv_rs_pci_upstream_restore_target_gen(&pci, 2, u_bdf, u_vid, 0ULL) == -EIO);
+    assert(bridge.lnkctl2_writes == 0);
+    /* Genuine DSN absence established by readable extended capability headers returns 0 with dsn == 0. */
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0;
     u_dsn = 0xdeadbeefULL;
     assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == 0 && u_dsn == 0ULL);
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = 0x0001u; /* non-DSN ext cap (AER) with next == 0 */
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == 0 && u_dsn == 0ULL);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.dsn = 0x1122334455667788ULL;
     /* Corrupt/truncated next pointer past cfg_size - 4 during the walk fails closed (-EIO). */
     bridge.cfg_size = 0x200;
     bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE;
@@ -1742,7 +1759,7 @@ static void test_metadata_clamps_and_sha256(void)
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x5555666677778888ULL) == 1);
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == 0);
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0ULL) == 0);
-    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == -EIO);
     assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == -EIO);
     br_nodsn.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
     assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == 0);
