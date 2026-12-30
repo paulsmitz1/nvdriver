@@ -8430,6 +8430,8 @@ mod pm_verify_tests {
             assert_eq!(fixture_pci_close(pci2), 0);
             nv_rs_test_pci_gpu_id_set(u32::MAX);
         }
+    }
+
     #[test]
     fn unrecovered_pcie_gen_cleanup_fails_closed_before_next_stage() {
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
