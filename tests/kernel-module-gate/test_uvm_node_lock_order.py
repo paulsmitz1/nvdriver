@@ -1509,7 +1509,7 @@ class TestNodeLockOrder(unittest.TestCase):
             "if (pp.token) nv_rs_os_desc_pin_release(&pp);",
             "if (foo()) { nv_rs_os_desc_pin_release(&pp); }",
             "nv_rs_rmapi_os_unlock_user_pages(pp.token); nv_rs_os_desc_pin_release(&pp);",
-            "nv_rs_os_desc_pin_release(&pp); mutex_unlock(&nv_rs_rmapi_lock);",
+            "nv_rs_os_desc_pin_release(&pp); nv_rs_rmapi_node_unlock();",
         ):
             with self.subTest(replacement=replacement):
                 changed = re.sub(UNPIN_TOKEN, replacement, body[label.start():])

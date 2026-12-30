@@ -1981,8 +1981,8 @@ struct nv_rs_rmapi_alloc {
     struct page *pages[];
 };
 #if BITS_PER_LONG == 64
-static_assert(sizeof(struct nv_rs_rmapi_alloc) == 184,
-              "nv_rs_rmapi_alloc header must stay 184 bytes on 64-bit");
+static_assert(sizeof(struct nv_rs_rmapi_alloc) == 200,
+              "nv_rs_rmapi_alloc header must stay 200 bytes on 64-bit (late_next/late_charge and io_owner included)");
 #endif
 
 static inline bool nv_rs_rmapi_alloc_no_pages(const struct nv_rs_rmapi_alloc *alloc)
