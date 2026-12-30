@@ -6123,16 +6123,16 @@ unsafe fn apply_live_inforom_retired_pages(
     // - a live JFFS block-FS area passed a full block-checksum audit, holds zero current `PBL`
     //   blocks, and has an intact `ROM` directory omitting `PBL` (e.g. Quadro P4000 `10de:1bb1`),
     // and in both cases `NV_PMC_BOOT_0` still matches probe identity after the raw scans.
-    // The `!scratch.info.valid` and `gp100_inforom.is_none()` guards apply only to the
-    // no-partition branch. The JFFS branch does not apply them, because the audit above already
-    // reads the same area and this branch must accept the populated `gp100_inforom` from that read
-    // (stock divergence SD-5111).
+    // The `gp100_inforom.is_none()` guard applies only to the no-partition branch. The JFFS branch
+    // does not apply it, because the audit above already reads the same area and this branch must
+    // accept the populated `gp100_inforom` from that read (stock divergence SD-5111). The
+    // `!scratch.info.valid` guard applies to both branches.
     let no_inforom_partition = vbios_inforom_absent
         && flat_prom_no_rom_dir
         && block_fs_clean_absent
-        && !scratch.info.valid
         && facts_gp100_inforom_is_none(node, gpu_id);
     if (no_inforom_partition || block_fs_confirmed_no_pbl)
+        && !scratch.info.valid
         && scratch.pbl.status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
         && scratch.pbl.count == 0
         && let Some(facts) = node.gpus.facts(gpu_id)
@@ -11378,6 +11378,14 @@ fn legacy_pmu_i2c_carve_constraints_gp104_jffs_without_pbl() {
 
         fixture_prom_set(no_pbl_img.as_ptr(), no_pbl_img.len());
         populate_live_inforom(gpu_ok, pci, &mut node.gpus.facts_mut(gpu_ok).unwrap().props);
+        // A live flat-PROM `info.valid` still fails closed on the JFFS branch.
+        (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).info.valid = true;
+        assert_eq!(
+            apply_live_inforom_retired_pages(node, gpu_ok, Some(false), pci, true),
+            Ok(())
+        );
+        assert!(!node.gpus.pbl_carve_verified(gpu_ok));
+        (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).info.valid = false;
         assert_eq!(
             apply_live_inforom_retired_pages(node, gpu_ok, Some(false), pci, true),
             Ok(())

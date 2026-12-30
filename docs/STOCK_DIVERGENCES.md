@@ -5010,6 +5010,16 @@ Existing entries keep their original numbers.
   `src/nvidia/src/rmapi/gpu.rs` (`CMD_ECC_GET_REPAIR_STATUS`).
 - **Status:** open.
 
+### SD-5111: JFFS InfoROM areas verified to omit `PBL` confirm PBL absence even with populated `gp100_inforom`
+
+- **Stock:** unverified in stock `580.178.04` internal RM code; observed on bare-metal Quadro P4000 (`10de:1bb1`, `580.178.04`) that a board with a valid JFFS InfoROM omitting `PBL` operates with zero retired pages.
+- **nvdriver:** `apply_live_inforom_retired_pages` keeps the `!scratch.info.valid && facts.gp100_inforom.is_none()` guards on the no-partition branch (`#3753`), and keeps `!scratch.info.valid` on the JFFS branch (`5f28528f`), skipping only `facts.gp100_inforom.is_none()` when `block_fs_confirmed_no_pbl` confirms `BlockFsPblRead::AbsentInArea`.
+- **Why:** two separate reads run: activation populates `facts.gp100_inforom` (`src/nvidia/kernel/rmapi_inforom.rs:295-341`), while the JFFS PBL audit (`src/nvidia/src/gpu/gp100_inforom.rs:825-857`) only returns a `BlockFsPblRead` classification proving zero current `PBL` blocks, no overlapping current `ROM` copies, and an intact `ROM` directory omitting `PBL`, plus matching post-scan `NV_PMC_BOOT_0`. Applying the no-partition `gp100_inforom.is_none()` guard there would reject valid non-ECC JFFS boards.
+- **Stock's likely reason:** Guess: stock checks the parsed InfoROM `PBL` object presence directly instead of gating on whether another activation read populated an InfoROM snapshot.
+- **Suspect it when:** a GP104/GP10x board with a clean JFFS InfoROM unexpectedly skips VRAM carving (audit failed closed), or carves without retired pages on a board that actually carries retired pages in a `PBL` object.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, comment `stock divergence SD-5111`), `src/nvidia/kernel/rmapi_inforom.rs`, `src/nvidia/src/gpu/gp100_inforom.rs` (`jffs_area_confirmed_without_pbl`).
+- **Status:** open.
+
 ### SD-4959: Maxwell's `RI` locator skips the image checksums that stock reads
 - **Stock:** `_nv060125rm` builds the VBIOS image list and checksums each image except code type 3 and images with
   NPDE flag bit 2 set. `_nv037083rm` walks that list, skips a `BV` record, and takes the first `RI` record.
@@ -5993,14 +6003,4 @@ Existing entries keep their original numbers.
 - **Stock's likely reason:** stock's unified `IntrService` table handles kernel callbacks and broader engine lists on every chip.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
-- **Status:** open.
-
-### SD-5111: JFFS InfoROM areas verified to omit `PBL` confirm PBL absence even with populated `gp100_inforom`
-
-- **Stock:** 580.178.04 reads a valid JFFS InfoROM block-FS area and treats an intact `ROM` directory without a `PBL` object as zero retired pages for VRAM carving.
-- **nvdriver:** `apply_live_inforom_retired_pages` keeps the `!scratch.info.valid && facts.gp100_inforom.is_none()` guards on the no-partition branch (`#3753`), while the JFFS branch (`block_fs_confirmed_no_pbl`) accepts `BlockFsPblRead::AbsentInArea` even when `gp100_inforom` is populated by that audit.
-- **Why:** the full-area JFFS checksum audit itself populates `gp100_inforom` while proving zero current `PBL` blocks, no overlapping current `ROM` copies, and an intact `ROM` directory omitting `PBL` (verified on Quadro P4000 `10de:1bb1`), plus matching post-scan `NV_PMC_BOOT_0`. Applying the no-partition guards there would reject valid non-ECC JFFS boards.
-- **Stock's likely reason:** stock checks the parsed InfoROM `PBL` object presence directly instead of gating on whether an InfoROM partition was populated.
-- **Suspect it when:** a GP104/GP10x board with a JFFS InfoROM either skips VRAM carving unexpectedly (audit failed closed) or carves without retired pages on a board whose `ROM` directory does not list `PBL`.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, comment `stock divergence SD-5111`), `src/nvidia/src/gpu/gp100_inforom.rs` (`jffs_area_confirmed_without_pbl`).
 - **Status:** open.
