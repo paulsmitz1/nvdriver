@@ -3879,26 +3879,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(lease, pci, false) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(lease, pci, false);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(lease, pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(lease, pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(lease, pci, false);
-                }
-                return Err(-5);
-            }
-        }
+        run_pascal_gddr5x_startup_stage(lease, pci, &mut guard)?;
     }
 
     // What ACR answered, or `None` when it did not run.
@@ -4420,14 +4401,22 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Some(snap) = load_retained_gddr5x_baseline(lease, pci, false) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(lease, pci, false);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
+                        match lookup_retained_gddr5x_baseline(lease, pci) {
+                            RetainedGddr5xLookup::Verified(snap) => {
+                                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
+                                    .is_ok()
+                                {
+                                    clear_retained_gddr5x_baseline(lease, pci);
+                                } else if restore_err.is_none() {
+                                    restore_err = Some(-5);
+                                }
                             }
+                            RetainedGddr5xLookup::UnresolvedIdentity => {
+                                if restore_err.is_none() {
+                                    restore_err = Some(-5);
+                                }
+                            }
+                            RetainedGddr5xLookup::None => {}
                         }
                         mask_pascal_fault_intr(&mut g);
                     }
@@ -4436,8 +4425,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32);
                             restore_err = Some(err);
                         }
-                        if load_retained_gddr5x_baseline(lease, pci, false).is_some()
-                            && restore_err.is_none()
+                        if !matches!(
+                            lookup_retained_gddr5x_baseline(lease, pci),
+                            RetainedGddr5xLookup::None
+                        ) && restore_err.is_none()
                         {
                             restore_err = Some(err);
                         }
@@ -4462,8 +4453,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut restore_err: Option<i32> = None;
     let has_gp100_hbm = lease.gp100_hbm_baseline().is_some();
-    let has_gddr5x = load_retained_gddr5x_baseline(lease, pci, false).is_some();
-    if has_gp100_hbm || has_gddr5x {
+    let gddr5x_state = lookup_retained_gddr5x_baseline(lease, pci);
+    if matches!(gddr5x_state, RetainedGddr5xLookup::UnresolvedIdentity) {
+        restore_err = Some(-5);
+    }
+    let has_verified_gddr5x = matches!(gddr5x_state, RetainedGddr5xLookup::Verified(_));
+    if has_gp100_hbm || has_verified_gddr5x {
         match unsafe { lease.lock_register_io() } {
             Ok(mut g) => {
                 if let Some(base) = lease.gp100_hbm_baseline() {
@@ -4473,9 +4468,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         restore_err = Some(-5);
                     }
                 }
-                if let Some(snap) = load_retained_gddr5x_baseline(lease, pci, false) {
+                if let RetainedGddr5xLookup::Verified(snap) =
+                    lookup_retained_gddr5x_baseline(lease, pci)
+                {
                     if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
-                        clear_retained_gddr5x_baseline(lease, pci, false);
+                        clear_retained_gddr5x_baseline(lease, pci);
                     } else if restore_err.is_none() {
                         restore_err = Some(-5);
                     }
@@ -4485,7 +4482,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if has_gp100_hbm {
                     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_LOCK_FAIL, err as u32) };
                 }
-                restore_err = Some(err);
+                if restore_err.is_none() {
+                    restore_err = Some(err);
+                }
             }
         }
     }
@@ -4644,9 +4643,9 @@ fn restore_retained_memory_baselines(
             }
         }
     }
-    if let Some(snap) = load_retained_gddr5x_baseline(lease, pci, require_verified_endpoint) {
+    if let RetainedGddr5xLookup::Verified(snap) = lookup_retained_gddr5x_baseline(lease, pci) {
         if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
-            clear_retained_gddr5x_baseline(lease, pci, require_verified_endpoint);
+            clear_retained_gddr5x_baseline(lease, pci);
         }
     }
 }
@@ -6150,24 +6149,38 @@ fn gddr5x_pci_key(pci: *mut core::ffi::c_void) -> u64 {
     }
 }
 
-fn gddr5x_slot_matches(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetainedGddr5xLookup {
+    None,
+    Verified(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
+    UnresolvedIdentity,
+}
+
+fn gddr5x_slot_matches_verified(
+    slot: &RetainedGddr5xBaseline,
+    ident: crate::gpu::LegacyPcieIdentity,
+) -> bool {
+    slot.occupied
+        && slot.boot0 != 0
+        && slot.identity.is_verifiable()
+        && crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::SameVerified
+}
+
+fn gddr5x_slot_is_unresolved(
     slot: &RetainedGddr5xBaseline,
     bdf_key: u64,
-    owner_gen: u64,
     ident: crate::gpu::LegacyPcieIdentity,
-    require_verified_identity: bool,
 ) -> bool {
     if !slot.occupied || slot.boot0 == 0 {
         return false;
     }
     if slot.identity.is_verifiable() {
-        return crate::gpu::match_endpoint_identity(slot.identity, ident)
-            == crate::gpu::RetainedLegacyPcieMatch::SameVerified;
+        crate::gpu::match_endpoint_identity(slot.identity, ident)
+            == crate::gpu::RetainedLegacyPcieMatch::Unverified
+    } else {
+        slot.bdf_key == bdf_key
     }
-    if require_verified_identity {
-        return false;
-    }
-    slot.owner_gen != 0 && slot.owner_gen == owner_gen && slot.bdf_key == bdf_key
 }
 
 fn retain_gddr5x_baseline_with_identity(
@@ -6176,13 +6189,16 @@ fn retain_gddr5x_baseline_with_identity(
     ident: crate::gpu::LegacyPcieIdentity,
     snap: nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot,
 ) {
+    if !ident.is_verifiable() {
+        return;
+    }
     let _lock = RetainedGddr5xLockGuard::lock();
     // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
     let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
     for slot in slots.iter_mut() {
-        if gddr5x_slot_matches(slot, bdf_key, owner_gen, ident, false) {
+        if gddr5x_slot_matches_verified(slot, ident) {
             // Preserve the original factory snapshot if already retained; update BDF/owner
-            // and corroborate any newly readable DSN/UUID.
+            // and corroborate any newly readable DSN/UUID on this already-verified record.
             slot.bdf_key = bdf_key;
             slot.owner_gen = owner_gen;
             if slot.identity.dsn == 0 && ident.dsn != 0 {
@@ -6198,6 +6214,13 @@ fn retain_gddr5x_baseline_with_identity(
             }
             return;
         }
+    }
+    // Never overwrite or shadow an unresolved factory baseline record.
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, bdf_key, ident))
+    {
+        return;
     }
     for slot in slots.iter_mut() {
         if !slot.occupied {
@@ -6215,6 +6238,7 @@ fn retain_gddr5x_baseline_with_identity(
     }
 }
 
+#[cfg(test)]
 fn retain_gddr5x_baseline(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
@@ -6228,47 +6252,48 @@ fn retain_gddr5x_baseline(
     );
 }
 
-fn load_retained_gddr5x_baseline(
+fn lookup_retained_gddr5x_baseline(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
-    require_verified_identity: bool,
-) -> Option<nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot> {
+) -> RetainedGddr5xLookup {
     let key = gddr5x_pci_key(pci);
-    let owner_gen = lease.legacy_pcie_owner_gen();
     let ident = lease.legacy_pcie_endpoint_identity();
     let _lock = RetainedGddr5xLockGuard::lock();
     // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
     let slots = unsafe { &*RETAINED_GDDR5X_BASELINES.0.get() };
     for slot in slots.iter() {
-        if gddr5x_slot_matches(slot, key, owner_gen, ident, require_verified_identity) {
-            return Some(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
-                boot0: slot.boot0,
-                fbio_broadcast: 0,
-                timing1_refresh: 0,
-                config0: 0,
-                config1: 0,
-                config2: 0,
-                config3: slot.config3,
-                config4: slot.config4,
-            });
+        if gddr5x_slot_matches_verified(slot, ident) {
+            return RetainedGddr5xLookup::Verified(
+                nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot {
+                    boot0: slot.boot0,
+                    fbio_broadcast: 0,
+                    timing1_refresh: 0,
+                    config0: 0,
+                    config1: 0,
+                    config2: 0,
+                    config3: slot.config3,
+                    config4: slot.config4,
+                },
+            );
         }
     }
-    None
+    if slots
+        .iter()
+        .any(|slot| gddr5x_slot_is_unresolved(slot, key, ident))
+    {
+        return RetainedGddr5xLookup::UnresolvedIdentity;
+    }
+    RetainedGddr5xLookup::None
 }
 
-fn clear_retained_gddr5x_baseline(
-    lease: &GpuLease,
-    pci: *mut core::ffi::c_void,
-    require_verified_identity: bool,
-) {
-    let key = gddr5x_pci_key(pci);
-    let owner_gen = lease.legacy_pcie_owner_gen();
+fn clear_retained_gddr5x_baseline(lease: &GpuLease, pci: *mut core::ffi::c_void) {
+    let _ = pci;
     let ident = lease.legacy_pcie_endpoint_identity();
     let _lock = RetainedGddr5xLockGuard::lock();
     // SAFETY: `RetainedGddr5xLockGuard` serializes access to `RETAINED_GDDR5X_BASELINES`.
     let slots = unsafe { &mut *RETAINED_GDDR5X_BASELINES.0.get() };
     for slot in slots.iter_mut() {
-        if gddr5x_slot_matches(slot, key, owner_gen, ident, require_verified_identity) {
+        if gddr5x_slot_matches_verified(slot, ident) {
             slot.occupied = false;
             slot.bdf_key = 0;
             slot.owner_gen = 0;
@@ -6279,6 +6304,57 @@ fn clear_retained_gddr5x_baseline(
             slot.config3 = 0;
             slot.config4 = 0;
             return;
+        }
+    }
+}
+
+#[inline(never)]
+fn run_pascal_gddr5x_startup_stage(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    match lookup_retained_gddr5x_baseline(lease, pci) {
+        RetainedGddr5xLookup::Verified(pending) => {
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &pending).is_ok() {
+                clear_retained_gddr5x_baseline(lease, pci);
+            } else {
+                return Err(-5);
+            }
+        }
+        RetainedGddr5xLookup::UnresolvedIdentity => {
+            // Fail closed when a retained factory baseline cannot be verified for this
+            // endpoint: never tune over still-tuned registers and keep the factory record intact.
+            return Err(-5);
+        }
+        RetainedGddr5xLookup::None => {}
+    }
+    let ident = lease.legacy_pcie_endpoint_identity();
+    if !ident.is_verifiable() {
+        return Ok(());
+    }
+    match apply_opt_in_gddr5x_timings(pci, guard) {
+        Gddr5xApplyOutcome::Unchanged => Ok(()),
+        Gddr5xApplyOutcome::Applied(snap) => {
+            retain_gddr5x_baseline_with_identity(
+                gddr5x_pci_key(pci),
+                lease.legacy_pcie_owner_gen(),
+                ident,
+                snap,
+            );
+            Ok(())
+        }
+        Gddr5xApplyOutcome::RollbackFailed(snap) => {
+            retain_gddr5x_baseline_with_identity(
+                gddr5x_pci_key(pci),
+                lease.legacy_pcie_owner_gen(),
+                ident,
+                snap,
+            );
+            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+                clear_retained_gddr5x_baseline(lease, pci);
+            }
+            Err(-5)
         }
     }
 }
@@ -8073,17 +8149,29 @@ mod pm_verify_tests {
         };
         let cfg3 = u64::from(nv_rs_core::gpu::gddr5x_timings::FBPA_CONFIG3);
         let cfg4 = u64::from(nv_rs_core::gpu::gddr5x_timings::FBPA_CONFIG4);
-        // SAFETY: configure only this fixture's isolated MMIO map.
+        struct ClearDsnGuard(*mut core::ffi::c_void);
+        impl Drop for ClearDsnGuard {
+            fn drop(&mut self) {
+                // SAFETY: fixture owns this PCI token for the test duration.
+                unsafe { super::fixture_pci_set_dsn(self.0, 0) };
+            }
+        }
+        // SAFETY: configure only this fixture's isolated MMIO map and DSN stub.
         unsafe {
+            super::fixture_pci_set_dsn(lease.pci_token(), 0x1111_2222_3333_4444);
             fixture_mmio_set(lcs_reg, 0xffff_ffff);
             fixture_mmio_set(cfg3, 0x0000_2200);
             fixture_mmio_set(cfg4, 0x0002_0000);
         }
+        let _clear_dsn = ClearDsnGuard(lease.pci_token());
         lease.record_pending_legacy_pcie_restore(&pending);
         super::retain_gddr5x_baseline(&lease, lease.pci_token(), gddr5x_snap);
         assert_eq!(super::restore_pending_legacy_pcie_if_open_active(&lease, 1), Err(-5));
         assert_eq!(lease.pending_legacy_pcie_restore().unwrap(), pending);
-        assert!(super::load_retained_gddr5x_baseline(&lease, lease.pci_token(), false).is_none());
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+            super::RetainedGddr5xLookup::None
+        );
         // SAFETY: read back only this fixture's isolated MMIO map.
         unsafe {
             assert_eq!(fixture_mmio_get(cfg3), gddr5x_snap.config3);
@@ -8116,8 +8204,9 @@ mod pm_verify_tests {
         let cfg3 = u64::from(FBPA_CONFIG3);
         let cfg4 = u64::from(FBPA_CONFIG4);
         let hbm_reg = u64::from(PROFILE_GP100.coeff_write_reg);
-        // SAFETY: configure only this fixture's isolated MMIO map.
+        // SAFETY: configure only this fixture's isolated MMIO map and DSN stub.
         unsafe {
+            super::fixture_pci_set_dsn(lease.pci_token(), 0x5555_6666_7777_8888);
             fixture_mmio_set(cfg3, 0x0000_2200);
             fixture_mmio_set(cfg4, 0x0002_0000);
             fixture_mmio_set(hbm_reg, 0xdead_beef);
@@ -8131,7 +8220,10 @@ mod pm_verify_tests {
         impl Drop for RestoreGuard<'_> {
             fn drop(&mut self) {
                 // SAFETY: `fixture` owns the pinned `KernelGpu` exclusively for this test.
-                unsafe { self.lease.restore_legacy_pcie_identity_for_test(self.saved) };
+                unsafe {
+                    self.lease.restore_legacy_pcie_identity_for_test(self.saved);
+                    super::fixture_pci_set_dsn(self.lease.pci_token(), 0);
+                }
                 self.lease.clear_gp100_hbm_baseline();
             }
         }
@@ -8143,9 +8235,10 @@ mod pm_verify_tests {
         };
 
         let assert_untouched = || {
-            assert!(
-                super::load_retained_gddr5x_baseline(&lease, lease.pci_token(), false).is_some()
-            );
+            assert!(matches!(
+                super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+                super::RetainedGddr5xLookup::Verified(_)
+            ));
             assert_eq!(lease.gp100_hbm_baseline(), Some(STOCK));
             // SAFETY: read back only this fixture's isolated MMIO map.
             unsafe {
@@ -8324,11 +8417,115 @@ mod pm_verify_tests {
             assert_eq!(fixture_mmio_get(cfg3), gddr5x_a.config3);
             assert_eq!(fixture_mmio_get(cfg4), gddr5x_a.config4);
         }
-        assert!(super::load_retained_gddr5x_baseline(&lease, lease.pci_token(), true).is_none());
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, lease.pci_token()),
+            super::RetainedGddr5xLookup::None
+        );
         // PCIe slot remains blocked on bridge uncertainty.
         assert_eq!(
             lease.pending_legacy_pcie_restore(),
             Err(gpu::PendingLegacyPcieLoadError::UnverifiedBridge(-5))
         );
+    }
+
+    #[test]
+    fn gddr5x_unresolved_identity_fails_closed_without_tuning_or_clearing() {
+        use nv_rs_core::gpu::gddr5x_timings::{Gddr5xTimingSnapshot, FBPA_CONFIG3, FBPA_CONFIG4};
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _clear_gddr5x = ClearRetainedGddr5xGuard;
+        let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
+        let lease = fixture.lease();
+        let pci = lease.pci_token();
+        let cfg3 = u64::from(FBPA_CONFIG3);
+        let cfg4 = u64::from(FBPA_CONFIG4);
+        let factory = Gddr5xTimingSnapshot {
+            boot0: 0x1340_00a1,
+            fbio_broadcast: 0x8,
+            timing1_refresh: 0x0000_0400,
+            config0: 0x1020_3040,
+            config1: 0,
+            config2: 0,
+            config3: 0x0000_4400,
+            config4: 0x0004_0000,
+        };
+        let dsn_a = 0xaaaa_bbbb_cccc_dddd;
+        let ident_a = gpu::LegacyPcieIdentity {
+            dsn: dsn_a,
+            silicon_uuid: [0u8; 16],
+            boot0: 0x1340_00a1,
+        };
+        let bdf_key = super::gddr5x_pci_key(pci);
+        // Unverifiable identity (zero DSN + zero UUID) is never stored in the retained table.
+        super::retain_gddr5x_baseline_with_identity(
+            bdf_key,
+            10,
+            gpu::LegacyPcieIdentity {
+                dsn: 0,
+                silicon_uuid: [0u8; 16],
+                boot0: 0x1340_00a1,
+            },
+            factory,
+        );
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::None
+        );
+
+        // Seed GPU A's verified factory baseline, then simulate a rebind whose DSN/UUID
+        // cannot be read (fixture default DSN=0, UUID=0).
+        super::retain_gddr5x_baseline_with_identity(bdf_key, 11, ident_a, factory);
+        // SAFETY: configure only this fixture's isolated MMIO map.
+        unsafe {
+            fixture_mmio_set(cfg3, 0x0000_2200);
+            fixture_mmio_set(cfg4, 0x0002_0000);
+        }
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::UnresolvedIdentity
+        );
+        // SAFETY: fixture holds a live GPU lease and serializes test access.
+        let mut guard = unsafe { lease.lock_register_io().unwrap() };
+        // Startup must fail closed without tuning or clearing the retained factory baseline.
+        assert_eq!(
+            super::run_pascal_gddr5x_startup_stage(&lease, pci, &mut guard),
+            Err(-5)
+        );
+        // Refusal/cleanup paths must also leave the unverified record and registers untouched.
+        super::restore_retained_memory_baselines(&lease, pci, &mut guard, false);
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::UnresolvedIdentity
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), 0x0000_2200);
+            assert_eq!(fixture_mmio_get(cfg4), 0x0002_0000);
+        }
+
+        // Once GPU A's DSN is readable again, startup restores the factory baseline and clears it.
+        struct ClearDsnGuard(*mut core::ffi::c_void);
+        impl Drop for ClearDsnGuard {
+            fn drop(&mut self) {
+                // SAFETY: fixture owns this PCI token for the test duration.
+                unsafe { super::fixture_pci_set_dsn(self.0, 0) };
+            }
+        }
+        // SAFETY: configure only this fixture's isolated DSN stub.
+        unsafe { super::fixture_pci_set_dsn(pci, dsn_a) };
+        let _clear_dsn = ClearDsnGuard(pci);
+        assert_eq!(
+            super::run_pascal_gddr5x_startup_stage(&lease, pci, &mut guard),
+            Ok(())
+        );
+        assert_eq!(
+            super::lookup_retained_gddr5x_baseline(&lease, pci),
+            super::RetainedGddr5xLookup::None
+        );
+        // SAFETY: read back only this fixture's isolated MMIO map.
+        unsafe {
+            assert_eq!(fixture_mmio_get(cfg3), factory.config3);
+            assert_eq!(fixture_mmio_get(cfg4), factory.config4);
+        }
     }
 }

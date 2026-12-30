@@ -4613,12 +4613,10 @@ fn upstream_port_reduced_dsn_uncertain(
 fn has_reduced_dsn_upstream_slot(
     slots: &[RetainedLegacyPcieSlot; RETAINED_LEGACY_PCIE_SLOTS],
     cur: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
-    new_owner_gen: u64,
 ) -> bool {
     slots.iter().any(|s| {
         s.occupied
             && s.pending.upstream_tls.is_some()
-            && (s.owner_gen == 0 || s.owner_gen == new_owner_gen)
             && upstream_port_reduced_dsn_uncertain(s.pending.upstream_port, cur)
     })
 }
@@ -5883,7 +5881,7 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                     }
                 }
                 if slots[idx].pending.upstream_tls.is_none()
-                    && has_reduced_dsn_upstream_slot(slots, cur, new_owner_gen)
+                    && has_reduced_dsn_upstream_slot(slots, cur)
                 {
                     return LoadAttempt::Done(RetainedLegacyPcieLoad::UnverifiedBridge, puts);
                 }
@@ -6099,7 +6097,7 @@ fn load_retained_legacy_pcie_restore_verified_with_bridge_probe(
                     puts += retire_replaced_bridge_slots(slots, cur, absent_ids);
                     return LoadAttempt::Done(RetainedLegacyPcieLoad::Verified(bridge_only), puts);
                 }
-                if has_reduced_dsn_upstream_slot(slots, cur, new_owner_gen) {
+                if has_reduced_dsn_upstream_slot(slots, cur) {
                     return LoadAttempt::Done(RetainedLegacyPcieLoad::UnverifiedBridge, puts);
                 }
                 if new_owner_gen != 0 {
@@ -9770,6 +9768,33 @@ mod pm_tests {
             RetainedLegacyPcieLoad::Verified(combo_pending)
         );
         clear_retained_legacy_pcie_restore_with_hooks(id, 724, rd_put);
+        assert_eq!(REDUCED_PINS.load(Ordering::Acquire), 0);
+
+        // Foreign-owned combined slot (`hand_off = false`, nonzero `owner_gen`) must also
+        // return `UnverifiedBridge` when a successor probes the same bridge with reduced DSN 0.
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_a,
+            728,
+            false,
+            &combo_pending,
+            rd_get,
+            rd_put,
+        ));
+        assert_eq!(REDUCED_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_bridge_probe(
+                id_other,
+                gpu_b,
+                UpstreamPortProbe::Verified(br_reduced_zero),
+                729,
+                rd_get,
+                rd_put,
+                rd_absent,
+            ),
+            RetainedLegacyPcieLoad::UnverifiedBridge
+        );
+        clear_retained_legacy_pcie_restore_with_hooks(id, 728, rd_put);
         assert_eq!(REDUCED_PINS.load(Ordering::Acquire), 0);
 
         // Genuinely DSN-less bridge (`old.dsn == 0`, `cur.dsn == 0`) remains Verified.
