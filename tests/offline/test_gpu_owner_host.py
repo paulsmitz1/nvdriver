@@ -470,6 +470,11 @@ MOCK_PCI_H = """\
 #define PCI_EXP_LNKCAP_SLS 0x0000000fu
 #define PCI_EXP_LNKCTL2 0x30
 #define PCI_EXP_LNKCTL2_TLS 0x000fu
+#define PCI_CFG_SPACE_SIZE 256
+#define PCI_CFG_SPACE_EXP_SIZE 4096
+#define PCI_EXT_CAP_ID(header) ((header) & 0x0000ffffu)
+#define PCI_EXT_CAP_NEXT(header) (((header) >> 20) & 0xffcu)
+#define PCI_EXT_CAP_ID_DSN 0x03
 
 struct device {
     const char *init_name;
@@ -485,9 +490,18 @@ struct pci_dev {
     unsigned int devfn;
     bool is_virtfn;
     bool is_pcie;
+    int cfg_size;
+    u16 vendor;
+    u16 device;
     u32 lnkcap;
     u16 lnkctl2;
+    unsigned int lnkctl2_writes;
     u64 dsn;
+    int dsn_cfg_fail_where;
+    int dsn_cfg_fail_rc;
+    u32 dsn_cfg_fail_val;
+    int dsn_cfg_hdr_after_fail;
+    int dsn_cfg_hdr_reads;
 };
 
 #define to_pci_dev(d) container_of((d), struct pci_dev, dev)
@@ -496,6 +510,7 @@ static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain 
 static inline struct pci_dev *pci_upstream_bridge(struct pci_dev *dev) { return dev->upstream_bridge; }
 static inline bool pci_is_pcie(const struct pci_dev *dev) { return dev->is_pcie; }
 static inline u64 pci_get_dsn(struct pci_dev *dev) { return dev->dsn; }
+int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val);
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
 int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val);
@@ -1073,6 +1088,34 @@ bool cancel_delayed_work_sync(struct delayed_work *dw) {
 }
 bool delayed_work_pending(struct delayed_work *dw) { return dw->pending; }
 
+int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) {
+    if (!dev || !val || where < 0 || where > dev->cfg_size - 4)
+        return -EINVAL;
+    if (dev->dsn_cfg_fail_where >= PCI_CFG_SPACE_SIZE &&
+        dev->dsn_cfg_fail_where == where) {
+        *val = dev->dsn_cfg_fail_val;
+        return dev->dsn_cfg_fail_rc;
+    }
+    if (where == PCI_CFG_SPACE_SIZE) {
+        if (dev->dsn_cfg_hdr_after_fail &&
+            ((struct pci_dev *)dev)->dsn_cfg_hdr_reads++ > 0) {
+            *val = 0xffffffffu;
+            return 0;
+        }
+        *val = dev->dsn ? (u32)PCI_EXT_CAP_ID_DSN : 0u;
+        return 0;
+    }
+    if (where == PCI_CFG_SPACE_SIZE + 4) {
+        *val = (u32)dev->dsn;
+        return 0;
+    }
+    if (where == PCI_CFG_SPACE_SIZE + 8) {
+        *val = (u32)(dev->dsn >> 32);
+        return 0;
+    }
+    *val = 0u;
+    return 0;
+}
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val) {
     if (pos == PCI_EXP_LNKCAP) { *val = dev->lnkcap; return 0; }
     return -EINVAL;
@@ -1082,7 +1125,7 @@ int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val) {
     return -EINVAL;
 }
 int pcie_capability_write_word(struct pci_dev *dev, int pos, u16 val) {
-    if (pos == PCI_EXP_LNKCTL2) { dev->lnkctl2 = val; return 0; }
+    if (pos == PCI_EXP_LNKCTL2) { dev->lnkctl2 = val; dev->lnkctl2_writes++; return 0; }
     return -EINVAL;
 }
 
@@ -1167,6 +1210,8 @@ void nv_rs_pci_put(struct nv_rs_pci *pci) {
     __atomic_sub_fetch(&pci->refcount, 1, __ATOMIC_SEQ_CST);
 }
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci) { pci->removed = true; }
+bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return pci ? pci->removed : true; }
+int nv_rs_gpu_retry_legacy_pcie_restore(void *storage) { (void)storage; return 0; }
 bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { return pci->suspended; }
 bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { return pci->pm_resume_caller; }
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { return pci->pm_resuming_current; }
@@ -1522,7 +1567,10 @@ static void test_metadata_clamps_and_sha256(void)
         .bus = &bus,
         .upstream_bridge = &bridge,
         .devfn = (3u << 3) | 1u,
+        .is_pcie = true,
+        .cfg_size = PCI_CFG_SPACE_EXP_SIZE,
         .dsn = 0x1122334455667788ULL,
+        .dsn_cfg_fail_where = -1,
     };
     struct nv_rs_pci pci = { .dev = &pdev.dev, .refcount = 1 };
 
@@ -1542,12 +1590,60 @@ static void test_metadata_clamps_and_sha256(void)
     u16 dom = 0; u8 b = 0, d = 0, f = 0;
     assert(nv_rs_pci_bdf(&pci, &dom, &b, &d, &f) && dom == 2 && b == 0x41 && d == 3 && f == 1);
     assert(nv_rs_pci_dsn(&pci) == 0x1122334455667788ULL);
+    /* Fault injection: partial link-down reads on DSN lo/hi or header re-read fail closed (-EIO). */
+    bridge.bus = &bus;
+    bridge.is_pcie = true;
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0x1122334455667788ULL;
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = 0xffffffffu;
+    u64 u_bdf = 0, u_dsn = 0;
+    u32 u_vid = 0;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 8;
+    bridge.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.dsn_cfg_hdr_after_fail = 1;
+    bridge.dsn_cfg_hdr_reads = 0;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_hdr_after_fail = 0;
+    /* Standard 256-byte config space (no ext caps) is genuine DSN absence, not -EIO. */
+    bridge.cfg_size = PCI_CFG_SPACE_SIZE;
+    u_dsn = 0xdeadbeefULL;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == 0 && u_dsn == 0ULL);
+    /* Corrupt/truncated next pointer past cfg_size - 4 during the walk fails closed (-EIO). */
+    bridge.cfg_size = 0x200;
+    bridge.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE;
+    bridge.dsn_cfg_fail_rc = 0;
+    bridge.dsn_cfg_fail_val = (0x200u << 20) | 0x0001u;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.dsn_cfg_fail_where = -1;
+    bridge.cfg_size = PCI_CFG_SPACE_SIZE + 2;
+    assert(nv_rs_pci_upstream_identity(&pci, &u_bdf, &u_vid, &u_dsn) == -EIO);
+    bridge.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    bridge.dsn = 0;
+    pdev.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
+    pdev.dsn_cfg_fail_rc = 0;
+    pdev.dsn_cfg_fail_val = 0xffffffffu;
+    assert(nv_rs_pci_dsn(&pci) == 0ULL);
+    pdev.dsn_cfg_fail_where = -1;
     assert(nv_rs_pci_upstream_max_gen(&pci) == 4u);
     assert(nv_rs_pci_upstream_get_target_gen(&pci) == 2u);
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 0) == -EINVAL);
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 5) == -EINVAL); /* > max_gen=4 */
+    bridge.lnkcap = ~0u;
+    bridge.lnkctl2_writes = 0;
+    assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == -EIO);
+    assert(bridge.lnkctl2_writes == 0 && bridge.lnkctl2 == 0x0032u);
+    bridge.lnkcap = 0x104u;
+    bridge.lnkctl2 = 0xffffu;
+    assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == -EIO);
+    assert(bridge.lnkctl2_writes == 0 && bridge.lnkctl2 == 0xffffu);
+    bridge.lnkctl2 = 0x0032u;
     assert(nv_rs_pci_upstream_set_target_gen(&pci, 3) == 0);
-    assert(bridge.lnkctl2 == 0x0033u); /* preserves upper bits */
+    assert(bridge.lnkctl2_writes == 1 && bridge.lnkctl2 == 0x0033u); /* preserves upper bits */
 
     /* Boot input SHA-256 validation & failure output preservation */
     u8 input[4] = { 0xaa, 0xbb, 0xcc, 0xdd };
