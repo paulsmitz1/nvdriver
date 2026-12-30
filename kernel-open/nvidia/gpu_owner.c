@@ -854,6 +854,10 @@ int nv_rs_pci_bridge_identity_present(u32 expected_vid_did, u64 expected_dsn)
             saw_read_error = true;
             continue;
         }
+        if (expected_dsn != 0 && bridge->cfg_size <= PCI_CFG_SPACE_SIZE) {
+            saw_read_error = true;
+            continue;
+        }
         if (dsn == expected_dsn) {
             pci_dev_put(bridge);
             return 1;

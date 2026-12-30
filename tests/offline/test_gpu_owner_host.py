@@ -1722,7 +1722,16 @@ static void test_metadata_clamps_and_sha256(void)
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == 0);
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0ULL) == 0);
     assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == 1);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == -EIO);
+    br_nodsn.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0x123456789abcdef0ULL) == 0);
+    assert(nv_rs_pci_bridge_identity_present(0x10de0be5u, 0ULL) == 1);
+    br_nodsn.cfg_size = PCI_CFG_SPACE_SIZE;
     assert(nv_rs_pci_bridge_identity_present(0x10221483u, 0x9999aaaabbbbccccULL) == 0);
+    br_b.cfg_size = PCI_CFG_SPACE_SIZE;
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == -EIO);
+    assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0x1111222233334444ULL) == 1);
+    br_b.cfg_size = PCI_CFG_SPACE_EXP_SIZE;
     br_b.dsn_cfg_fail_where = PCI_CFG_SPACE_SIZE + 4;
     br_b.dsn_cfg_fail_val = 0xffffffffu;
     assert(nv_rs_pci_bridge_identity_present(0x80862f08u, 0xdeadbeefcafebabeULL) == -EIO);
