@@ -4481,6 +4481,63 @@ fn upstream_port_matches_failed_probe(
     }
 }
 
+fn upstream_port_matches_renumbered(
+    old: Option<nv_rs_core::gpu::pcie_bif::UpstreamPortId>,
+    cur: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
+) -> bool {
+    let Some(old) = old else {
+        return false;
+    };
+    old.dsn != 0
+        && cur.dsn != 0
+        && old.dsn == cur.dsn
+        && old.vid_did != 0
+        && old.vid_did == cur.vid_did
+}
+
+fn upstream_port_matches_slot(
+    slot: &RetainedLegacyPcieSlot,
+    cur: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
+    new_owner_gen: u64,
+) -> bool {
+    if slot.pending.upstream_port == Some(cur) {
+        return true;
+    }
+    (slot.owner_gen == 0 || slot.owner_gen != new_owner_gen)
+        && upstream_port_matches_renumbered(slot.pending.upstream_port, cur)
+}
+
+fn upstream_port_same_bridge(
+    a: Option<nv_rs_core::gpu::pcie_bif::UpstreamPortId>,
+    b: Option<nv_rs_core::gpu::pcie_bif::UpstreamPortId>,
+) -> bool {
+    match (a, b) {
+        (Some(pa), Some(pb)) => pa == pb || upstream_port_matches_renumbered(Some(pa), pb),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn find_matching_upstream_slot<F>(
+    slots: &[RetainedLegacyPcieSlot; RETAINED_LEGACY_PCIE_SLOTS],
+    cur: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
+    new_owner_gen: u64,
+    mut pred: F,
+) -> Option<usize>
+where
+    F: FnMut(usize, &RetainedLegacyPcieSlot) -> bool,
+{
+    slots
+        .iter()
+        .enumerate()
+        .position(|(i, s)| s.occupied && s.pending.upstream_port == Some(cur) && pred(i, s))
+        .or_else(|| {
+            slots.iter().enumerate().position(|(i, s)| {
+                s.occupied && upstream_port_matches_slot(s, cur, new_owner_gen) && pred(i, s)
+            })
+        })
+}
+
 fn upstream_port_physically_replaced(
     old: Option<nv_rs_core::gpu::pcie_bif::UpstreamPortId>,
     cur: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
@@ -5103,6 +5160,21 @@ fn find_legacy_pcie_slot_for_retain(
         return Some(idx);
     }
     if pending.is_upstream_only() {
+        if let Some(port) = pending.upstream_port {
+            if let Some(idx) = slots.iter().position(|s| {
+                s.occupied
+                    && s.pending.is_upstream_only()
+                    && s.pending.upstream_port == Some(port)
+            }) {
+                return Some(idx);
+            }
+            return slots.iter().position(|s| {
+                s.occupied
+                    && s.owner_gen == 0
+                    && s.pending.is_upstream_only()
+                    && upstream_port_matches_renumbered(s.pending.upstream_port, port)
+            });
+        }
         return slots.iter().position(|s| {
             s.occupied
                 && s.pending.is_upstream_only()
@@ -5404,32 +5476,28 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
         cur_port: nv_rs_core::gpu::pcie_bif::UpstreamPortId,
         new_owner_gen: u64,
     ) -> Result<usize, ()> {
-        if let Some(b_idx) = slots.iter().position(|s| {
-            s.occupied
-                && s.pending.is_upstream_only()
-                && s.pending.upstream_port == Some(cur_port)
+        if let Some(b_idx) = find_matching_upstream_slot(slots, cur_port, new_owner_gen, |_, s| {
+            s.pending.is_upstream_only()
         }) {
             if slots[b_idx].owner_gen != 0 && slots[b_idx].owner_gen != new_owner_gen {
                 return Err(());
             }
             slots[dst_idx].pending.upstream_tls = slots[b_idx].pending.upstream_tls;
-            slots[dst_idx].pending.upstream_port = slots[b_idx].pending.upstream_port;
+            slots[dst_idx].pending.upstream_port = Some(cur_port);
             return Ok(usize::from(retire_retained_legacy_pcie_slot(
                 &mut slots[b_idx],
             )));
         }
-        if let Some(c_idx) = slots.iter().enumerate().position(|(i, s)| {
-            i != dst_idx
-                && s.occupied
-                && !s.pending.is_upstream_only()
-                && s.pending.upstream_tls.is_some()
-                && s.pending.upstream_port == Some(cur_port)
-        }) {
+        if let Some(c_idx) =
+            find_matching_upstream_slot(slots, cur_port, new_owner_gen, |i, s| {
+                i != dst_idx && !s.pending.is_upstream_only() && s.pending.upstream_tls.is_some()
+            })
+        {
             if slots[c_idx].owner_gen != 0 && slots[c_idx].owner_gen != new_owner_gen {
                 return Err(());
             }
             slots[dst_idx].pending.upstream_tls = slots[c_idx].pending.upstream_tls;
-            slots[dst_idx].pending.upstream_port = slots[c_idx].pending.upstream_port;
+            slots[dst_idx].pending.upstream_port = Some(cur_port);
             slots[c_idx].pending.upstream_tls = None;
             slots[c_idx].pending.upstream_port = None;
         }
@@ -5471,8 +5539,9 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                         );
                     }
                     UpstreamPortProbe::Verified(cur)
-                        if slots[idx].pending.upstream_port == Some(cur) =>
+                        if upstream_port_matches_slot(&slots[idx], cur, new_owner_gen) =>
                     {
+                        slots[idx].pending.upstream_port = Some(cur);
                         slots[idx].retain_corroborated_identity(ident);
                         slots[idx].bdf_key = key;
                         slots[idx].owner_gen = new_owner_gen;
@@ -5500,7 +5569,10 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                         let dup_exists = slots.iter().any(|s| {
                             s.occupied
                                 && s.pending.is_upstream_only()
-                                && s.pending.upstream_port == bridge_only.upstream_port
+                                && upstream_port_same_bridge(
+                                    s.pending.upstream_port,
+                                    bridge_only.upstream_port,
+                                )
                         });
                         if !dup_exists {
                             let Some(free_idx) = slots.iter().position(|s| !s.occupied) else {
@@ -5588,9 +5660,14 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                                     );
                                 }
                                 UpstreamPortProbe::Verified(cur)
-                                    if slots[idx].pending.upstream_port == Some(cur) =>
+                                    if upstream_port_matches_slot(
+                                        &slots[idx],
+                                        cur,
+                                        new_owner_gen,
+                                    ) =>
                                 {
-                                    let bridge_only = slots[idx].pending.upstream_only();
+                                    let mut bridge_only = slots[idx].pending.upstream_only();
+                                    bridge_only.upstream_port = Some(cur);
                                     copy_pending_legacy_pcie(
                                         &mut slots[idx].pending,
                                         &bridge_only,
@@ -5628,7 +5705,10 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                                         i != idx
                                             && s.occupied
                                             && s.pending.is_upstream_only()
-                                            && s.pending.upstream_port == bridge_only.upstream_port
+                                            && upstream_port_same_bridge(
+                                                s.pending.upstream_port,
+                                                bridge_only.upstream_port,
+                                            )
                                     });
                                     if dup_exists {
                                         puts += usize::from(retire_retained_legacy_pcie_slot(
@@ -5680,11 +5760,11 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                 }
             }
             UpstreamPortProbe::Verified(cur) => {
-                if let Some(b_idx) = slots.iter().position(|s| {
-                    s.occupied
-                        && s.pending.is_upstream_only()
-                        && s.pending.upstream_port == Some(cur)
-                }) {
+                if let Some(b_idx) =
+                    find_matching_upstream_slot(slots, cur, new_owner_gen, |_, s| {
+                        s.pending.is_upstream_only()
+                    })
+                {
                     if new_owner_gen == 0
                         || (slots[b_idx].owner_gen != 0 && slots[b_idx].owner_gen != new_owner_gen)
                     {
@@ -5695,6 +5775,7 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                     }
                     slots[b_idx].bdf_key = key;
                     slots[b_idx].owner_gen = new_owner_gen;
+                    slots[b_idx].pending.upstream_port = Some(cur);
                     puts += retire_replaced_bridge_slots(slots, cur);
                     let mut copy = EMPTY_PENDING_LEGACY_PCIE;
                     copy_pending_legacy_pcie(&mut copy, &slots[b_idx].pending);
@@ -5703,12 +5784,11 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                 // A different GPU at a different endpoint BDF under the verified original port
                 // can still claim an unowned combined slot's upstream bridge obligation without
                 // adopting or discarding the absent GPU's BAR0 work.
-                if let Some(c_idx) = slots.iter().position(|s| {
-                    s.occupied
-                        && !s.pending.is_upstream_only()
-                        && s.pending.upstream_tls.is_some()
-                        && s.pending.upstream_port == Some(cur)
-                }) {
+                if let Some(c_idx) =
+                    find_matching_upstream_slot(slots, cur, new_owner_gen, |_, s| {
+                        !s.pending.is_upstream_only() && s.pending.upstream_tls.is_some()
+                    })
+                {
                     if new_owner_gen == 0
                         || (slots[c_idx].owner_gen != 0 && slots[c_idx].owner_gen != new_owner_gen)
                     {
@@ -5726,7 +5806,8 @@ fn load_retained_legacy_pcie_restore_verified_with_hooks(
                     if !has_split_pin {
                         return LoadAttempt::NeedSplitPin(puts);
                     }
-                    let bridge_only = slots[c_idx].pending.upstream_only();
+                    let mut bridge_only = slots[c_idx].pending.upstream_only();
+                    bridge_only.upstream_port = Some(cur);
                     let bslot = &mut slots[free_idx];
                     bslot.occupied = true;
                     bslot.bdf_key = key;
@@ -8639,7 +8720,9 @@ mod pm_tests {
                 // SAFETY: serialized by `LegacyPcieRetentionGuard`; clean up only this test's slot.
                 let slots = unsafe { &mut *RETAINED_LEGACY_PCIE_RESTORE.0.get() };
                 for slot in slots.iter_mut() {
-                    if slot.occupied && slot.pending.upstream_port == Some(self.0) {
+                    if slot.occupied
+                        && upstream_port_same_bridge(slot.pending.upstream_port, Some(self.0))
+                    {
                         if retire_retained_legacy_pcie_slot(slot) {
                             zb_put();
                         }
@@ -8686,8 +8769,10 @@ mod pm_tests {
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
 
         // Verified physical bridge replacement retires an unowned bridge-only record and
-        // releases exactly one module pin, while ReadFailed, bridge renumbering, and
-        // unreadable/missing DSN preserve the record and exact-match identity still claims it.
+        // releases exactly one module pin; verified bridge renumbering (different BDF, same
+        // nonzero DSN + VID/DID) recovers unowned bridge-only and combined records with an
+        // updated `UpstreamPortId`, while ReadFailed, missing DSN, mismatched VID/DID, and
+        // active owners remain guarded.
         let bridge_orig = nv_rs_core::gpu::pcie_bif::UpstreamPortId {
             bdf_key: (1u64 << 63) | 0x6200,
             vid_did: 0x8086_2030,
@@ -8696,6 +8781,11 @@ mod pm_tests {
         let bridge_renumbered = nv_rs_core::gpu::pcie_bif::UpstreamPortId {
             bdf_key: (1u64 << 63) | 0x6300,
             vid_did: 0x8086_2030,
+            dsn: 11,
+        };
+        let bridge_renumbered_other_vid = nv_rs_core::gpu::pcie_bif::UpstreamPortId {
+            bdf_key: (1u64 << 63) | 0x6400,
+            vid_did: 0x8086_2031,
             dsn: 11,
         };
         let bridge_missing_dsn = nv_rs_core::gpu::pcie_bif::UpstreamPortId {
@@ -8716,6 +8806,11 @@ mod pm_tests {
         let orig_pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
             upstream_tls: Some(1),
             upstream_port: Some(bridge_orig),
+            ..EMPTY_PENDING_LEGACY_PCIE
+        };
+        let renumbered_pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+            upstream_tls: Some(1),
+            upstream_port: Some(bridge_renumbered),
             ..EMPTY_PENDING_LEGACY_PCIE
         };
         let gpu_id = LegacyPcieIdentity {
@@ -8749,20 +8844,18 @@ mod pm_tests {
             RetainedLegacyPcieLoad::UnverifiedIdentity
         );
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
-        // Bridge renumbering (different BDF, same DSN) preserves record.
+        // Mismatched VID/DID or missing DSN at same/different BDF preserves record without claiming.
         assert_eq!(
             load_retained_legacy_pcie_restore_verified_with_hooks(
                 id,
                 gpu_id,
-                UpstreamPortProbe::Verified(bridge_renumbered),
+                UpstreamPortProbe::Verified(bridge_renumbered_other_vid),
                 603,
                 zb_get,
                 zb_put,
             ),
             RetainedLegacyPcieLoad::None
         );
-        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
-        // Missing DSN on same BDF + same vid_did preserves record.
         assert_eq!(
             load_retained_legacy_pcie_restore_verified_with_hooks(
                 id,
@@ -8775,13 +8868,52 @@ mod pm_tests {
             RetainedLegacyPcieLoad::None
         );
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        // Verified bridge renumbering (different BDF, same nonzero DSN + VID/DID) claims the
+        // unowned record and updates `upstream_port` to the new BDF so C restoration succeeds.
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id,
+                UpstreamPortProbe::Verified(bridge_renumbered),
+                605,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(renumbered_pending)
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        // Active-owner guard still blocks another owner across exact or renumbered probes.
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id,
+                UpstreamPortProbe::Verified(bridge_orig),
+                606,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::UnverifiedIdentity
+        );
+        // Clearing releases the module pin cleanly; re-retaining at `bridge_orig` tests replacement.
+        clear_retained_legacy_pcie_restore_with_hooks(id, 605, zb_put);
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_id,
+            606,
+            true,
+            &orig_pending,
+            zb_get,
+            zb_put,
+        ));
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
         // Exact match still claims record.
         assert_eq!(
             load_retained_legacy_pcie_restore_verified_with_hooks(
                 id,
                 gpu_id,
                 UpstreamPortProbe::Verified(bridge_orig),
-                605,
+                607,
                 zb_get,
                 zb_put,
             ),
@@ -8790,29 +8922,6 @@ mod pm_tests {
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
         // Hand off back to unowned (`owner_gen = 0`), then verify physical replacement (DSN 12)
         // retires the record and releases exactly one pin.
-        assert!(retain_legacy_pcie_restore_with_hooks(
-            id,
-            gpu_id,
-            605,
-            true,
-            &orig_pending,
-            zb_get,
-            zb_put,
-        ));
-        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
-        assert_eq!(
-            load_retained_legacy_pcie_restore_verified_with_hooks(
-                id,
-                gpu_id,
-                UpstreamPortProbe::Verified(bridge_replaced_dsn),
-                606,
-                zb_get,
-                zb_put,
-            ),
-            RetainedLegacyPcieLoad::None
-        );
-        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
-        // Physical replacement via different vendor/device ID at same BDF also retires & unpins.
         assert!(retain_legacy_pcie_restore_with_hooks(
             id,
             gpu_id,
@@ -8827,7 +8936,7 @@ mod pm_tests {
             load_retained_legacy_pcie_restore_verified_with_hooks(
                 id,
                 gpu_id,
-                UpstreamPortProbe::Verified(bridge_replaced_vid),
+                UpstreamPortProbe::Verified(bridge_replaced_dsn),
                 608,
                 zb_get,
                 zb_put,
@@ -8835,15 +8944,43 @@ mod pm_tests {
             RetainedLegacyPcieLoad::None
         );
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
-        // When both the GPU and its upstream bridge are physically replaced at the same BDF,
-        // Pass 2 retires the whole endpoint+bridge slot so the replacement GPU reserves cleanly
-        // on its first opt-in open without hitting UnresolvedRecovery.
+        // Physical replacement via different vendor/device ID at same BDF also retires & unpins.
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_id,
+            609,
+            true,
+            &orig_pending,
+            zb_get,
+            zb_put,
+        ));
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id,
+                UpstreamPortProbe::Verified(bridge_replaced_vid),
+                610,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::None
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        // Combined endpoint+bridge recovery under verified bridge renumbering updates
+        // `upstream_port` in place (same GPU), converts cleanly (different GPU at same BDF),
+        // or splits cleanly (different GPU at another BDF) and releases all pins on clear.
         let endpoint_and_bridge_pending = nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
             xve_aspm: Some(0x3),
             upstream_tls: Some(1),
             upstream_port: Some(bridge_orig),
             ..EMPTY_PENDING_LEGACY_PCIE
         };
+        let endpoint_and_bridge_renumbered =
+            nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore {
+                upstream_port: Some(bridge_renumbered),
+                ..endpoint_and_bridge_pending
+            };
         let gpu_id_orig = LegacyPcieIdentity {
             dsn: 0x7777_8888,
             silicon_uuid: [0x11; 16],
@@ -8854,10 +8991,80 @@ mod pm_tests {
             silicon_uuid: [0x22; 16],
             boot0: 0x1340_00a1,
         };
+        let id_other = PciIdentity {
+            bus: 0x64,
+            ..id
+        };
         assert!(retain_legacy_pcie_restore_with_hooks(
             id,
             gpu_id_orig,
-            609,
+            611,
+            true,
+            &endpoint_and_bridge_pending,
+            zb_get,
+            zb_put,
+        ));
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id_orig,
+                UpstreamPortProbe::Verified(bridge_renumbered),
+                612,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(endpoint_and_bridge_renumbered)
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        clear_retained_legacy_pcie_restore_with_hooks(id, 612, zb_put);
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        // Different GPU at another endpoint BDF splits bridge-only with updated BDF, and both
+        // pins clear cleanly once bridge and endpoint recover.
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_id_orig,
+            613,
+            true,
+            &endpoint_and_bridge_pending,
+            zb_get,
+            zb_put,
+        ));
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id_other,
+                gpu_id_replaced,
+                UpstreamPortProbe::Verified(bridge_renumbered),
+                614,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(renumbered_pending)
+        );
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 2);
+        clear_retained_legacy_pcie_restore_with_hooks(id_other, 614, zb_put);
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
+        assert_eq!(
+            load_retained_legacy_pcie_restore_verified_with_hooks(
+                id,
+                gpu_id_orig,
+                UpstreamPortProbe::Absent,
+                615,
+                zb_get,
+                zb_put,
+            ),
+            RetainedLegacyPcieLoad::Verified(endpoint_pending)
+        );
+        clear_retained_legacy_pcie_restore_with_hooks(id, 615, zb_put);
+        assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
+        // When both the GPU and its upstream bridge are physically replaced at the same BDF,
+        // Pass 2 retires the whole endpoint+bridge slot so the replacement GPU reserves cleanly
+        // on its first opt-in open without hitting UnresolvedRecovery.
+        assert!(retain_legacy_pcie_restore_with_hooks(
+            id,
+            gpu_id_orig,
+            616,
             true,
             &endpoint_and_bridge_pending,
             zb_get,
@@ -8869,7 +9076,7 @@ mod pm_tests {
                 id,
                 gpu_id_replaced,
                 UpstreamPortProbe::Verified(bridge_replaced_dsn),
-                610,
+                617,
                 zb_get,
                 zb_put,
             ),
@@ -8877,11 +9084,11 @@ mod pm_tests {
         );
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
         assert_eq!(
-            reserve_legacy_pcie_slot_with_hooks(id, gpu_id_replaced, 610, zb_get, zb_put),
+            reserve_legacy_pcie_slot_with_hooks(id, gpu_id_replaced, 617, zb_get, zb_put),
             ReserveLegacyPcieSlot::Reserved
         );
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 1);
-        release_unused_legacy_pcie_slot_with_hooks(id, 610, zb_put);
+        release_unused_legacy_pcie_slot_with_hooks(id, 617, zb_put);
         assert_eq!(ZERO_BOOT_PINS.load(Ordering::Acquire), 0);
     }
 }
