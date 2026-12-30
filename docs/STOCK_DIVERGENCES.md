@@ -5927,3 +5927,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
 - **Status:** open.
+
+### SD-5111: JFFS InfoROM areas verified to omit `PBL` confirm PBL absence even with populated `gp100_inforom`
+
+- **Stock:** 580.178.04 reads a valid JFFS InfoROM block-FS area and treats an intact `ROM` directory without a `PBL` object as zero retired pages for VRAM carving.
+- **nvdriver:** `apply_live_inforom_retired_pages` keeps the `!scratch.info.valid && facts.gp100_inforom.is_none()` guards on the no-partition branch (`#3753`), while the JFFS branch (`block_fs_confirmed_no_pbl`) accepts `BlockFsPblRead::AbsentInArea` even when `gp100_inforom` is populated by that audit.
+- **Why:** the full-area JFFS checksum audit itself populates `gp100_inforom` while proving zero current `PBL` blocks, no overlapping current `ROM` copies, and an intact `ROM` directory omitting `PBL` (verified on Quadro P4000 `10de:1bb1`), plus matching post-scan `NV_PMC_BOOT_0`. Applying the no-partition guards there would reject valid non-ECC JFFS boards.
+- **Stock's likely reason:** stock checks the parsed InfoROM `PBL` object presence directly instead of gating on whether an InfoROM partition was populated.
+- **Suspect it when:** a GP104/GP10x board with a JFFS InfoROM either skips VRAM carving unexpectedly (audit failed closed) or carves without retired pages on a board whose `ROM` directory does not list `PBL`.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, comment `stock divergence SD-5111`), `src/nvidia/src/gpu/gp100_inforom.rs` (`jffs_area_confirmed_without_pbl`).
+- **Status:** open.

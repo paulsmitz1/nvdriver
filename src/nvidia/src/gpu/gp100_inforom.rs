@@ -419,13 +419,16 @@ enum AreaLookup {
 
 /// Outcome of reading a JFFS block-FS `PBL` object while distinguishing a clean `PBL`
 /// (`FoundClean`), an older fallback recovery after skipping a corrupt current `PBL` block
-/// (`FoundFallback`), a clean live PCI ROM window with no `"JFFS"` area (`NotPresent`), and a
-/// read failure or unreadable/corrupt JFFS area (`Failed`).
+/// (`FoundFallback`), a clean live PCI ROM window with no `"JFFS"` area (`NotPresent`), a clean
+/// `"JFFS"` area whose intact `ROM` directory does not list `"PBL"` and which contains zero
+/// current `"PBL"` blocks (`AbsentInArea`), and a read failure or unreadable/corrupt JFFS area
+/// (`Failed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockFsPblRead {
     FoundClean(usize),
     FoundFallback(usize),
     NotPresent,
+    AbsentInArea,
     Failed,
 }
 
@@ -738,11 +741,86 @@ fn pbl_current_blocks_intact<F: FnMut(u64) -> Option<u32>>(
     PblBlocksAudit::Intact
 }
 
+/// Confirms that a JFFS area cleanly omits a `PBL` object:
+/// 1) every current block in `(base, size)` passes `prom.read_block` with zero I/O errors,
+/// 2) zero current blocks carry tag `b"PBL"`,
+/// 3) no two current `b"ROM"` blocks overlap in offset and length (and all stay within `0..112`),
+///    so sequence-based reassembly cannot shadow an earlier `ROM` copy that lists `PBL`,
+/// 4) the `b"ROM"` directory object reassembles intact at size `0x40` (10 entries) or `0x70`
+///    (19 entries) with matching header tag and declared length, and
+/// 5) none of the directory entries lists `b"PBL"`.
+#[inline(never)]
+fn jffs_area_confirmed_without_pbl<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+) -> bool {
+    if pbl_current_blocks_intact(prom, base, size) != PblBlocksAudit::Intact {
+        return false;
+    }
+    let mut rom_seen_bytes: u128 = 0;
+    let mut block = base + BLOCK;
+    while block < base + size {
+        let Some(h) = prom.header(block) else {
+            return false;
+        };
+        if h.current() {
+            if same_bytes(&h.tag, b"PBL") {
+                return false;
+            }
+            if same_bytes(&h.tag, b"ROM") {
+                let len = usize::from(h.len);
+                let off = usize::from(h.offset);
+                if len == 0 || off.checked_add(len).is_none_or(|end| end > 112) {
+                    return false;
+                }
+                let mask = ((1u128 << len) - 1) << off;
+                if (rom_seen_bytes & mask) != 0 {
+                    return false;
+                }
+                rom_seen_bytes |= mask;
+            }
+        }
+        block += BLOCK;
+    }
+    let mut rom_buf = [0u8; 112];
+    let mut rom_skipped_corrupt = false;
+    let Some(rom_len) = read_object_in_area(
+        prom,
+        base,
+        size,
+        b"ROM",
+        &mut rom_buf,
+        Some(&mut rom_skipped_corrupt),
+    ) else {
+        return false;
+    };
+    if rom_skipped_corrupt
+        || !matches!(rom_len, 0x40 | 0x70)
+        || !same_bytes(&rom_buf[0..3], b"ROM")
+        || usize::from(crate::le::idx::u16(&rom_buf, 5)) != rom_len
+    {
+        return false;
+    }
+    let entries = if rom_len == 0x40 { 10 } else { 19 };
+    let mut i = 0;
+    while i < entries {
+        let off = 14 + i * 5;
+        if same_bytes(&rom_buf[off..off + 3], b"PBL") {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
 /// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683), distinguishing
 /// a clean `PBL` (`FoundClean`), a fallback recovery after skipping a corrupt current `PBL` block
-/// (`FoundFallback`), a clean live PCI ROM window containing no `"JFFS"` area (`NotPresent`), and
-/// a read failure, unmapped PROM, or unreadable/corrupt JFFS area (`Failed`).
+/// (`FoundFallback`), a clean live PCI ROM window containing no `"JFFS"` area (`NotPresent`), a
+/// clean `"JFFS"` area whose intact `ROM` directory omits `"PBL"` with zero current `"PBL"`
+/// blocks (`AbsentInArea`), and a read failure, unmapped PROM, or unreadable/corrupt JFFS area
+/// (`Failed`).
 #[inline(never)]
 pub fn read_pbl_checked_presence(
     rd32: impl FnMut(u64) -> Option<u32>,
@@ -771,6 +849,11 @@ pub fn read_pbl_checked_presence(
                         BlockFsPblRead::FoundFallback(len)
                     }
                 },
+                None if !skipped_corrupt
+                    && jffs_area_confirmed_without_pbl(&mut prom, base, size) =>
+                {
+                    BlockFsPblRead::AbsentInArea
+                }
                 None => BlockFsPblRead::Failed,
             }
         }
@@ -1874,6 +1957,97 @@ mod tests {
         assert_eq!(
             read_pbl_checked_presence(|addr| im_bad_tag.dword(addr), &mut buf),
             BlockFsPblRead::FoundFallback(336)
+        );
+    }
+
+    #[test]
+    fn read_pbl_checked_presence_confirms_jffs_area_without_pbl() {
+        let mut buf = [0u8; 1536];
+        let build_rom_dir = |len: usize, tags: &[&[u8; 3]]| -> Vec<u8> {
+            let mut rom = std::vec![0u8; len];
+            rom[0..3].copy_from_slice(b"ROM");
+            rom[3] = 1;
+            rom[4] = 1;
+            rom[5..7].copy_from_slice(&(len as u16).to_le_bytes());
+            for (i, tag) in tags.iter().enumerate() {
+                let off = 14 + i * 5;
+                rom[off..off + 3].copy_from_slice(*tag);
+                rom[off + 3..off + 5].copy_from_slice(&0x0040u16.to_le_bytes());
+            }
+            rom
+        };
+
+        // 1. Clean JFFS with 64-byte ROM (Quadro P4000 layout: IMG, OBD, OEM, BBX, PPO, OCT) -> AbsentInArea.
+        let rom64 = build_rom_dir(0x40, &[b"IMG", b"OBD", b"OEM", b"BBX", b"PPO", b"OCT"]);
+        let mut im64 = Image::new(0x3_a600);
+        im64.block(0x02, b"ROM", 0, 0, &rom64);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im64.dword(addr), &mut buf),
+            BlockFsPblRead::AbsentInArea
+        );
+
+        // 2. Clean JFFS with 112-byte ROM without PBL -> AbsentInArea.
+        let rom112 = build_rom_dir(0x70, &[b"IMG", b"OBD", b"OEM", b"BBX", b"PPO", b"OCT"]);
+        let mut im112 = Image::new(0x3_a600);
+        im112.block(0x02, b"ROM", 0, 0, &rom112);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im112.dword(addr), &mut buf),
+            BlockFsPblRead::AbsentInArea
+        );
+
+        // 3. ROM lists PBL, but PBL blocks are missing -> Failed.
+        let rom_pbl = build_rom_dir(0x40, &[b"IMG", b"OBD", b"OEM", b"PBL"]);
+        let mut im_listed = Image::new(0x3_a600);
+        im_listed.block(0x02, b"ROM", 0, 0, &rom_pbl);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_listed.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 4. JFFS with no ROM directory -> Failed.
+        let img_obj = object(b"IMG", 1, 0, IMG_SIZE);
+        let mut im_no_rom = Image::new(0x3_a600);
+        im_no_rom.block(0x02, b"IMG", 0, 0, &img_obj);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_no_rom.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 5. Valid ROM (no PBL) + one corrupt current non-PBL block -> Failed.
+        let mut im_bad_other = Image::new(0x3_a600);
+        im_bad_other.block(0x02, b"ROM", 0, 0, &rom64);
+        let bad_at = im_bad_other.block(0x02, b"IMG", 0, 0, &img_obj);
+        im_bad_other.bytes[bad_at + 20] ^= 0xff;
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_bad_other.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 6. Valid ROM (no PBL) + one unlisted current PBL block (valid checksum, incomplete) -> Failed.
+        let mut im_unlisted_pbl = Image::new(0x3_a600);
+        im_unlisted_pbl.block(0x02, b"ROM", 0, 0, &rom64);
+        im_unlisted_pbl.block(0x02, b"PBL", 112, 1, &[0u8; 32]);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_unlisted_pbl.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 7. Two intact overlapping current ROM blocks (first lists PBL, higher-seq second omits PBL) -> Failed.
+        let mut im_overlap = Image::new(0x3_a600);
+        im_overlap.block(0x02, b"ROM", 0, 0, &rom_pbl);
+        im_overlap.block(0x02, b"ROM", 0, 1, &rom64);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_overlap.dword(addr), &mut buf),
+            BlockFsPblRead::Failed
+        );
+
+        // 8. Two intact non-overlapping current ROM blocks forming a valid 64-byte ROM without PBL -> AbsentInArea.
+        let mut im_split = Image::new(0x3_a600);
+        im_split.block(0x02, b"ROM", 0, 0, &rom64[..0x20]);
+        im_split.block(0x02, b"ROM", 0x20, 0, &rom64[0x20..]);
+        assert_eq!(
+            read_pbl_checked_presence(|addr| im_split.dword(addr), &mut buf),
+            BlockFsPblRead::AbsentInArea
         );
     }
 }
