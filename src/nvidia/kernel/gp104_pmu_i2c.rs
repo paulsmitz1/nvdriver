@@ -5603,6 +5603,12 @@ mod tests {
                     0
                 );
                 let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                unsafe extern "C" {
+                    fn fixture_gp104_set_mmu_ctrl_script(vals: *const u32, len: u32, hold_last: bool);
+                    fn fixture_gp104_clear_mmu_ctrl_script();
+                    fn fixture_gp104_mmu_ctrl_reads_count() -> u32;
+                    fn fixture_gp104_mmu_ctrl_reads_before_trigger_count() -> u32;
+                }
                 {
                     let mut guard = lease.lock_register_io().unwrap();
                     fixture_gp104_set_pmu_halted(true);
