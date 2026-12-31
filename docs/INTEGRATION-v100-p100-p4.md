@@ -56,48 +56,56 @@ shared Falcon IMEM/DMEM loops the cluster's firmware paths now assume).
   its earlier form.
 - #5159 — pre-GSP GV100 dma-buf export resolution.
 
-## What is unique to the branch (extraction list)
+## Reconciliation map: where the branch's work goes
 
 Master evolved the shared files independently while this branch grew
 (`gv100_irq_service.rs` gained ~3.2k lines upstream; `pascal_cilp.rs` was
-reworked by #5110/#5145), so the branch cannot be merged mechanically. The
-remaining unique work, in extraction order (each item to be re-implemented on
-current master as its own single-topic PR):
+reworked by #5110/#5145; `pascal_sm_order.rs` and the `0x2080121b` handler
+reached master on their own), so the branch cannot be merged mechanically,
+and it should not be: upstream takes single-topic PRs. #5142 (62 files)
+carries most of the remaining cluster. Item by item:
 
-1. Secure-boot safety fixes: compare the voltage in every wait and leave the
-   MMU alone under a running PMU; keep the unload pending while the ACR may
-   still run; no unload image and no MMU write while something may still run;
-   refuse a card whose PFIFO is in use; reset the PMU even when it hides its
-   registers; watch the second voltage regulator.
-2. Signed-graphics-start kernel integration: the opt-in GR start parameter and
-   interface, firmware from `gp100.fw`, FECS/GPCCS start before the runtime and
-   release after it, no second firmware start after a fault, voltage compare
-   while the card is in use, unload retry accounting, PMU queue notes.
-3. CILP save integration: saving CUDA contexts at instruction level, counting
-   finished CILP saves from 0 at each start, noting the group whose preempt
-   timed out, clearing a finished CILP save at FECS.
-4. Pascal pre-Volta RAMFC, CCSR runlist bind and GP106 routing; caller-owned
-   BAR1 identity maps in degraded Pascal USERD mode; in-flight BAR1 identity
-   token tracking until fd publication.
-5. UVM CE routing: reserve the CE hardware TSG ID range (32..160) and disjoint
-   CE CCSR channel blocks; route CE TSGs by UVM engine type with the active
-   NVLink mask; share `ce_all_caps_for_arch` direction flags; fail PTOP
-   discovery closed (pr1607); leave copy engines without a PCE out of the PTOP
-   table; preserve RM CE capability bits and restore tuning on activation
-   error.
-6. GP100 engine lifecycle: MSI-only interrupts for a GP100 that runs channels,
-   stall-interrupt arming before sources are enabled and again after a poll,
-   single wait for a hung preempt at teardown, channel-hardware reset for a
-   GP100 that does not drain, image-pointer retention for a context that did
-   not stop, retired-channel retention until its group left the engine, the
-   compute preemption mode a client asks for, MMU fault records of a GP100.
-7. Golden-context details: two seconds for GP100's FECS and GR, context-switch
-   reset without the clock overrides, CILP in the cloned-context header,
-   `0x2080121b` from stock-numbered Pascal SM order.
-8. `gp100.fw` records: graphics firmware records and the WPR image made from
-   them, the 580.178.04 ACR load image, Pascal PMU command-queue heads.
-9. Misc: the kernel stack-limit fit for the legacy activation, `drm.ko.xz`
-   preload order in the VM runner.
+1. Secure-boot safety fixes (voltage compare in every wait, MMU quiescent
+   under a running PMU, unload pending while the ACR may run, no unload image
+   or MMU write while something may run, PFIFO-in-use refusal, PMU reset when
+   registers hide, second voltage regulator): inside #5142's file scope
+   (`gp100_secure_boot.rs`, `card_tests.rs`, `voltage.rs`). Reconcile there;
+   do not extract separately until #5142 merges.
+2. Signed-graphics-start kernel integration (opt-in GR start, firmware from
+   `gp100.fw`, FECS/GPCCS start order, no second start after a fault, unload
+   retry accounting, PMU queue notes): #5142 carries `gp100_signed_gr.rs`.
+3. CILP save integration (instruction-level CUDA context saves, save counting,
+   timed-out-preempt group note, FECS clear): the helpers are in master
+   (#5110/#5145); the caller integration is inside #5142's scope
+   (`rmapi_engine.rs`, `gv100_irq_service.rs`, `gr_golden` area).
+4. Pascal pre-Volta RAMFC, CCSR runlist bind, GP106 routing, BAR1 identity
+   in-flight tracking: #5142 touches `rmapi_node.c`, `channel_image.rs`,
+   `fifo.rs`, `legacy_hal.rs`. Reconcile there.
+5. UVM CE routing (TSG ID range 32..160, disjoint CE CCSR blocks, engine-type
+   routing with NVLink mask, `ce_all_caps_for_arch`, pr1607 fail-closed,
+   PCE-less CE exclusion, capability-bit preservation): #5142 touches
+   `interface_dispatch.rs`, `rmapi_node.rs`, `legacy_hal.rs`,
+   `providers/kernel_ce.rs`. Reconcile there.
+6. GP100 engine lifecycle (MSI-only interrupts, stall-interrupt arming, single
+   hung-preempt wait, non-draining channel reset, image-pointer retention,
+   retired-channel retention, compute preemption mode, MMU fault records):
+   #5142's scope.
+7. Golden-context details (two seconds for FECS/GR, ctxsw reset without clock
+   overrides, CILP in the cloned-context header): #5142's scope; the
+   `0x2080121b` SM-order part is already in master.
+8. `gp100.fw` records, WPR image, ACR load image, PMU queue heads: the ACR
+   read and the PMU queue polling are in master (#3228); the branch's
+   `wpr_blob.rs`/`pmu_fbq.rs` variants are older than master's — superseded,
+   keep as reference only.
+9. Standalone follow-ups (no open PR carries them, not in master):
+   - `drm.ko.xz` preload order in the VM runner (`stock_drm_preload_line`,
+     commit `50ab7652c` on this branch): a two-line fix from the P100/V100 VM
+     testing; candidate for its own small PR against current master.
+   - The kernel stack-limit fit for the legacy activation (`dfec129a1`): its
+     `channel.rs` hunk is inside #5142's scope; revisit after #5142 merges.
+
+The branch stays as the hardware-tested reference tree for the reconciliation
+above; nothing on it should be force-pushed or rebased while #5142 is open.
 
 ## The other tracks
 
