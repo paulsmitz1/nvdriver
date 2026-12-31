@@ -68,6 +68,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_cg() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gv100_cg() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_gddr5_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gpu_module_init_committed() -> bool;
@@ -1392,6 +1394,17 @@ struct StageOwner<'a> {
     gpu_e01: bool,
     gpu_4de7_and_52f9: bool,
     system_encryption: bool,
+    /// Raw `gv100_cg` module parameter (#1803), validated at the start of
+    /// the open; `run_load` maps it through `Gv100CgMode::from_param`.
+    gv100_cg: u32,
+    /// Baselines the opt-in OBJBUS provider saved during StateLoad; the
+    /// teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbus_saved: Option<crate::gv100_objbus_load::SavedRegs>,
+    /// Baselines the opt-in OBJBIF provider (`gv100_cg=2`) saved during
+    /// StateLoad; the teardown restores them in reverse order.
+    #[cfg(not(nv_rs_edu_guest))]
+    gv100_objbif_saved: Option<crate::gv100_objbus_load::SavedRegs>,
     saved_regs: Option<(u32, u32)>,
     mc_reset_status: Option<Result<NvStatus, NvStatus>>,
     mc_load_status: Option<Result<NvStatus, NvStatus>>,
@@ -1455,6 +1468,7 @@ impl<'a> StageOwner<'a> {
         runtime: bool,
         inventory: bool,
         bar1_option: bool,
+        gv100_cg: u32,
     ) -> Self {
         Self {
             lease,
@@ -1477,6 +1491,11 @@ impl<'a> StageOwner<'a> {
             gpu_e01: false,
             gpu_4de7_and_52f9: false,
             system_encryption: false,
+            gv100_cg,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbus_saved: None,
+            #[cfg(not(nv_rs_edu_guest))]
+            gv100_objbif_saved: None,
             saved_regs: None,
             mc_reset_status: None,
             mc_load_status: None,
@@ -1718,11 +1737,93 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// Runs one opt-in clock-gating provider (#1803): reserves the save
+    /// record on the kernel heap before any register write (the `gm107_cg`
+    /// wrapper's allocation order, #2999), loads the tables through the
+    /// provider, retains the baselines for the teardown restore, notes the
+    /// skipped writes and publishes the stage status. When the heap cannot
+    /// provide the record the provider loads nothing — no register is
+    /// written without a baseline — and the open continues: the provider is
+    /// diagnostic, never fatal.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn run_gv100_cg_provider(
+        guard: &mut LockedGpuRegisters,
+        pci: *mut core::ffi::c_void,
+        mode: crate::gv100_objbus_load::Gv100CgMode,
+        retained: &mut Option<crate::gv100_objbus_load::SavedRegs>,
+    ) {
+        let status = match crate::gv100_objbus_load::SavedRegs::new() {
+            Some(mut saved) => {
+                let status = match mode {
+                    crate::gv100_objbus_load::Gv100CgMode::Objbif => {
+                        crate::gv100_objbus_load::load_objbif(guard, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Objbus => {
+                        crate::gv100_objbus_load::load_objbus(guard, pci, &mut saved)
+                    }
+                    crate::gv100_objbus_load::Gv100CgMode::Off => Err(NvStatus::NOT_SUPPORTED),
+                };
+                let skipped = saved.skipped();
+                if !saved.is_empty() {
+                    *retained = Some(saved);
+                }
+                if skipped > 0 {
+                    // SAFETY: `pci` is the live PCI adapter token for this open.
+                    unsafe {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::gv100_objbus_load::NOTE_DIAGNOSTIC,
+                            skipped,
+                        )
+                    };
+                }
+                status
+            }
+            None => Err(NvStatus::INSUFFICIENT_RESOURCES),
+        };
+        Self::note_status(pci, crate::gv100_objbus_load::NOTE_STAGE, status);
+    }
+
     #[inline(never)]
     fn run_load(&mut self) -> Result<ExecutedStatus, NvStatus> {
         let guard = self.guard.as_mut().ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let pci = self.pci_token;
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
+        // #1803: the stock StateLoad also loads the clock-gating tables: the
+        // OBJBIF BLCG tables (_nv030976rm regions 0x0 and 0x8b000 —
+        // registers 0x884e8 and 0x8e000) in the OBJBIF function, which the
+        // traced first open runs before the OBJBUS+188 half, and the OBJBUS
+        // bus-unit tables (BLCG _nv030976rm and SLCG _nv030977rm, region
+        // 0x1000) in the OBJBUS+188 half. Opt in with gv100_cg=2 (OBJBIF) or
+        // gv100_cg=1 (OBJBUS), in the same form as gm107_cg (#2999).
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.level >= 3 && outcome == Ok(NvStatus::OK) {
+            match crate::gv100_objbus_load::Gv100CgMode::from_param(self.gv100_cg) {
+                // The SLCG register 0x884ec is not loaded: on a GV100 the
+                // stock OBJBIF child callback for it (_nv019295rm, selected
+                // by _nv005862rm) only returns and writes nothing; the trace
+                // shows 0x884ec read-only in the following segment.
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbif) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbif_saved,
+                    );
+                }
+                // The 220 half already ran in the engine reset (McReset
+                // bus_slot_220).
+                Some(mode @ crate::gv100_objbus_load::Gv100CgMode::Objbus) => {
+                    Self::run_gv100_cg_provider(
+                        guard,
+                        pci,
+                        mode,
+                        &mut self.gv100_objbus_saved,
+                    );
+                }
+                Some(crate::gv100_objbus_load::Gv100CgMode::Off) | None => {}
+            }
+        }
         // Levels 7 to 9 keep BAR2 bound until their own end, so levels 5 and
         // up run inside the BAR2 step (`upper_levels`); otherwise they follow it.
         let mut upper = Upper {
@@ -1815,8 +1916,68 @@ impl<'a> StageOwner<'a> {
         Ok(ExecutedStatus::completed(NvStatus::OK))
     }
 
+    /// #1803: restores the table baselines the opt-in `gv100_cg` provider
+    /// (OBJBUS or OBJBIF) saved during StateLoad, in reverse order, verified.
+    /// The result is noted under `NOTE_RESTORE` and the restore never fails
+    /// the open: the provider is opt-in and diagnostic, so a baseline that
+    /// cannot be restored — a write that errors or a read-back that does not
+    /// match — is carried by the note (the verified count, with bit 31 set)
+    /// instead of turning the teardown into an error a load failure would be.
+    /// It also never skips the PMC and bus-mask restores below (review
+    /// finding F6: one failed restore must not skip the others).
+    #[cfg(not(nv_rs_edu_guest))]
+    fn restore_gv100_cg(&self, saved: &crate::gv100_objbus_load::SavedRegs) {
+        // SAFETY: `self.lease` is the live GPU lease held for this open, so
+        // taking its register I/O lock is sound; the retry on the next line
+        // uses the same lease after the first attempt returned an error.
+        let mut guard = match unsafe { self.lease.lock_register_io() }
+            // SAFETY: same live lease as above; this is the retry branch.
+            .or_else(|_| unsafe { self.lease.lock_register_io() })
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                // SAFETY: `self.pci_token` is the live PCI adapter token for
+                // this open (or null, which `nv_rs_bringup_note` handles).
+                unsafe {
+                    nv_rs_bringup_note(
+                        self.pci_token,
+                        crate::gv100_objbus_load::NOTE_RESTORE,
+                        0x8000_0000,
+                    )
+                };
+                return;
+            }
+        };
+        let (restored, failed) =
+            crate::gv100_objbus_load::restore_saved_baselines(&mut guard, saved);
+        let value = restored | (u32::from(failed) << 31);
+        // SAFETY: `self.pci_token` is the live PCI adapter token for this
+        // open (or null, which `nv_rs_bringup_note` handles).
+        unsafe {
+            nv_rs_bringup_note(self.pci_token, crate::gv100_objbus_load::NOTE_RESTORE, value)
+        };
+    }
+
     #[inline(never)]
     fn teardown(&mut self) -> Result<(), i32> {
+        // #1803: restore the clock-gating table baselines first — they were
+        // written last, so reverse order restores them first. The OBJBUS
+        // tables follow the OBJBIF ones (the traced first open writes the
+        // OBJBIF function first), so the OBJBUS baselines are restored before
+        // the OBJBIF ones. The two modes are exclusive today, so at most one
+        // record is present. The restore is noted under `NOTE_RESTORE` and
+        // never fails the open: the provider is opt-in and diagnostic, so a
+        // baseline that cannot be restored is carried by the note, not by the
+        // open's result.
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            if let Some(saved) = self.gv100_objbus_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
+            if let Some(saved) = self.gv100_objbif_saved.take() {
+                self.restore_gv100_cg(&saved);
+            }
+        }
         let Some((saved, saved_bus_mask)) = self.saved_regs.take() else {
             return Ok(());
         };
@@ -2510,12 +2671,28 @@ fn run_legacy_pcie_gen_or_restore_memory_baselines(
     Ok(())
 }
 
+/// Reads the opt-in `gv100_cg` module parameter (#1803, same form as
+/// `gm107_cg`, #2999) and rejects a value no provider serves. The first-open
+/// caller runs it before the cold-IRQ admit and any PMC route write, so an
+/// invalid value fails with -EINVAL before any hardware is mutated.
+#[cfg(not(nv_rs_edu_guest))]
+fn validated_gv100_cg() -> Result<u32, i32> {
+    // SAFETY: `nv_rs_gv100_cg` takes no arguments and only returns the
+    // value of the read-only `gv100_cg` module parameter.
+    let value = unsafe { nv_rs_gv100_cg() };
+    if crate::gv100_objbus_load::Gv100CgMode::from_param(value).is_none() {
+        return Err(-22);
+    }
+    Ok(value)
+}
+
 #[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
     inventory: bool,
     runtime: bool,
     level: u32,
+    gv100_cg: u32,
 ) -> Result<(), i32> {
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
@@ -2550,7 +2727,15 @@ fn run_first_open_stages(
         None
     };
     let bar1_option = unsafe { nv_rs_bringup_bar1() };
-    let mut stages = StageOwner::new(lease, firmware, level, runtime, inventory, bar1_option);
+    let mut stages = StageOwner::new(
+        lease,
+        firmware,
+        level,
+        runtime,
+        inventory,
+        bar1_option,
+        gv100_cg,
+    );
     let pre_init_outcome = stage::pre_init(&mut stages);
     #[cfg(not(test))]
     let mut init_outcome = None;
@@ -4124,14 +4309,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // again at stop, so the caller must own it across activate, park and
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
+            let defer_gp104_irq_arm = profile.id == ChipId::Gp104
+                && gp104_runtime_fw.as_ref().is_some_and(Result::is_ok);
             let _api = ApiGuard::acquire();
             if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
+                nv_rs_core::mmu::vram::legacy_board_vram_window(
+                    profile.id,
+                    pci_device,
+                    probed_vram_bytes,
+                    vram_bytes,
+                ),
                 userd_eligible,
                 gp104_fb,
+                defer_gp104_irq_arm,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -4202,6 +4396,39 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` finishes;
+            // arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries against PRI-faulting
+            // `PGRAPH_INTR`. Skip arming if `Session::start` returned an unresolved error, or if
+            // `NV_PMC_ENABLE_PGRAPH` is still clear (e.g. `StartError::Clean` rolled back PGRAPH
+            // or `Session::start` did not run).
+            // Deliberate divergence from stock's activation-time arm order (stock divergence SD-5255).
+            #[cfg(not(nv_rs_edu_guest))]
+            if defer_gp104_irq_arm {
+                if park_err.is_some() {
+                    crate::rmapi_node::arm_legacy_pgraph_irq(pci, false);
+                } else {
+                    use nv_rs_core::gpu::legacy_hal::pre_gsp_boot::{
+                        NV_PMC_ENABLE, NV_PMC_ENABLE_PGRAPH,
+                    };
+                    let pgraph_enabled = lease
+                        .lock_register_io()
+                        .ok()
+                        .and_then(|mut g| g.read(NV_PMC_ENABLE).ok())
+                        .is_some_and(|v| {
+                            nv_rs_core::gpu::legacy_hal::readable_u32(v)
+                                && (v & NV_PMC_ENABLE_PGRAPH) != 0
+                        });
+                    if pgraph_enabled {
+                        crate::rmapi_node::arm_legacy_pgraph_irq(pci, true);
+                    } else {
+                        nv_rs_bringup_note(
+                            pci,
+                            crate::rmapi_node::NOTE_PGRAPH_ARM_SKIPPED,
+                            crate::rmapi_node::PGRAPH_ARM_SKIP_PGRAPH_GATED,
+                        );
+                    }
+                }
+            }
             let pascal_ecc_mask = if profile.id.is_pascal() {
                 crate::rmapi_node::gpu_ecc_partition_mask(pci)
             } else {
@@ -6693,6 +6920,13 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     }
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);
                 }
+                // Opt-in GV100 clock gating (#1803): validated before the cold-IRQ
+                // admit and the PMC route writes below, so an invalid value fails
+                // with -EINVAL before any hardware is mutated.
+                #[cfg(not(nv_rs_edu_guest))]
+                let gv100_cg = validated_gv100_cg()?;
+                #[cfg(nv_rs_edu_guest)]
+                let gv100_cg = 0u32;
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
                 #[cfg(not(nv_rs_edu_guest))]
@@ -6741,7 +6975,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     drop(guard);
                     let inventory = nv_rs_hardware_inventory();
                     let (runtime, level) = resolve_bringup_mode();
-                    run_first_open_stages(&lease, inventory, runtime, level)
+                    run_first_open_stages(&lease, inventory, runtime, level, gv100_cg)
                 })?
             })?
         })();
@@ -7370,6 +7604,41 @@ mod pm_verify_tests {
         }
     }
 
+    /// #1803 review (the never-fatal contract): when one saved baseline cannot
+    /// be restored — here a register whose read-back after the restore write
+    /// does not answer — the teardown still succeeds and the failure is
+    /// carried by the `NOTE_RESTORE` note (the verified count, with bit 31
+    /// set). The opt-in provider's restore is a note, not an open error.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_clock_gating_restore_that_does_not_read_back_is_noted_not_fatal() {
+        let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
+        let lease = fixture.lease();
+        let mut stages = StageOwner::new(&lease, None, 3, false, false, false, 1);
+        let mut saved = crate::gv100_objbus_load::SavedRegs::new().expect("kernel heap");
+        {
+            // SAFETY: the fixture holds a live GPU lease and serializes test access.
+            let mut guard = unsafe { lease.lock_register_io().unwrap() };
+            let status =
+                crate::gv100_objbus_load::load_objbus(&mut guard, core::ptr::null_mut(), &mut saved);
+            assert_eq!(status, Ok(NvStatus::OK));
+        }
+        assert_eq!(saved.len(), 11);
+        stages.gv100_objbus_saved = Some(saved);
+        // The read-back after the restore write of 0x1900 fails: the fault is
+        // armed after the load, so that read-back is the first read of the
+        // offset the fixture counts.
+        // SAFETY: the fixture exclusively owns this test register map.
+        unsafe { fixture_mmio_fail_read_nth(0x1900, 1) };
+        crate::rmapi_engine::take_test_notes();
+        let result = stages.teardown();
+        let notes = crate::rmapi_engine::take_test_notes();
+        // Never fatal: the teardown succeeds, and the note carries the ten
+        // verified restores with bit 31 set for the one that failed.
+        assert_eq!(result, Ok(()));
+        assert!(notes.contains(&(crate::gv100_objbus_load::NOTE_RESTORE, 10 | 0x8000_0000)));
+    }
+
     /// The access mask and the line register of I2C port 2.
     #[cfg(not(nv_rs_edu_guest))]
     const INA3221_PORT: (u64, u64) = (0xd7a8, 0xd054);
@@ -7483,7 +7752,7 @@ mod pm_verify_tests {
     fn pre_init_retention_error_stops_the_stage_before_init_or_load() {
         let fixture = GpuFixture::new(DevinitProgress::Fresh, 0);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         stages.cold_post_override = Some(fail_cold_post);
@@ -7503,7 +7772,7 @@ mod pm_verify_tests {
     fn pre_init_retained_progress_refuses_even_with_posted_marker() {
         let fixture = GpuFixture::new(DevinitProgress::DmaRetained, 2);
         let lease = fixture.lease();
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         // SAFETY: the fixture holds a live GPU lease and serializes test access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
         let writes_before = fixture.writes();
@@ -7541,7 +7810,7 @@ mod pm_verify_tests {
                 }
             }
             let lease = fixture.lease();
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             // SAFETY: the fixture holds a live GPU lease and serializes register access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
             let _ = stages.run_pre_init();
@@ -7668,7 +7937,7 @@ mod pm_verify_tests {
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
             assert!(gpu::fixture_waiting_gv100_recovery(uuid));
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(fail_cold_post);
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -7682,7 +7951,7 @@ mod pm_verify_tests {
             let lease = fixture.lease();
             // SAFETY: the fixture retains the GPU owner and this test runs serially.
             let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-            let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+            let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
             stages.cold_post_override = Some(|| Ok(()));
             // SAFETY: the fixture holds a live GPU lease and serializes test access.
             stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -7699,7 +7968,7 @@ mod pm_verify_tests {
         let lease = fixture.lease();
         // SAFETY: the fixture retains the owner and this test is serial.
         let generation = unsafe { gpu::fixture_seed_waiting_gv100_recovery(fixture.raw, uuid) };
-        let mut stages = StageOwner::new(&lease, None, 1, false, false, false);
+        let mut stages = StageOwner::new(&lease, None, 1, false, false, false, 0);
         stages.cold_post_override = Some(fail_cold_post);
         // SAFETY: the live fixture lease owns and serializes the GPU's register access.
         stages.guard = Some(unsafe { lease.lock_register_io().unwrap() });
@@ -7816,10 +8085,32 @@ mod pm_verify_tests {
         let _lease = fixture.lease();
         FIRST_OPEN_INIT_LOAD.store(0, Ordering::SeqCst);
         assert_eq!(
-            run_first_open_stages(&_lease, false, false, 1),
+            run_first_open_stages(&_lease, false, false, 1, 0),
             Err(-5)
         );
         assert_eq!(FIRST_OPEN_INIT_LOAD.load(Ordering::SeqCst), 0);
+    }
+
+    /// #1803: `gv100_cg` values no provider serves fail the open with -EINVAL
+    /// in the validation the first-open caller runs before its cold-IRQ admit
+    /// and PMC route writes; the served values (0, 1, 2) pass through.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gv100_cg_rejects_unserved_values_before_the_open_touches_hardware() {
+        use super::validated_gv100_cg;
+
+        unsafe extern "C" {
+            safe fn fixture_gv100_cg_set(value: u32);
+        }
+        for value in [3, 4, u32::MAX] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Err(-22), "gv100_cg={value}");
+        }
+        for value in [0, 1, 2] {
+            fixture_gv100_cg_set(value);
+            assert_eq!(validated_gv100_cg(), Ok(value), "gv100_cg={value}");
+        }
+        fixture_gv100_cg_set(0);
     }
 
     #[test]

@@ -3155,6 +3155,9 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// True once [`Self::set_temp_celsius`] recorded a valid reading (disambiguates live 0 °C
+    /// from unknown 0).
+    pub temp_celsius_known: bool,
     /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
     pub hbm_celsius: Option<u8>,
     pub gv100_hotspot: Option<crate::gpu::thermal_power::NvTemp>,
@@ -3223,10 +3226,18 @@ pub struct GpuFacts {
     /// unsupported so GV100 keeps its prior reply.
     pub vbios_pwr_topology:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPowerTopology>>,
+    /// Decoded VBIOS Power Policy Table (`BIT 'P'` slot `0x2c`), `None` when not read or refused.
+    pub vbios_pwr_policy: Option<
+        crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosPwrPolicyTable>,
+    >,
     /// Decoded VBIOS Voltage Policy Table 1.0 (`BIT 'P'` v2 slot `0x70`) for `0x2080b209`;
     /// `None` keeps `NOT_SUPPORTED`.
     pub vbios_volt_policies:
         Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltPolicies>>,
+    /// Decoded VBIOS Voltage Rail Table 1.0 (`BIT 'P'` v2 slot `0x68`) for `0x2080b201`;
+    /// `None` keeps `NOT_SUPPORTED`.
+    pub vbios_volt_rails:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosVoltRails>>,
     /// Tesla P100 PCIe 16 GB (10de:15f8), GP102 and GP104 (the name is historical): the GPU
     /// PDI from the fuse words at
     /// `pdi_fuse_offsets` (`gp100_pdi_from_fuses`), read by the Maxwell/Pascal activation.
@@ -3681,6 +3692,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            temp_celsius_known: false,
             hbm_celsius: None,
             gv100_hotspot: None,
             gpu_initialized: false,
@@ -3704,7 +3716,9 @@ impl GpuFacts {
             vbios_thermal_channel: None,
             vbios_volt_devices: None,
             vbios_pwr_topology: None,
+            vbios_pwr_policy: None,
             vbios_volt_policies: None,
+            vbios_volt_rails: None,
             gp100_pdi: None,
             vbios_chip_sku: [0; 4],
             vbios_boost_caps: None,
@@ -4360,6 +4374,22 @@ impl GpuFacts {
     fn counts_dram_ecc_only(&self) -> bool {
         self.is_pascal() && self.ecc_enabled
     }
+    /// Records a live temperature reading (`None` clears back to unknown).
+    pub fn set_temp_celsius(&mut self, reading: Option<i32>) {
+        self.temp_celsius = reading.unwrap_or(0);
+        self.temp_celsius_known = reading.is_some();
+    }
+
+    /// Returns the last valid temperature recorded via [`Self::set_temp_celsius`], preserving
+    /// `Some(0)` and negative readings while failing closed (`None`) when unknown or cleared.
+    pub const fn known_temp_celsius(&self) -> Option<i32> {
+        if self.temp_celsius_known {
+            Some(self.temp_celsius)
+        } else {
+            None
+        }
+    }
+
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -4507,6 +4537,32 @@ impl GpuFacts {
         self.vbios_pwr_limits.unwrap_or_else(|| {
             crate::rmapi::nvml_ctrl::pwr_limits_for_board(self.arch(), self.pci_device_id)
         })
+    }
+    /// [`Self::pwr_limits`] when they are limits of this board: the common fallback is a V100's.
+    fn own_pwr_limits(&self) -> Option<crate::rmapi::nvml_ctrl::PwrLimits> {
+        let limits = self.pwr_limits();
+        let a_v100s = self.vbios_pwr_limits.is_none()
+            && !self.is_gv100()
+            && limits == crate::rmapi::nvml_ctrl::GV100_PWR_LIMITS;
+        (!a_v100s).then_some(limits)
+    }
+    /// What the power policy controls answer from.
+    fn with_pwr_policies<R>(
+        &self,
+        answer: impl FnOnce(crate::rmapi::nvml_ctrl::PwrPolicies<'_>) -> R,
+    ) -> R {
+        use crate::rmapi::nvml_ctrl::PwrPolicies;
+        let limits = self.own_pwr_limits();
+        match self.vbios_pwr_policy {
+            Some(table) => table.with_table(|table| answer(PwrPolicies { table, limits })),
+            None => answer(PwrPolicies {
+                table: None,
+                limits,
+            }),
+        }
+    }
+    fn pwr_limit_in_force(&self) -> Option<u32> {
+        self.with_pwr_policies(|policies| policies.limit_in_force(self.power_limit_mw))
     }
     /// Applies VBIOS `PWR_POLICY` limits discovered during bring-up. With no explicit
     /// operator request (`power_limit_request_mw == 0`) the effective cap follows
@@ -4962,6 +5018,8 @@ pub struct SystemProps {
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
+    /// Enable the GV100-only 0x20801210 compute-mode context-image write.
+    pub v100_cilp: bool,
     /// `OBJSYS::rmInstanceId`: the wall-clock time of the module load in microseconds, reported by 0x139.
     pub rm_instance_id: u64,
 }
@@ -4976,6 +5034,7 @@ impl SystemProps {
             chipset: Chipset::new(),
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
+            v100_cilp: false,
             rm_instance_id: 0,
         }
     }
@@ -17802,6 +17861,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .evict_ctx(&mut *self.engine, client, params)
                 }
+                (Kind::Subdevice, CMD_GR_SET_CTXSW_PREEMPTION_MODE) => classes
+                    .channels
+                    .set_ctxsw_preemption_mode(&mut *self.engine, client, entry.gpu_id, params),
                 _ => status::NOT_SUPPORTED,
             };
         classes
@@ -19784,6 +19846,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         };
         let system = self.gpus.props;
+        if entry.kind == Kind::Subdevice
+            && method.id == CMD_GR_SET_CTXSW_PREEMPTION_MODE
+            && system.v100_cilp
+            && self
+                .gpus
+                .facts(entry.gpu_id)
+                .is_some_and(GpuFacts::is_gv100)
+        {
+            return self.channel_control(object, &entry, method.id, params);
+        }
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
         }
@@ -20324,7 +20396,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::thermal_channel_info_for_gpu(gpu, params)
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
-                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gp100_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(gpu, params)
@@ -20515,6 +20590,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     params,
                 )
             }
+            ctrl_ext2::CMD_PERF_A0B1
+                if let Some(clocks) = gpu
+                    .tesla_clocks()
+                    .filter(|c| c.vfe_vars_read && c.vfe_var_info_read) =>
+            {
+                crate::rmapi::nvml_ctrl::perf_vfe_vars_info_tesla(clocks, params)
+            }
             ctrl_ext4::CMD_PERF_A0B3
                 if let Some(clocks) = gpu.tesla_clocks().filter(|c| c.vfe_vars_read) =>
             {
@@ -20611,18 +20693,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PMGR_PWR_MONITOR_GET_INFO => {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_info_for_gpu(gpu, params)
             }
-            // Integrated energy from runtime worker power readings (stock divergence SD-3278).
-            CMD_PMGR_PWR_MONITOR_GET_STATUS
-                if gpu.is_gv100() || (gpu.is_physical() && gpu.maxwell_pascal_chip().is_some()) =>
-            {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_energy(
-                    gpu.live_power_mw,
-                    gpu.live_energy_mj,
-                    params,
-                )
-            }
             CMD_PMGR_PWR_MONITOR_GET_STATUS => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_with_mw(gpu.live_power_mw, params)
+                crate::rmapi::nvml_ctrl::pmgr_pwr_monitor_status_for_gpu(gpu, params)
             }
             CMD_PMGR_PWR_POLICY_GET_INFO
             | CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -20636,65 +20708,39 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(method.id, params)
             }
-            CMD_PMGR_PWR_POLICY_GET_INFO if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_GET_INFO => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_idx_info(gpu.pwr_limits(), params)
-            }
-            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => {
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info_for_limits(
-                    gpu.pwr_limits(),
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL if is_gp100_recorded_board(gpu) => {
-                crate::rmapi::nvml_ctrl::gp100_pcie_pwr_policy_control(
-                    gpu.pwr_limits(),
+            CMD_PMGR_PWR_POLICY_GET_INFO => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_INFO_GET => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_info(policies, params)
+            }),
+            CMD_PMGR_PWR_POLICY_GET_CONTROL => gpu.with_pwr_policies(|policies| {
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control(
+                    policies,
                     gpu.power_limit_mw,
                     params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_GET_CONTROL => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => {
-                let limits = gpu.pwr_limits();
-                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
-                    limits,
-                    gpu.power_limit_mw,
-                    params,
-                )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => {
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT => match gpu.pwr_limit_in_force() {
+                Some(limit) => {
+                    crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_mw(limit, params)
+                }
+                None => status::NOT_SUPPORTED,
+            },
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET => match gpu.pwr_limit_in_force() {
+                Some(limit) => crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_mw(limit, params),
+                None => status::NOT_SUPPORTED,
+            },
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_INPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_input_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
-            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => {
+            }),
+            CMD_PMGR_PWR_POLICY_IDX_TGP_LIMIT_ARB_OUTPUT_GET => gpu.with_pwr_policies(|policies| {
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_idx_tgp_limit_arb_output_get(
-                    is_gp100_recorded_board(gpu),
-                    params,
+                    policies, params,
                 )
-            }
+            }),
             // On GSP-RM GPUs stock sends 0x2080e61e to GSP-RM (flags 0x44) and never applies or
             // stores the limit in the kernel. When the route is not taken here, refuse it rather
             // than accept it against the local (pre-GSP) bounds.
@@ -21675,7 +21721,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 0x20800513 `_nv058657rm` [A]: NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2 (1432 bytes).
             CMD_THERMAL_SYSTEM_EXECUTE_V2 => {
-                crate::rmapi::nvml_ctrl::thermal_system_execute_v2(gpu.temp_celsius, params)
+                crate::rmapi::nvml_ctrl::thermal_system_execute_v2_opt(
+                    gpu.known_temp_celsius(),
+                    params,
+                )
             }
             // 0x2080852e `_nv057638rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_INFO (528 B R580 / 1432 B R620).
             ctrl_ext4::CMD_THERM_852E => crate::rmapi::nvml_ctrl::fan_cooler_get_info_with_pmu(
@@ -22959,6 +23008,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 gpu.vbios_volt3x_built,
                 gpu.volt_legacy_block.as_ref(),
             ),
+            // `_nv058692rm` (`0x2080b201`, 2188 B): VOLT 3.x Voltage Rail Table 1.0 info.
+            ctrl_ext2::CMD_VOLT_B2_B201 => {
+                crate::rmapi::nvml_ctrl::volt_rails_get_info_for_gpu(gpu, params)
+            }
             // `_nv058682rm` (`0x2080b205`, 1800 B): VOLT 3.x Voltage Device Table 1.0 info.
             ctrl_ext2::CMD_VOLT_B2_B205 => match gpu.vbios_volt_devices {
                 Some(h) => {
