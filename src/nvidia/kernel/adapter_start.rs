@@ -4172,6 +4172,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     );
                     match res {
                         Ok(session) => {
+                            // stock divergence SD-5253: publish the saved golden GR context to LiveEngine.
                             #[cfg(not(nv_rs_edu_guest))]
                             if let Some(handoff) = session.golden_gr_handoff() {
                                 let _ = crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
@@ -4462,9 +4463,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if profile.id == ChipId::Gp100 {
                 crate::gp100_events::stop(pci);
             }
-            // Preempt and unbind active GP104 GR channels before ACR unload resets FECS/GPCCS.
+            // stock divergence SD-5253: preempt and unbind active GP104 GR channels before ACR
+            // unload resets FECS/GPCCS.
             let retired = crate::rmapi_node::deactivate_runtime(pci);
-            let pmu_stop_err = if let Some(session) = pmu_i2c.take() {
+            // Skip the PMU stop when RMAPI did not retire the engines: its PGRAPH quiesce would
+            // reset GR channels that are still bound to the saved golden context.
+            let pmu_stop_err = if retired.is_err() {
+                None
+            } else if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
                     .and_then(|r| r.as_ref().ok())
