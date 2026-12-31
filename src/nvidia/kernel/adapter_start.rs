@@ -2619,6 +2619,9 @@ const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
 
 #[cfg(not(nv_rs_edu_guest))]
+const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00bf;
+
+#[cfg(not(nv_rs_edu_guest))]
 struct ColdIrqPublish(*mut core::ffi::c_void);
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4175,7 +4178,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // stock divergence SD-5253: publish the saved golden GR context to LiveEngine.
                             #[cfg(not(nv_rs_edu_guest))]
                             if let Some(handoff) = session.golden_gr_handoff() {
-                                let _ = crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
+                                // SAFETY: `_api` (ApiGuard above) holds the RM API lock across this
+                                // activation, and `pci` is kept live by `lease`.
+                                let installed = unsafe {
+                                    crate::rmapi_node::install_legacy_golden_gr(pci, &handoff)
+                                };
+                                if !installed {
+                                    // SAFETY: `pci` is kept live by `lease`.
+                                    unsafe {
+                                        nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1)
+                                    };
+                                }
                             }
                             Some(session)
                         }
