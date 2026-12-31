@@ -2461,6 +2461,74 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
+/// The PRAMIN window held on one 64 KiB page of VRAM, for a run of 64-bit accesses in that page. One
+/// access with [`pramin_read64_checked_pci`] saves and restores the window around itself, which is a
+/// read over PCIe more for each entry of a page table.
+struct PraminPage {
+    pci: *mut c_void,
+    page: u64,
+}
+
+impl PraminPage {
+    /// Moves the window to the page of `phys`, runs `body` and moves it back. The error of the way back
+    /// is returned beside what `body` returned, which has happened then. `Err`: `body` did not run.
+    fn with<R>(
+        pci: *mut c_void,
+        phys: u64,
+        body: impl FnOnce(&Self) -> R,
+    ) -> Result<(R, Result<(), NvStatus>), NvStatus> {
+        let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+        if saved == u32::MAX {
+            return Err(status::INVALID_STATE);
+        }
+        let page = phys >> 16;
+        if let Err(st) = pci_write32_checked(pci, PRAMIN_WIN_REG, page as u32) {
+            let _ = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+            return Err(st);
+        }
+        let done = body(&Self { pci, page });
+        Ok((done, pci_write32_checked(pci, PRAMIN_WIN_REG, saved)))
+    }
+
+    fn offset(&self, phys: u64) -> Result<u64, NvStatus> {
+        if phys >> 16 != self.page || phys & 7 != 0 {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        Ok(PRAMIN_BASE + (phys & 0xffff))
+    }
+
+    /// The entry at `phys`. A half of all ones is a read that failed, not an entry.
+    fn read_entry(&self, phys: u64) -> Result<u64, NvStatus> {
+        let offset = self.offset(phys)?;
+        let lo = pci_read32_checked(self.pci, offset)?;
+        let hi = pci_read32_checked(self.pci, offset + 4)?;
+        let value = u64::from(lo) | u64::from(hi) << 32;
+        if LiveEngine::mmu_entry_half_all_ones(value) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(value)
+    }
+
+    /// After an error either half may have been stored.
+    fn write64(&self, phys: u64, value: u64) -> Result<(), NvStatus> {
+        let offset = self.offset(phys)?;
+        pci_write32_checked(self.pci, offset, value as u32)?;
+        pci_write32_checked(self.pci, offset + 4, (value >> 32) as u32)
+    }
+
+    /// True when no entry of the 4 KiB page table at `table` is in use, apart from the `count` entries
+    /// from `start`, which the caller has just cleared. Neighbours are often mapped together, so the
+    /// entries next to the cleared ones are read first.
+    fn pte4k_empty_beside(&self, table: u64, start: u64, count: u64) -> Result<bool, NvStatus> {
+        for index in (start + count..512).chain((0..start).rev()) {
+            if self.read_entry(table + index * 8)? != 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
     if saved == u32::MAX {
@@ -6236,56 +6304,30 @@ impl LiveEngine {
                 );
                 let pte_start = (va >> 12) & 0x1ff;
                 let chunk = (512 - pte_start).min(page_count - idx);
-                for i in 0..chunk {
-                    let pte_addr = pte4k + (pte_start + i) * 8;
-                    let prev = match self.pramin_read64_checked(pte_addr) {
-                        Ok(v) if !Self::mmu_entry_half_all_ones(v) => v,
-                        Ok(_) => {
-                            self.rollback_map_failure(
-                                pde3,
-                                &mut old_ptes.0,
-                                &mut created_links.0,
-                                restore_sparse,
-                            );
-                            return status::INVALID_STATE;
-                        }
-                        Err(st) => {
-                            self.rollback_map_failure(
-                                pde3,
-                                &mut old_ptes.0,
-                                &mut created_links.0,
-                                restore_sparse,
-                            );
-                            return st;
-                        }
-                    };
-                    if let Err((st, may_have_stored)) =
-                        self.pramin_write64_checked(pte_addr, pte(range, idx + i))
-                    {
-                        // Only include the current page in rollback if either 32-bit half may have
-                        // been stored; a failure before any store preserves an existing exact remap.
-                        if may_have_stored {
-                            let _ = old_ptes.0.push(JournaledPte {
-                                va: va + i * 0x1000,
-                                pte_addr,
-                                prev,
-                                created_leaf_idx,
-                            });
-                        }
-                        self.rollback_map_failure(
-                            pde3,
-                            &mut old_ptes.0,
-                            &mut created_links.0,
-                            restore_sparse,
-                        );
-                        return st;
+                let written = PraminPage::with(self.pci, pte4k, |table| {
+                    for i in 0..chunk {
+                        let pte_addr = pte4k + (pte_start + i) * 8;
+                        let prev = table.read_entry(pte_addr)?;
+                        let write = table.write64(pte_addr, pte(range, idx + i));
+                        // Also after an error: either half may have been stored.
+                        let _ = old_ptes.0.push(JournaledPte {
+                            va: va + i * 0x1000,
+                            pte_addr,
+                            prev,
+                            created_leaf_idx,
+                        });
+                        write?;
                     }
-                    let _ = old_ptes.0.push(JournaledPte {
-                        va: va + i * 0x1000,
-                        pte_addr,
-                        prev,
-                        created_leaf_idx,
-                    });
+                    Ok(())
+                });
+                if let Err(st) = written.and_then(|(entries, window)| entries.and(window)) {
+                    self.rollback_map_failure(
+                        pde3,
+                        &mut old_ptes.0,
+                        &mut created_links.0,
+                        restore_sparse,
+                    );
+                    return st;
                 }
                 idx += chunk;
             }
@@ -6502,11 +6544,6 @@ impl LiveEngine {
             }
         }
         Ok(true)
-    }
-
-    #[inline(never)]
-    fn pte4k_all_zero_checked(&self, pte4k: u64) -> Result<bool, NvStatus> {
-        self.table_all_zero_checked(pte4k, 0x1000)
     }
 
     /// Records that both a checked bus flush and a checked full (`ALL_VA | ALL_PDB`)
@@ -6740,48 +6777,51 @@ impl LiveEngine {
                 }
             };
             if let Some((pde0_slot, pte4k)) = slot_and_pte4k {
-                let mut leaf_touched_sparse = false;
-                for i in 0..chunk {
-                    match self.pramin_write64_checked(pte4k + (pte_start + i) * 8, fill_pte) {
-                        Ok(()) => {
-                            mutated_pte = true;
-                            if restore_sparse {
-                                leaf_touched_sparse = true;
-                            }
-                        }
-                        Err((st, may_have_stored)) => {
-                            self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
-                            for j in i..chunk {
-                                self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
-                            }
-                            for j in idx + chunk..page_count {
-                                self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
-                            }
-                            if may_have_stored {
-                                mutated_pte = true;
-                                if restore_sparse {
-                                    leaf_touched_sparse = true;
-                                }
-                            }
-                            if leaf_touched_sparse {
-                                self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
-                            }
-                            let flush_ok = self.flush_bus_checked().is_ok()
-                                && self.flush_tlb_checked(pde3).is_ok();
-                            if flush_ok {
-                                self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
-                            } else if mutated_pte {
-                                self.record_pending_unmap_invalidation(pde3);
-                            }
-                            return st;
-                        }
+                // Only a table of this engine is given back, and a full one needs no look.
+                let look = !restore_sparse && chunk != 512 && self.pt_4k_allocation(pte4k).is_some();
+                let cleared = PraminPage::with(self.pci, pte4k, |table| {
+                    for i in 0..chunk {
+                        table.write64(pte4k + (pte_start + i) * 8, fill_pte).map_err(|st| (i, st))?;
                     }
-                }
+                    Ok(look && table.pte4k_empty_beside(pte4k, pte_start, chunk).unwrap_or(false))
+                });
+                // The first entry that may not be cleared, and whether anything may have been stored.
+                let cleared = match cleared {
+                    Ok((Ok(empty), Ok(()))) => Ok(empty),
+                    Ok((Ok(_), Err(st))) => Err((chunk - 1, st, true)),
+                    Ok((Err((i, st)), _)) => Err((i, st, true)),
+                    Err(st) => Err((0, st, false)),
+                };
+                let leaf_touched_sparse = restore_sparse && !matches!(cleared, Err((_, _, false)));
+                mutated_pte |= !matches!(cleared, Err((_, _, false)));
+                let empty = match cleared {
+                    Ok(empty) => empty,
+                    Err((i, st, _)) => {
+                        self.failed_pte_restores.retain_unordered(|r| !prior_pte(r));
+                        for j in i..chunk {
+                            self.record_failed_unmap_pte(pde3, 0, va + j * 0x1000, pte4k + (pte_start + j) * 8);
+                        }
+                        for j in idx + chunk..page_count {
+                            self.record_failed_unmap_pte(pde3, 0, va_base + j * 0x1000, 0);
+                        }
+                        if leaf_touched_sparse {
+                            self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
+                        }
+                        let flush_ok = self.flush_bus_checked().is_ok()
+                            && self.flush_tlb_checked(pde3).is_ok();
+                        if flush_ok {
+                            self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+                        } else if mutated_pte {
+                            self.record_pending_unmap_invalidation(pde3);
+                        }
+                        return st;
+                    }
+                };
                 if leaf_touched_sparse {
                     self.mark_sparse_adopt_pending(pde3, pde0_slot, pte4k);
                 } else if !restore_sparse
                     && self.pt_4k_allocation(pte4k).is_some()
-                    && (chunk == 512 || self.pte4k_all_zero_checked(pte4k).unwrap_or(false))
+                    && (chunk == 512 || empty)
                     && !empty_tables
                         .0
                         .as_slice()
@@ -20217,6 +20257,11 @@ mod tests {
         fail_pramin_win_read_after_write_fail: bool,
         fail_pramin_win_read_armed: bool,
         fail_window_restore_after_zeroing: Option<u64>,
+        /// The window does not move back after the next write of this entry.
+        fail_window_restore_after_write: Option<u64>,
+        window_moves: usize,
+        /// Addresses in VRAM read through the window.
+        vram_reads: Vec<u64>,
         ce_sem: Option<u64>,
         fail_window_restore_armed: bool,
         fecs_golden_ok: bool,
@@ -20305,6 +20350,9 @@ mod tests {
                 fail_pramin_win_read_after_write_fail: false,
                 fail_pramin_win_read_armed: false,
                 fail_window_restore_after_zeroing: None,
+                fail_window_restore_after_write: None,
+                window_moves: 0,
+                vram_reads: Vec::new(),
                 ce_sem: None,
                 fail_window_restore_armed: false,
                 fecs_golden_ok: false,
@@ -20471,6 +20519,7 @@ mod tests {
             }
             if (PRAMIN_BASE..PRAMIN_BASE + 0x10_0000).contains(&offset) {
                 let phys = (u64::from(self.win) << 16) + (offset - PRAMIN_BASE);
+                self.vram_reads.push(phys);
                 if let Some(target) = self.fail_read_phys {
                     if (phys == target || phys == target + 4) && self.fail_read_remaining > 0 {
                         self.fail_read_remaining -= 1;
@@ -20527,6 +20576,7 @@ mod tests {
                 return Ok(());
             }
             if offset == PRAMIN_WIN_REG {
+                self.window_moves += 1;
                 if core::mem::take(&mut self.fail_window_restore_armed) {
                     return Err(status::INVALID_STATE);
                 }
@@ -20685,6 +20735,10 @@ mod tests {
                     self.vram.remove(&phys);
                 } else {
                     self.vram.insert(phys, val);
+                }
+                if self.fail_window_restore_after_write.is_some_and(|pte| phys == pte + 4) {
+                    self.fail_window_restore_after_write = None;
+                    self.fail_window_restore_armed = true;
                 }
                 if let Some(pte) = self.fail_window_restore_after_zeroing {
                     if phys == pte + 4 && self.read64(pte) == 0 {
@@ -22458,6 +22512,94 @@ mod tests {
         assert_eq!(clear(&mut eng), status::OK);
         assert_eq!(clear(&mut eng), status::OK);
         assert!(eng.scrub_ce.active);
+        eng.clear_and_free();
+    }
+
+    /// An engine with one page mapped at `va` for each of `pages`, all in one 4 KiB page table.
+    fn engine_with_pages(mock: &MockPraminGuard, va: u64, pages: &[u64]) -> (LiveEngine, u64, u64) {
+        let (cursor, floor, _) = gv100_vram_window(0x4_0000_0000);
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.vram_floor = floor;
+        eng.vram_cursor = cursor;
+        let pdb = eng.alloc_vram(0x1000, 0x1000).unwrap();
+        for page in pages {
+            assert_eq!(eng.map_vram_in_pdb(pdb, va + page * 0x1000, 0x40_0000, 0x1000, 0), status::OK);
+        }
+        let (_, pte) = eng.walk_v2_pte4k_with_slot_checked(pdb, va).unwrap().unwrap();
+        (eng, pdb, pte & !0xfff)
+    }
+
+    #[test]
+    fn a_map_and_an_unmap_move_the_window_once_for_a_page_table() {
+        let va = 0x2000_0000;
+        let moves = |pages: u64| {
+            let mock = MockPraminGuard::install();
+            let (mut eng, pdb, table) = engine_with_pages(&mock, va, &[0]);
+            let mut count = |run: &mut dyn FnMut(&mut LiveEngine) -> NvStatus| {
+                mock.with(|m| m.window_moves = 0);
+                assert_eq!(run(&mut eng), status::OK);
+                mock.with(|m| m.window_moves)
+            };
+            let size = pages * 0x1000;
+            let map = count(&mut |eng| eng.map_vram_in_pdb(pdb, va + 0x1000, 0x80_0000, size, 0));
+            for page in 1..=pages {
+                assert_ne!(mock.with(|m| m.read64(table + page * 8)), 0);
+            }
+            let unmap = count(&mut |eng| eng.unmap_in_pdb(pdb, va + 0x1000, size));
+            for page in 1..=pages {
+                assert_eq!(mock.with(|m| m.read64(table + page * 8)), 0);
+            }
+            assert_ne!(mock.with(|m| m.read64(table)), 0);
+            eng.clear_and_free();
+            (map, unmap)
+        };
+        assert_eq!(moves(1), moves(500));
+    }
+
+    /// The look for a page table without an entry begins beside the cleared ones and ends at the first
+    /// one in use, on either side of them.
+    #[test]
+    fn an_unmap_keeps_a_page_table_with_an_entry_on_either_side() {
+        let va = 0x2000_0000;
+        for (used, looked_at) in [(Some(0), 510), (Some(9), 501), (Some(12), 1), (Some(511), 500), (None, 510)] {
+            let mock = MockPraminGuard::install();
+            let (mut eng, pdb, table) = engine_with_pages(&mock, va, &[10, 11]);
+            if let Some(page) = used {
+                assert_eq!(eng.map_vram_in_pdb(pdb, va + page * 0x1000, 0x40_0000, 0x1000, 0), status::OK);
+            }
+            mock.with(|m| m.vram_reads.clear());
+            assert_eq!(eng.unmap_in_pdb(pdb, va + 10 * 0x1000, 0x2000), status::OK);
+            let mut entries = mock.with(|m| m.vram_reads.clone());
+            entries.retain(|phys| phys & !0xfff == table && phys & 7 == 0);
+            assert_eq!(entries.len(), looked_at, "{used:?}");
+            assert_eq!(eng.free_pt_4k.as_slice().contains(&table), used.is_none(), "{used:?}");
+            if let Some(page) = used {
+                assert_ne!(mock.with(|m| m.read64(table + page * 8)), 0);
+            }
+            eng.clear_and_free();
+        }
+    }
+
+    #[test]
+    fn a_window_that_does_not_move_back_undoes_the_map_and_keeps_the_unmap_for_a_retry() {
+        let va = 0x2000_0000;
+        let mock = MockPraminGuard::install();
+        let (mut eng, pdb, table) = engine_with_pages(&mock, va, &[0]);
+        mock.with(|m| m.fail_window_restore_after_write = Some(table + 3 * 8));
+        assert_ne!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x80_0000, 0x3000, 0), status::OK);
+        for page in 1..=3 {
+            assert_eq!(mock.with(|m| m.read64(table + page * 8)), 0, "{page}");
+        }
+
+        assert_eq!(eng.map_vram_in_pdb(pdb, va + 0x1000, 0x80_0000, 0x3000, 0), status::OK);
+        mock.with(|m| m.fail_window_restore_after_write = Some(table + 3 * 8));
+        assert_ne!(eng.unmap_in_pdb_checked(pdb, va + 0x1000, 0x3000, false), status::OK);
+        assert!(eng.failed_pte_restores.as_slice().iter().any(|r| r.pte_addr == table + 3 * 8));
+        assert_eq!(eng.unmap_in_pdb(pdb, va + 0x1000, 0x3000), status::OK);
+        assert!(eng.failed_pte_restores.is_empty());
         eng.clear_and_free();
     }
 
