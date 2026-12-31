@@ -3544,6 +3544,96 @@ fn pcie_p2p_requires_registered_endpoints() {
 }
 
 #[test]
+fn gv100_p2p_caps_share_the_live_peer_ce_assignment() {
+    use crate::gpu::nvlink::NvlinkLiveLinkInfo;
+    use crate::gpu::nvlink_gv100::GV100_PCE2LCE_TOPOLOGY_TABLE;
+    use crate::le::idx::put_u32;
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
+
+    for (record, count, links) in [(5, 2, 2), (6, 2, 3), (7, 2, 4), (8, 2, 6), (11, 4, 2)] {
+        let ids = &[0x0400, 0x0600, 0x0700, 0x0800][..count];
+        let topology = &GV100_PCE2LCE_TOPOLOGY_TABLE[record];
+        let mut node = Box::new(Node::new());
+        for (index, &id) in ids.iter().enumerate() {
+            let mut gpu = v100(index as u32);
+            gpu.card.gpu_id = id;
+            let facts = gpu.facts.as_mut().unwrap();
+            facts.ce = CeState::Loaded(CeMapping {
+                pce2lce: topology.pce2lce,
+                grce: topology.grce_config,
+            });
+            for (link, peer) in facts.nvlink_links.iter_mut().zip(
+                ids.iter()
+                    .copied()
+                    .filter(|&peer| peer != id)
+                    .flat_map(|peer| core::iter::repeat_n(peer, links)),
+            ) {
+                *link = NvlinkLiveLinkInfo {
+                    active: true,
+                    remote_gpu_id: peer,
+                    remote_link: 0,
+                };
+            }
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(index as u32).unwrap();
+        }
+
+        let pair = |a, b| {
+            let mut caps = [0; 176];
+            put_u32(&mut caps, 0, a);
+            put_u32(&mut caps, 4, b);
+            put_u32(&mut caps, 0x80, 2);
+            assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+            assert_eq!(word(&caps, 0x84), 0x1b);
+            (word(&caps, 0x88), word(&caps, 0x8c))
+        };
+        for (peer_index, &peer) in ids[1..].iter().rev().enumerate() {
+            let mask = 0x10 << peer_index;
+            assert_eq!(pair(ids[0], peer), (mask, mask), "topology {record}");
+        }
+
+        let mut rectangular = [0; 1352];
+        put_u32(&mut rectangular, 0, 1);
+        put_u32(&mut rectangular, 4, (count - 1) as u32);
+        put_u32(&mut rectangular, 8, ids[0]);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            put_u32(&mut rectangular, 40 + 4 * column, peer);
+        }
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut rectangular), status::OK);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            let offset = 4 * column;
+            let forward = 0x10 << (count - 2 - column);
+            for (base, mask) in [(328, forward), (584, forward), (840, 0x10), (1096, 0x10)] {
+                assert_eq!(word(&rectangular, base + offset), mask, "topology {record}");
+            }
+            assert_eq!(pair(peer, ids[0]), (0x10, 0x10));
+        }
+
+        let mut matrix = [0; 1352];
+        put_u32(&mut matrix, 0, count as u32);
+        for (index, &id) in ids.iter().enumerate() {
+            put_u32(&mut matrix, 8 + 4 * index, id);
+        }
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        for (column, &peer) in ids[1..].iter().enumerate() {
+            let offset = 4 * (column + 1);
+            let mask = 0x10 << (count - 2 - column);
+            assert_eq!(word(&matrix, 72 + offset), 0x1b);
+            assert_eq!(word(&matrix, 328 + offset), mask);
+            assert_eq!(word(&matrix, 584 + offset), mask);
+            assert_eq!(word(&matrix, 840 + offset), 0x10);
+            assert_eq!(word(&matrix, 1096 + offset), 0x10);
+            let transpose = offset * 8;
+            assert_eq!(word(&matrix, 328 + transpose), 0x10);
+            assert_eq!(word(&matrix, 584 + transpose), 0x10);
+            assert_eq!(word(&matrix, 840 + transpose), mask);
+            assert_eq!(word(&matrix, 1096 + transpose), mask);
+            assert_eq!(pair(ids[0], peer), (mask, mask));
+        }
+    }
+}
+
+#[test]
 fn intel_root_port_erratum_controls_pcie_p2p_caps() {
     use crate::le::idx::put_u32 as put;
     use crate::rmapi::client::{
@@ -24088,6 +24178,8 @@ mod pr10_tests {
         /// Outcomes of the copies before the last one, which has `eviction`.
         first_pieces: Vec<ScrubCeOutcome>,
         copied_pages: usize,
+        /// Every copy ends well, and each of its pages is here: video memory, then system memory.
+        page_log: Option<Vec<(u64, u64)>>,
         last_unconfirmed: bool,
         last_touched_ptes: bool,
         clear_unconfirmed_on_unmap: bool,
@@ -24146,6 +24238,13 @@ mod pr10_tests {
                 CopyPath::Promote { vram, pages } => (pages[0], vram, pages),
                 CopyPath::Local { .. } => panic!("expected a host transfer"),
             };
+            if let Some(log) = &mut self.page_log {
+                let (CopyPath::Evict { vram, .. } | CopyPath::Promote { vram, .. }) = path else {
+                    unreachable!()
+                };
+                log.extend((vram..).step_by(4096).zip(pages.iter().copied()));
+                return ScrubCeOutcome::Done;
+            }
             self.copy_endpoints.push((src, dst));
             if let Some(log) = &self.dma_cleanup_log {
                 log.borrow_mut().push(DmaCleanupEvent::Copy);
@@ -27974,6 +28073,275 @@ mod pr10_tests {
     }
 
     const SPACE: u64 = 0x7000;
+
+    /// The whole move at once, as when nobody else comes between its parts.
+    impl<const N: usize, A: crate::rmapi::slab::RmAlloc> GpuClasses<N, A> {
+        fn move_mapped(
+            &mut self,
+            os: &mut dyn OsMemory,
+            eng: &mut dyn EvictionEngine,
+            gpu: u32,
+            pins: &mut crate::rmapi::slab::DynVec<u32, A>,
+            locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, memory::Stay>,
+        ) -> Result<Option<MappedMove>, nv_rs_abi::NvStatus> {
+            if self.begin_move(os, eng, gpu, pins, locate)?.is_none() {
+                return Ok(None);
+            }
+            while !self.copy_part(os, eng)? {}
+            self.commit_move(os, eng, pins.as_slice(), locate).map(Some)
+        }
+
+        fn return_mapped(
+            &mut self,
+            os: &mut dyn OsMemory,
+            eng: &mut dyn EvictionEngine,
+            gpu: u32,
+            heap: memory::VideoRegion,
+            pins: &mut crate::rmapi::slab::DynVec<u32, A>,
+            locate: &dyn Fn(&memory::Object, &[u32]) -> Result<u64, memory::Stay>,
+        ) -> Result<Option<MappedMove>, nv_rs_abi::NvStatus> {
+            if self
+                .begin_return(os, eng, gpu, heap, pins, locate)?
+                .is_none()
+            {
+                return Ok(None);
+            }
+            while !self.copy_part(os, eng)? {}
+            self.commit_move(os, eng, pins.as_slice(), locate).map(Some)
+        }
+    }
+
+    /// What another process can do while the lock is free. The memory must then stay where it was, with its channels
+    /// running and the copy's target free, also when that user is gone again before the end.
+    #[test]
+    fn a_move_ends_when_the_memory_gets_a_user_between_two_parts() {
+        for back in [false, true] {
+            for case in [
+                "nobody",
+                "handle",
+                "pin",
+                "export",
+                "cpu map",
+                "bar1 map",
+                "start",
+                "start somewhere",
+                "call",
+                "other start",
+                "freed",
+                "unmapped",
+            ] {
+                let (mut node, mut os, mut eng, first, _) = eviction_fixture(ga106(0, 0x1073));
+                let gpu = first.gpu;
+                let pin = if back {
+                    moved_away(&mut node, &mut os, &mut eng, &first)
+                } else {
+                    let memory = &mut node.classes.memory;
+                    memory.pin_object(first.client, first.handle).unwrap()
+                };
+                eng.space_runs.clear();
+                let heap = node.gpus.facts(gpu).unwrap().video.unwrap();
+                let classes = &mut node.classes;
+                let source = classes.memory.find(first.client, first.handle).unwrap();
+                let (freed, scrubs) = (os.freed_pages.len(), eng.async_scrubs.len());
+                let mut pins = crate::rmapi::slab::DynVec::new();
+                let space = |_: &memory::Object, held: &[u32]| {
+                    (!held.is_empty())
+                        .then_some(SPACE)
+                        .ok_or(memory::Stay::Mapping)
+                };
+                let begun = if back {
+                    classes.begin_return(&mut os, &mut eng, gpu, heap, &mut pins, &space)
+                } else {
+                    classes.begin_move(&mut os, &mut eng, gpu, &mut pins, &space)
+                };
+                assert_eq!(begun, Ok(Some(source)), "{back} {case}");
+                assert_eq!(classes.copy_part(&mut os, &mut eng), Ok(true));
+                let again = classes.begin_move(&mut os, &mut eng, gpu, &mut pins, &space);
+                assert_eq!(again, Err(status::BUSY_RETRY), "one move at a time");
+                pins.clear();
+                assert!(pins.try_push(pin));
+                let memory = &mut classes.memory;
+                match case {
+                    "handle" => {
+                        let other = memory::Object {
+                            client: 0xc1d0_0077,
+                            handle: 7,
+                            ..source
+                        };
+                        memory.insert(other).unwrap();
+                        memory.remove(other.client, other.handle).unwrap();
+                    }
+                    "pin" => {
+                        let other = memory.pin_object(source.client, source.handle).unwrap();
+                        memory.remove(0, other).unwrap();
+                    }
+                    "export" => {
+                        assert!(memory.pin_export(gpu, source.backing));
+                        memory.unpin_export(gpu, source.backing);
+                    }
+                    "cpu map" => {
+                        let slot = memory.reserve_cpu_map_pin().unwrap();
+                        memory.commit_cpu_map_pin(slot, 9, gpu, source.backing);
+                        memory.release_cpu_map_pins(9, &mut eng);
+                    }
+                    "bar1 map" => {
+                        let (client, address) = (source.client, 0x5000);
+                        let mapping = memory::Mapping {
+                            client,
+                            memory: source.handle,
+                            address,
+                            gpu,
+                            video: !back,
+                            kernel: false,
+                            phys_only: false,
+                            kernel_io: false,
+                            userd_cookie: 0,
+                            bar1_cookie: 0,
+                            runtime_bar1: false,
+                        };
+                        memory.add_mapping(mapping).unwrap();
+                        memory.take_mapping(client, source.handle, address).unwrap();
+                    }
+                    "start" => classes.note_start(gpu, SPACE),
+                    "start somewhere" => classes.note_start(gpu, 0),
+                    "call" => classes.note_call(source.client),
+                    "other start" => {
+                        classes.note_call(source.client + 1);
+                        classes.note_start(gpu, SPACE + 1);
+                        classes.note_start(gpu + 1, SPACE);
+                    }
+                    "freed" => _ = memory.remove(source.client, source.handle).unwrap(),
+                    "unmapped" => _ = memory.remove(0, pin).unwrap(),
+                    _ => {}
+                }
+                let stays = !matches!(case, "nobody" | "other start");
+                let moved = classes.commit_move(&mut os, &mut eng, pins.as_slice(), &space);
+                assert_eq!(moved.is_err(), stays, "{back} {case}");
+                if let Ok(moved) = moved {
+                    classes.finish_mapped(&mut os, &mut eng, &moved);
+                }
+                assert!(!classes.is_moving());
+                assert_eq!(
+                    eng.space_runs,
+                    [(SPACE, false, 0), (SPACE, true, 1)],
+                    "{back} {case}"
+                );
+                let now = classes.memory.find(source.client, source.handle);
+                assert_eq!(now.is_none(), case == "freed");
+                assert!(
+                    now.is_none_or(|now| (now == source) == stays),
+                    "{back} {case}"
+                );
+                // Whichever of the two nothing holds is free, and only that one.
+                let system = stays != back;
+                assert_eq!(
+                    os.freed_pages.len() - freed,
+                    usize::from(system),
+                    "{back} {case}"
+                );
+                let video = eng.async_scrubs.len() - scrubs;
+                assert_eq!(video, usize::from(!system), "{back} {case}");
+                // Nothing holds the export pins of the move.
+                assert_eq!(classes.memory.export_pin_count(), 0, "{back} {case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_move_is_copied_in_parts_that_cover_every_page_once() {
+        // (pages in each piece of the video memory, first page of each part and piece)
+        let part = crate::rmapi::gpu::PART_PAGES;
+        for pieces in [vec![3 * part + 5], vec![part - 1, 2, part + 7], vec![part]] {
+            let (mut node, mut os, mut eng, _, _) = eviction_fixture(ga106(0, 0x1073));
+            let classes = &mut node.classes;
+            let total: usize = pieces.iter().sum();
+            let mut at = 0x1000_0000u64;
+            let extents: Vec<memory::Extent> = pieces
+                .iter()
+                .map(|&count| {
+                    let base = at;
+                    at += (count as u64 + 16) << 12;
+                    memory::Extent {
+                        base,
+                        last: base + ((count as u64) << 12) - 1,
+                    }
+                })
+                .collect();
+            let video = classes.memory.test_video_of(&extents);
+            let pages: Vec<u64> = (0..total as u64).map(|i| (1 << 40) + (i << 12)).collect();
+            let system = memory::System::gtt((total as u64) << 12).backing(0x77, 0, true);
+            for backings in [(video, system), (system, video)] {
+                eng.page_log = Some(vec![]);
+                let mut first = 0;
+                while first < total {
+                    let end = total.min(first + part);
+                    let done = classes.copy(&mut os, &mut eng, 0, backings, &pages, first..end);
+                    assert!(done == ScrubCeOutcome::Done);
+                    first = end;
+                }
+                let expected: Vec<(u64, u64)> = extents
+                    .iter()
+                    .flat_map(|e| (e.base..e.last).step_by(4096))
+                    .zip(pages.iter().copied())
+                    .collect();
+                assert_eq!(eng.page_log, Some(expected));
+            }
+        }
+    }
+
+    /// The session ends while the lock is free: both backings go once, and the mover finds no move.
+    #[test]
+    fn the_end_of_a_session_ends_its_move() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let (classes, gpu) = (&mut node.classes, source.gpu);
+        let pin = classes
+            .memory
+            .pin_object(source.client, source.handle)
+            .unwrap();
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let space = |_: &memory::Object, _: &[u32]| Ok(SPACE);
+        let begun = classes.begin_move(&mut os, &mut eng, gpu, &mut pins, &space);
+        assert_eq!(begun, Ok(Some(source)));
+        classes.end_move_on(&mut os, &mut eng, gpu + 1);
+        assert!(classes.is_moving(), "another GPU");
+        classes.end_move_on(&mut os, &mut eng, gpu);
+        assert_eq!((classes.is_moving(), os.freed_pages.len()), (false, 1));
+        assert!(classes.copy_part(&mut os, &mut eng).is_err());
+        assert!(classes
+            .commit_move(&mut os, &mut eng, &[pin], &space)
+            .is_err());
+        assert_eq!(os.freed_pages.len(), 1);
+        assert_eq!(
+            classes.memory.find(source.client, source.handle),
+            Some(source)
+        );
+        assert_eq!(eng.space_runs, [(SPACE, false, 0)], "its channels are gone");
+    }
+
+    /// The session ends and nobody can confirm that the GPU has stopped: both backings stay, and other memory can move.
+    #[test]
+    fn a_move_on_a_lost_gpu_does_not_keep_others_from_moving() {
+        let (mut node, mut os, mut eng, source, _) = eviction_fixture(ga106(0, 0x1073));
+        let (classes, gpu) = (&mut node.classes, source.gpu);
+        classes
+            .memory
+            .pin_object(source.client, source.handle)
+            .unwrap();
+        let mut pins = crate::rmapi::slab::DynVec::new();
+        let space = |_: &memory::Object, _: &[u32]| Ok(SPACE);
+        let begun = classes.begin_move(&mut os, &mut eng, gpu, &mut pins, &space);
+        assert_eq!(begun, Ok(Some(source)));
+        // Also without memory for the note.
+        crate::rmapi::slab::without_growth(|| classes.abandon_move(None));
+        assert_eq!((classes.is_moving(), os.freed_pages.len()), (false, 0));
+        assert_eq!(eng.space_runs, [(SPACE, false, 0)], "no channel to start");
+        classes.release_stopped_evictions(&mut os, &mut eng, gpu);
+        assert_eq!(
+            os.freed_pages.len(),
+            1,
+            "once the GPU is known to be stopped"
+        );
+    }
 
     #[test]
     fn mapped_eviction_stops_the_channels_until_the_entries_are_written() {
@@ -39936,8 +40304,9 @@ mod pr10_tests {
 
     #[test]
     fn semsurf_alias_dup_export_import_and_lifecycle() {
+        use super::super::server::CONTROL_FLAG_SERIALIZED as SER;
         use crate::le::idx::{put_u32 as p32, put_u64 as p64};
-        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_FREE as FR};
+        use escape::{RM_ALLOC as AL, RM_CONTROL as CT, RM_DUP_OBJECT as DP, RM_FREE as FR};
         const SS: u32 = CLASS_SEMAPHORE_SURFACE;
         struct Rig(Box<Node>, TestOs, NoEngine, UserWrites);
         impl Rig {
@@ -39946,6 +40315,7 @@ mod pr10_tests {
                 let (len, st) = match cmd {
                     AL => (48, 40),
                     CT => (32, 28),
+                    DP => (28, 24),
                     _ => (16, 12),
                 };
                 let top = &mut buf[..len];
@@ -39987,7 +40357,7 @@ mod pr10_tests {
             ..Default::default()
         };
         let mut r = Rig(node, os, NoEngine, UserWrites::default());
-        let c1 = caller(10, true, 1);
+        let (c1, c2) = (caller(10, true, 1), caller(20, true, 1));
         let cl1 = root(&mut r.0, &c1);
         let (mut d1, mut d2) = (device_block(cl1), [0u8; 4]);
         r.ok(c1, AL, &[cl1, cl1, 0x101, CLASS_DEVICE], &mut d1);
@@ -40006,36 +40376,128 @@ mod pr10_tests {
         let ins = |n: &mut Node, h| n.classes.insert_sem_surf_copy_for(cl1, h, &alias);
         assert_eq!(ins(&mut r.0, 0x104), status::INSERT_DUPLICATE_NAME);
         assert_eq!(ins(&mut r.0, 0x101), status::OBJECT_NOT_FOUND);
+        for (obj, cmd, fl, len, want) in [
+            (
+                0x104,
+                0x00da_0001,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+            (0x104, 0x00da_0001, 0, 4, status::INVALID_ARGUMENT.0),
+            (0x105, 0x00da_0001, 0, 8, status::OBJECT_NOT_FOUND.0),
+            (0x1ff, 0x00da_0001, SER, 8, status::OBJECT_NOT_FOUND.0),
+            (
+                0x105,
+                0x00da_0001,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+            (
+                0x104,
+                0x00da_0003,
+                SER,
+                8,
+                status::LIB_RM_VERSION_MISMATCH.0,
+            ),
+        ] {
+            assert_eq!(
+                r.call(c1, CT, &[cl1, obj, cmd, fl], &mut [0; 8][..len]),
+                want
+            );
+        }
         let sid = r.0.classes.find(cl1, 0x104).unwrap().instance;
-        r.0.classes
-            .add_semsurf_waiter(SemSurfWaiter {
+        let dup = [cl1, 0x102, 0x106, cl1, 0x104];
+        r.0.classes.fail_sem_surf_copy = true;
+        assert_eq!(
+            r.call(c1, DP, &dup, &mut []),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        assert!(r.0.classes.sem_surf(cl1, 0x106).is_none());
+        r.0.classes.fail_sem_surf_copy = false;
+        r.ok(c1, DP, &dup, &mut []);
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 2);
+        for (h, wait_val) in [(0x104, 10), (0x106, 20)] {
+            let wt = SemSurfWaiter {
                 semsurf_id: sid,
                 gpu: 0x0100,
                 client: cl1,
-                handle: 0x104,
+                handle: h,
                 index: 0,
-                wait_val: 10,
+                wait_val,
                 new_val: 0,
                 notify_handle: 0,
                 callback_fn: 0x1234,
-                callback_arg: 0x104,
+                callback_arg: u64::from(h),
                 os_record: 0,
                 order: 0,
                 threshold_pending: false,
-            })
-            .unwrap();
-        r.ok(c1, FR, &[cl1, 0x102, 0x104], &mut []);
-        assert!(r.0.classes.sem_surf(cl1, 0x104).is_none() && !r.0.classes.has_semsurf_waiters());
+            };
+            r.0.classes.add_semsurf_waiter(wt).unwrap();
+        }
+        r.ok(c1, FR, &[cl1, 0x102, 0x106], &mut []);
+        assert!(r.0.classes.sem_surf(cl1, 0x106).is_none() && r.0.classes.has_semsurf_waiters());
+        assert!(r
+            .0
+            .classes
+            .oldest_semsurf_waiter_order(cl1, sid, 0, 10, 0)
+            .is_some());
+        assert!(r
+            .0
+            .classes
+            .oldest_semsurf_waiter_order(cl1, sid, 0, 20, 0)
+            .is_none());
         assert!(r
             .1
             .canceled_events
             .iter()
+            .any(|&(_, cl, h)| cl == cl1 && h == 0x106));
+        assert!(!r
+            .1
+            .canceled_events
+            .iter()
             .any(|&(_, cl, h)| cl == cl1 && h == 0x104));
+        let mut exp = [0u8; 24];
+        for (o, v) in [(0, 1u32), (4, 0x101), (12, 0x104), (16, 7)] {
+            p32(&mut exp, o, v);
+        }
+        r.0.classes.fail_sem_surf_pin = true;
+        assert_eq!(
+            r.call(c1, CT, &[cl1, cl1, 0x0000_3d05, 0], &mut exp),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        r.0.classes.fail_sem_surf_pin = false;
+        r.ok(c1, CT, &[cl1, cl1, 0x0000_3d05, 0], &mut exp);
         r.ok(c1, FR, &[cl1, cl1, cl1], &mut []);
+        assert!(!r.0.classes.has_semsurf_waiters() && r.1.freed_pages.is_empty());
+        let cl2 = root(&mut r.0, &c2);
+        d1 = device_block(cl2);
+        r.ok(c2, AL, &[cl2, cl2, 0x201, CLASS_DEVICE], &mut d1);
+        r.ok(c2, AL, &[cl2, 0x201, 0x202, CLASS_SUBDEVICE], &mut d2);
+        let mut imp = 0x204u32;
+        r.0.classes.fail_sem_surf_copy = true;
+        assert_eq!(
+            r.0.import_object_from_export_owner(&c2, 0x700, cl2, 0x202, &mut imp),
+            status::INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(r.0.classes.find_semsurf(sid).unwrap().refcount, 1);
+        assert!(r.0.classes.sem_surf(cl2, imp).is_none());
+        r.0.classes.fail_sem_surf_copy = false;
+        let st =
+            r.0.import_object_from_export_owner(&c2, 0x700, cl2, 0x202, &mut imp);
+        assert_eq!(st, status::OK);
+        assert!(r.0.classes.sem_surf(cl2, imp).is_some());
+        r.ok(c2, CT, &[cl2, imp, 0x00da_0001, 0], &mut [0; 8]);
+        r.0.close_full(&mut r.1, &mut r.2, 0x700);
+        assert!(r.1.freed_pages.is_empty());
+        r.ok(c2, FR, &[cl2, cl2, cl2], &mut []);
         assert_eq!(r.1.freed_pages.len(), 1);
 
-        // Distinct sem/max backings + GPU teardown with export ref cleans up orphaned
-        // alias and non-callback waiter and releases each backing once on final export release.
+        // Distinct sem/max backings + GPU teardown with retained export cleans up orphaned
+        // alias and non-callback waiter and releases each backing once on final export close.
         r.1.freed_pages.clear();
         let cl3 = root(&mut r.0, &c1);
         let mut d3 = device_block(cl3);
@@ -40050,7 +40512,6 @@ mod pr10_tests {
         r.ok(c1, FR, &[cl3, 0x301, 0x303], &mut []);
         r.ok(c1, FR, &[cl3, 0x301, 0x304], &mut []);
         let sid2 = r.0.classes.find(cl3, 0x305).unwrap().instance;
-        r.0.classes.add_semsurf_export_ref(sid2);
         r.0.classes
             .add_semsurf_waiter(SemSurfWaiter {
                 semsurf_id: sid2,
@@ -40068,13 +40529,17 @@ mod pr10_tests {
                 threshold_pending: false,
             })
             .unwrap();
+        let mut exp2 = [0u8; 24];
+        for (o, v) in [(0, 1u32), (4, 0x301), (12, 0x305), (16, 7)] {
+            p32(&mut exp2, o, v);
+        }
+        r.ok(c1, CT, &[cl3, cl3, 0x0000_3d05, 0], &mut exp2);
         r.0.classes.remove_gpu_except(0x0100, |_| false);
         r.0.classes.reap_semsurfs(&mut r.1, &mut r.2);
         assert!(r.0.classes.sem_surf(cl3, 0x305).is_none() && !r.0.classes.has_semsurf_waiters());
         assert_eq!(r.0.classes.find_semsurf(sid2).unwrap().refcount, 1);
         assert!(r.1.freed_pages.is_empty());
-        r.0.classes
-            .release_semsurf_export_ref(sid2, &mut r.1, &mut r.2);
+        r.0.close_full(&mut r.1, &mut r.2, 0x700);
         assert!(r.0.classes.find_semsurf(sid2).is_none());
         assert_eq!(r.1.freed_pages.len(), 2);
     }

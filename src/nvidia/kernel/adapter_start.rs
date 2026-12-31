@@ -8078,6 +8078,7 @@ mod pm_verify_tests {
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
         use nv_rs_core::gpu::pcie_bif::PendingLegacyPcieRestore;
 
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         // Exercise the production `run_legacy_pcie_gen_stage` control flow on a GP104 fixture:
         // with an unrecovered ASPM baseline persisted on the GPU and a failing BAR0 read,
         // `run_legacy_pcie_gen_stage` must fail closed (`Err(-5)`) before any later stage runs.
@@ -8302,6 +8303,7 @@ mod pm_verify_tests {
         use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, NV_XVE_LINK_CONTROL_STATUS};
 
         const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1300_00a1);
         let lease = fixture.lease();
         let pending = PendingLegacyPcieRestore {
@@ -8359,6 +8361,7 @@ mod pm_verify_tests {
             PendingLegacyPcieRestore, LINK_CTRL_ASPM_MASK, NV_XVE_LINK_CONTROL_STATUS,
         };
 
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         let fixture = GpuFixture::new_with_boot(DevinitProgress::Fresh, 2, 0x1340_00a1);
         let lease = fixture.lease();
         let lcs_reg = u64::from(NV_XVE_LINK_CONTROL_STATUS);
@@ -8440,6 +8443,7 @@ mod pm_verify_tests {
         };
 
         let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         let _clear_gddr5x = ClearRetainedGddr5xGuard;
         let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
         let lease = fixture.lease();
@@ -8518,6 +8522,7 @@ mod pm_verify_tests {
 
         const STOCK: HbmCoeff = HbmCoeff(0x0001_3502);
         let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         let _clear_gddr5x = ClearRetainedGddr5xGuard;
         let fixture = GpuFixture::new_board(DevinitProgress::Fresh, 2, 0x1340_0000, 0x1b81);
         let lease = fixture.lease();
@@ -8608,6 +8613,7 @@ mod pm_verify_tests {
         use nv_rs_core::gpu::pcie_bif::{PendingLegacyPcieRestore, UpstreamPortId};
 
         let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let _legacy_pcie = gpu::legacy_pcie_restore_table();
         let _clear_gddr5x = ClearRetainedGddr5xGuard;
         struct ClearLegacyPcieGuard;
         impl Drop for ClearLegacyPcieGuard {
