@@ -97,10 +97,11 @@ carries most of the remaining cluster. Item by item:
    read and the PMU queue polling are in master (#3228); the branch's
    `wpr_blob.rs`/`pmu_fbq.rs` variants are older than master's — superseded,
    keep as reference only.
-9. Standalone follow-ups (no open PR carries them, not in master):
-   - `drm.ko.xz` preload order in the VM runner (`stock_drm_preload_line`,
-     commit `50ab7652c` on this branch): a two-line fix from the P100/V100 VM
-     testing; candidate for its own small PR against current master.
+9. Standalone follow-ups: none left.
+   - The `drm.ko.xz` preload fix (`stock_drm_preload_line`, commit
+     `50ab7652c` on this branch) is superseded by master #4976, which stages
+     a host-resolved compressed `drm.ko` (xz/zst/gz) decompressed into
+     `/kmods` — the same effect, host-side, with tests.
    - The kernel stack-limit fit for the legacy activation (`dfec129a1`): its
      `channel.rs` hunk is inside #5142's scope; revisit after #5142 merges.
 
