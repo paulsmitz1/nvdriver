@@ -4171,7 +4171,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         reserved_ranges.0.as_slice(),
                     );
                     match res {
-                        Ok(session) => Some(session),
+                        Ok(session) => {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if let Some(handoff) = session.golden_gr_handoff() {
+                                let _ = crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
+                            }
+                            Some(session)
+                        }
                         Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
                         Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
                             pmu_i2c_err = Some(err);
@@ -4399,17 +4405,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            let stop_err = if let Some(session) = pmu_i2c.take() {
-                let pack_ref = gp104_runtime_fw
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .and_then(|l| l.pack().ok());
-                session.stop(lease, pack_ref.as_ref()).err()
-            } else {
-                None
-            };
-            #[cfg(not(nv_rs_edu_guest))]
-            let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
@@ -4467,7 +4462,21 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if profile.id == ChipId::Gp100 {
                 crate::gp100_events::stop(pci);
             }
+            // Preempt and unbind active GP104 GR channels before ACR unload resets FECS/GPCCS.
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            let pmu_stop_err = if let Some(session) = pmu_i2c.take() {
+                let pack_ref = gp104_runtime_fw
+                    .as_ref()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|l| l.pack().ok());
+                session.stop(lease, pack_ref.as_ref()).err()
+            } else {
+                None
+            };
+            #[cfg(not(nv_rs_edu_guest))]
+            let stop_err = events_stop_err.or(pmu_stop_err);
+            #[cfg(nv_rs_edu_guest)]
+            let stop_err = pmu_stop_err;
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
             // retired; otherwise leave active work undisturbed as master does.
             if let Err(err) =
