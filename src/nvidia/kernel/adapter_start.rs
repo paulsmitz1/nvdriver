@@ -4467,15 +4467,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // unload resets FECS/GPCCS.
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Skip the PMU stop when RMAPI did not retire the engines: its PGRAPH quiesce would
-            // reset GR channels that are still bound to the saved golden context.
-            let pmu_stop_err = if retired.is_err() {
-                None
-            } else if let Some(session) = pmu_i2c.take() {
-                let pack_ref = gp104_runtime_fw
-                    .as_ref()
-                    .and_then(|r| r.as_ref().ok())
-                    .and_then(|l| l.pack().ok());
-                session.stop(lease, pack_ref.as_ref()).err()
+            // reset GR channels that are still bound to the saved golden context. The session's
+            // obligations are kept in retained recovery state instead.
+            let pmu_stop_err = if let Some(session) = pmu_i2c.take() {
+                if retired.is_err() {
+                    session.retain_unstopped(lease);
+                    None
+                } else {
+                    let pack_ref = gp104_runtime_fw
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|l| l.pack().ok());
+                    session.stop(lease, pack_ref.as_ref()).err()
+                }
             } else {
                 None
             };

@@ -1617,6 +1617,32 @@ impl Session {
         }
     }
 
+    /// Moves this session's unfinished PMU, WPR, SEC2 and PGRAPH obligations into the lease's
+    /// retained recovery state, so they survive after the session is dropped.
+    fn retain_recovery(&mut self, lease: &GpuLease, pgraph_restore: PgraphRestore) {
+        let inner = self.inner_mut();
+        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        let sec2 = inner.sec2_state.take();
+        rec.set_sec2_state(sec2.as_ref());
+        rec.sec2_root = inner.layout.sec2_page(1);
+        rec.set_wpr_obligation(inner.wpr_loaded);
+        if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
+            rec.set_wpr_has_gr_clients(true);
+        }
+        apply_pgraph_restore(&mut rec, pgraph_restore);
+        rec.set_pmu_unresolved(inner.pmu_started);
+        rec.set_pramin_restore(inner.pramin.pending_restore());
+        lease.retain_gp104_pmu_i2c_recovery(rec);
+    }
+
+    /// Ends the session without running `stop` when RMAPI did not retire the engines. The
+    /// obligations move to retained recovery state instead of being dropped with the session.
+    pub fn retain_unstopped(mut self, lease: &GpuLease) {
+        let pgraph_restore =
+            core::mem::replace(&mut self.inner_mut().pgraph_restore, PgraphRestore::None);
+        self.retain_recovery(lease, pgraph_restore);
+    }
+
     /// Halts the LS PMU and runs GP104 ACR Unload (`0x11413c0`) via the PMU
     /// generic bootloader (`0x11432e0`) so WPR1 is released cleanly.
     #[inline(never)]
@@ -1629,19 +1655,7 @@ impl Session {
         let mut guard = match unsafe { lease.lock_register_io() } {
             Ok(g) => g,
             Err(err) => {
-                let inner = self.inner_mut();
-                let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
-                let sec2 = inner.sec2_state.take();
-                rec.set_sec2_state(sec2.as_ref());
-                rec.sec2_root = inner.layout.sec2_page(1);
-                rec.set_wpr_obligation(inner.wpr_loaded);
-                if (inner.wpr_loaded || sec2.is_some()) && inner.gr_clients_staged {
-                    rec.set_wpr_has_gr_clients(true);
-                }
-                apply_pgraph_restore(&mut rec, pgraph_restore);
-                rec.set_pmu_unresolved(inner.pmu_started);
-                rec.set_pramin_restore(inner.pramin.pending_restore());
-                lease.retain_gp104_pmu_i2c_recovery(rec);
+                self.retain_recovery(lease, pgraph_restore);
                 return Err(err);
             }
         };
@@ -4071,6 +4085,56 @@ mod tests {
                 FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
 
                 // Clean up retained PRAMIN target before release.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                assert_eq!(fixture_module_pins(), 0);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn retain_unstopped_moves_session_obligations_to_retained_recovery() {
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x300, true);
+                let pci = fixture_pci_create();
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+
+                let session = make_session_for_test(layout, None, true, Some(0x0010_0000));
+                session.retain_unstopped(&lease);
+                let rec = lease.gp104_pmu_i2c_recovery();
+                assert!(rec.wpr_owned());
+                assert_eq!(rec.pramin_restore(), Some(0x0010_0000));
+                assert!(!rec.is_clean());
+
+                // Clean up retained recovery before release.
                 {
                     let guard = lease.lock_register_io().unwrap();
                     guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
