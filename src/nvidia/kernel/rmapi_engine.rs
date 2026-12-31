@@ -2975,6 +2975,9 @@ pub struct LiveEngine {
     pub bound_gr_instances: KernelVec<BoundGrInstance>,
     /// Freed 4 KiB arena blocks (instance blocks, method buffers) to hand out again.
     pub free_blocks: KernelVec<u64>,
+    /// Freed blocks whose Pascal/Maxwell MMU faults or Pascal interrupt batch were not yet
+    /// clear at free time; handed out again by [`Self::take_retained_block`] once they are.
+    pub retained_blocks: KernelVec<u64>,
     /// Backing VRAM physical addresses of the global GR circular buffers
     /// (`BUNDLE_CB`, `PAGEPOOL`, `ATTRIBUTE_CB`) mapped into every GR channel VA space.
     pub bundle_cb_phys: u64,
@@ -3357,6 +3360,7 @@ impl LiveEngine {
             tsg_gr_mappings: KernelVec::new(),
             bound_gr_instances: KernelVec::new(),
             free_blocks: KernelVec::new(),
+            retained_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
             pagepool_phys: 0,
             attrib_cb_phys: 0,
@@ -3549,6 +3553,7 @@ impl LiveEngine {
             self.tracked_tsgs.clear_and_free();
             self.tracked_channels.clear_and_free();
             self.free_blocks.clear_and_free();
+            self.retained_blocks.clear_and_free();
         }
         if clear_method_bufs {
             self.method_bufs.clear_and_free();
@@ -4581,7 +4586,10 @@ impl LiveEngine {
 
     /// A 4 KiB arena block: a freed one first, else a new one from the arena.
     fn alloc_block(&mut self) -> Option<u64> {
-        self.free_blocks.pop().or_else(|| self.alloc_vram(0x1000, 0x1000))
+        self.free_blocks
+            .pop()
+            .or_else(|| self.take_retained_block())
+            .or_else(|| self.alloc_vram(0x1000, 0x1000))
     }
 
     /// Puts a freed 4 KiB arena block on the reuse list.
@@ -4594,6 +4602,50 @@ impl LiveEngine {
             // ponytail: on a heap failure the block leaks, as before.
             let _ = self.free_blocks.push(addr);
         }
+    }
+
+    /// Keeps a freed block that is not yet clear of its Pascal MMU faults off the reuse list,
+    /// until [`Self::take_retained_block`] finds it clear.
+    fn retain_block(&mut self, addr: u64) {
+        // ponytail: on a heap failure the block leaks, as before.
+        let _ = self.retained_blocks.push(addr);
+    }
+
+    /// Hands out the first retained block that is now clear: see [`Self::retained_block_clear`].
+    fn take_retained_block(&mut self) -> Option<u64> {
+        let addr = self
+            .retained_blocks
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|&addr| self.retained_block_clear(addr))?;
+        self.retained_blocks.retain(|&block| block != addr);
+        Some(addr)
+    }
+
+    /// Whether a retained block may be reused: its Pascal/Maxwell MMU faults are dropped, no
+    /// Pascal interrupt batch is still in flight for it, and its Volta latch is retired. A
+    /// batch still in flight is not waited for here: the block stays retained for the next alloc.
+    fn retained_block_clear(&self, addr: u64) -> bool {
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
+            && !self.drop_pascal_mmu_faults_of(addr)
+        {
+            return false;
+        }
+        if self.arch_mode.is_pascal()
+            && let Some(irq) = self.live_irq_ctx()
+            && irq.batch_in_flight.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        // SAFETY: `nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst` takes the GPU id and the
+        // instance address by value and only removes queued faults that name that address.
+        unsafe {
+            nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(self.gpu_id, addr);
+        }
+        !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+            || self.retire_gv100_mmu_fault_for_inst(addr)
     }
 
     fn pci_read32_checked(&self, offset: u64) -> Result<u32, NvStatus> {
@@ -9437,6 +9489,7 @@ impl LiveEngine {
         self.vram_floor = vram_floor;
         self.retired_pages.load(gpu_id, retired_pages);
         self.free_blocks.clear_and_free();
+        self.retained_blocks.clear_and_free();
         if !self.disarm_pgraph_irq() {
             self.pt_quiescence_unconfirmed = true;
             self.active = false;
@@ -14040,6 +14093,7 @@ impl LiveEngine {
         // Only the client heap has the list of these chips (stock divergence SD-125).
         self.retired_pages.load(gpu_id, &[]);
         self.free_blocks.clear_and_free();
+        self.retained_blocks.clear_and_free();
         // First, as stock does: a TLB invalidate may already flush system memory.
         if let Err(error) = self.program_maxwell_flush_page() {
             self.roll_back_legacy_start();
@@ -15448,6 +15502,9 @@ impl LiveEngine {
             };
             if retired && pascal_mmu_faults_cleared && batch_queued {
                 self.release_block(instance.address);
+            } else {
+                // Not clear yet: kept out of reuse until `take_retained_block` finds it clear.
+                self.retain_block(instance.address);
             }
         }
     }
@@ -28058,6 +28115,48 @@ mod tests {
             eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {}),
             status::OK
         );
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose `0x259c` does not read is refused with `BUSY_RETRY`: no old
+    /// fault can be queued or dropped, so nothing is acknowledged and the start must not proceed.
+    #[test]
+    fn pascal_channel_start_is_refused_when_mmu_fault_units_do_not_read() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, u32::MAX);
+        });
+        assert_eq!(
+            eng.end_mmu_faults_waiting(0x1063, 0x1234_5000, &mut || {}),
+            status::BUSY_RETRY
+        );
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        eng.clear_and_free();
+    }
+
+    /// A Pascal instance block whose old MMU fault cannot be dropped at free time is kept out of
+    /// reuse, and is handed out once a later alloc finds its unit clear.
+    #[test]
+    fn pascal_instance_block_is_retained_until_its_mmu_fault_clears() {
+        const GPU: u32 = 0x5a06;
+        const OLD: u64 = 0x1234_5000;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, u32::MAX);
+        });
+        eng.instance_free(GPU, 0, Instance { address: OLD, aperture: Aperture::Video });
+        assert!(!eng.free_blocks.as_slice().contains(&OLD));
+        assert_eq!(eng.retained_blocks.as_slice(), &[OLD]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x259c, 0);
+        });
+        assert_eq!(eng.alloc_block(), Some(OLD));
+        assert!(eng.retained_blocks.is_empty());
         eng.clear_and_free();
     }
 
