@@ -13779,13 +13779,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 legacy_floor,
                 legacy_video_last,
             );
-        let mut legacy_uuid = [0u8; 16];
-        let mut legacy_pci_dev_id = 0u32;
-        let mut pascal_thermal_limits: Option<(i32, i32)> = None;
         let mut vbios = LegacyVbiosTables::default();
-        let mut legacy_arch = u32::from(profile.arch) << 4;
-        let mut legacy_impl = u32::from(profile.impl_id);
-        let mut legacy_ecc = false;
         let try_rd = |off: u64| -> Option<u32> {
             let mut v = 0u32;
             if nv_rs_pci_read32(pci, off, &mut v) != 0 {
@@ -26401,7 +26395,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     // (stock divergence SD-5159).
                     // SAFETY: The caller holds `nv_rs_rmapi_lock` (see `# Safety`), which serializes
                     // all `LIVE_ENGINES` access, so this shared borrow is the only live one.
-                    let is_gv100 = unsafe { &*ptr::addr_of!(LIVE_ENGINES) }
+                    let is_gv100 = (&*ptr::addr_of!(LIVE_ENGINES))
                         .by_gpu(obj.gpu)
                         .is_some_and(|e| {
                             e.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100
