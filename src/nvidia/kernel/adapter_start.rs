@@ -3970,6 +3970,18 @@ where
     }
 }
 
+/// Invalidates live telemetry in its own frame so the call's stack arguments stay out of
+/// [`boot_maxwell_pascal_pre_gsp_inner`].
+///
+/// # Safety
+/// `pci` is a live PCI handle and the caller does not hold the node lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn invalidate_live_telemetry(pci: *mut core::ffi::c_void) {
+    // SAFETY: the caller's contract.
+    unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true) };
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -4868,7 +4880,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            invalidate_live_telemetry(pci);
             #[cfg(not(nv_rs_edu_guest))]
             crate::rmapi_node::reset_live_energy_mj(nv_rs_pci_gpu_id(pci));
             if pascal_ecc_mask != 0 {
