@@ -5577,7 +5577,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 #[cfg(not(nv_rs_edu_guest))]
                 let gp104_mclk_start = if profile.id == ChipId::Gp104 {
-                    gp104_mclk_check_start(pci, lease)
+                    on_heap_if(|| gp104_mclk_check_start(pci, lease))
                 } else {
                     None
                 };
@@ -5735,7 +5735,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some(start) = gp104_mclk_start.as_ref() {
-                    gp104_mclk_check_end(pci, lease, start);
+                    gp104_mclk_check_end(pci, lease, start.as_ref());
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if let Some((snap, slot_idx)) = gm107_gddr5_saved {
@@ -5933,6 +5933,20 @@ impl SignedState {
 /// The signed state lives on the heap, so the start function's stack frame keeps its size.
 #[cfg(not(nv_rs_edu_guest))]
 type SignedSlot = crate::ga10x_gsp::Heap<SignedState>;
+
+/// `make()` in kernel heap memory, for a value that lives across the runtime loop of
+/// [`boot_maxwell_pascal_pre_gsp_inner`] and would take that frame over 1 KiB (integration/all:
+/// #5489's MCLK snapshot and #5499's P4 clock together did). The memory is taken first, so a failed
+/// allocation starts nothing; `None` when it fails or `make` gives nothing.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn on_heap_if<T>(make: impl FnOnce() -> Option<T>) -> Option<crate::ga10x_gsp::Heap<T>> {
+    // SAFETY: `MaybeUninit` takes the all-zero pattern; the slot holds a `T` only once written.
+    let mut slot = unsafe { crate::ga10x_gsp::Heap::<core::mem::MaybeUninit<T>>::zeroed() }?;
+    slot.get().write(make()?);
+    // SAFETY: the pointer came from `into_raw` and the slot now holds an initialized `T`.
+    unsafe { crate::ga10x_gsp::Heap::from_raw(slot.into_raw().cast::<T>()) }
+}
 
 /// GP104 `OBJMC` `StateLoad` after the PMU I2C start (#5271), out of line so its frame stays
 /// off `boot_maxwell_pascal_pre_gsp_inner`'s (integration/all: that frame was over 1024 bytes).
