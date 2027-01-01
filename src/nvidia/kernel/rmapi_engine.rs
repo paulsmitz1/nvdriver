@@ -9660,8 +9660,12 @@ impl LiveEngine {
     /// 256 MiB / 8 GiB).
     #[inline(never)]
     fn init_dynamic_bar1(&mut self, aperture: u64) -> Result<(), i32> {
+        // A saved GP10x limit still awaits restore. Refuse before touching any state so the
+        // record (and the expanded limit it guards) is not dropped.
+        if self.gp104_dyn_bar1_prev_limit.is_some() {
+            return Err(-5);
+        }
         self.dyn_bar1.clear_and_free();
-        self.gp104_dyn_bar1_prev_limit = None;
         if self.pci.is_null() {
             return Err(-5);
         }
@@ -14036,7 +14040,7 @@ impl LiveEngine {
         self.raw_method_bufs.clear_and_free();
         nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
-        let (cursor, floor, _video_last) = window;
+        let (cursor, floor, video_last) = window;
         self.vram_floor = floor;
         self.vram_cursor = cursor;
         self.vram_cursor_init = cursor;
@@ -14083,7 +14087,7 @@ impl LiveEngine {
                 let mut aperture = 0u64;
                 // SAFETY: `pci` is the live owned PCI token passed to `activate_legacy`.
                 if unsafe { nv_rs_pci_bar1_bytes(pci, &mut aperture) } == 0
-                    && Gp104Bar1Plan::should_enable(aperture, _video_last)
+                    && Gp104Bar1Plan::should_enable(aperture, video_last)
                 {
                     if let Err(error) = self.init_dynamic_bar1(aperture) {
                         // Clean fallback: `init_dynamic_bar1` clears `dyn_bar1` on entry and never
@@ -38157,6 +38161,36 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(bar1_inst + 0x208)), 0x1_0000_0000);
 
         // A healthy retry restores the limit and clears the record.
+        assert_eq!(eng.restore_dynamic_bar1(), Ok(()));
+        assert_eq!(eng.gp104_dyn_bar1_prev_limit, None);
+        assert_eq!(mock.with(|m| m.read64(bar1_inst + 0x208)), 0x23_ffff);
+
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn gp104_init_refuses_while_saved_limit_pending() {
+        let mock = MockPraminGuard::install();
+        let bar1_inst = 0x10_0000u64;
+        mock.with(|m| {
+            m.bar1_block = 0x8000_0000 | ((bar1_inst >> 12) as u32);
+            m.write64(bar1_inst + 0x208, 0x1_0000_0000);
+        });
+
+        let mut eng = LiveEngine::new();
+        eng.gpu_id = 104;
+        eng.active = true;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+        eng.gp104_dyn_bar1_prev_limit = Some((bar1_inst, 0x23_ffff));
+
+        // Re-activation must neither drop the pending record nor touch hardware.
+        mock.with(|m| m.reg_writes.clear());
+        assert_eq!(eng.init_dynamic_bar1(0x1000_0000), Err(-5));
+        assert_eq!(eng.gp104_dyn_bar1_prev_limit, Some((bar1_inst, 0x23_ffff)));
+        assert!(mock.with(|m| m.reg_writes.is_empty()));
+        assert!(eng.dyn_bar1_restore_pending());
+
         assert_eq!(eng.restore_dynamic_bar1(), Ok(()));
         assert_eq!(eng.gp104_dyn_bar1_prev_limit, None);
         assert_eq!(mock.with(|m| m.read64(bar1_inst + 0x208)), 0x23_ffff);
