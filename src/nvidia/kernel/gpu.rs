@@ -452,6 +452,12 @@ pub struct KernelGpu {
     // Last valid Devinit POST bit observed by this binding, captured before any
     // recovery state is created so retirement can require reset evidence.
     gp104_devinit_posted: Cell<Option<bool>>,
+    // First Devinit word observed before any POST was recorded, so reserve-time MC
+    // reconciliation still sees a pre-POST cold reset after `gp104_devinit_posted` is set.
+    gp104_pre_post_devinit: Cell<Option<u32>>,
+    // `NEXT_GP104_MC_PAIR_GEN - 1` snapshot taken when `gp104_pre_post_devinit` was latched,
+    // so a cached pre-POST cold word only retires retained pairs that predated it.
+    gp104_pre_post_devinit_gen: Cell<u64>,
     gp104_pmu_i2c_recovery: Cell<Gp104PmuI2cRecovery>,
     boot: BootRegisters,
     device: u16,
@@ -465,6 +471,35 @@ pub struct KernelGpu {
     // Retained stock GP100 HBMPLL coefficient (0 = no pending restore) so a failed
     // shutdown restore or unverified tune cannot drop the factory baseline across opens.
     gp100_hbm_baseline: AtomicU32,
+    // Retained GP104 `(saved_pmc, loaded_pmc)` pair packed as `(loaded << 32) | saved`
+    // (0 = none; no-op `saved == loaded` pairs are not retained) so a failed restore
+    // preserves the original pre-open baseline across subsequent opens.
+    gp104_mc_baseline: AtomicU64,
+    // Set when `gp104_mc_baseline` was recorded before `DEVINIT_COMPLETED` was observed
+    // set, preventing a later clear Devinit word alone from retiring the retained pair.
+    gp104_mc_reset_evidence_required: AtomicBool,
+    // True when this lease holds a counted reservation on `RETAINED_GP104_MC_BASELINES`.
+    gp104_mc_slot_reserved: AtomicBool,
+    // True when probe imported `gp104_mc_baseline` while the Devinit reset word was
+    // unreadable, so the next readable word must reconcile both local and retained state.
+    gp104_mc_probe_reconcile_inconclusive: AtomicBool,
+    // Generation of `RETAINED_GP104_MC_BASELINES` whose pair this lease imported
+    // (0 = none; clearing must not wipe a pair published concurrently by another binding).
+    gp104_mc_claimed_gen: AtomicU64,
+    // Generation recorded when this pair was mutated (from `NEXT_GP104_MC_PAIR_GEN`);
+    // carried through handoff so cold-reset reconciliation retires pre-reset pairs even if
+    // published after the reset word was observed.
+    gp104_mc_mut_gen: AtomicU64,
+    // True only when this binding locally mutated `NV_PMC_ENABLE` (owns an un-restored
+    // change); imported-only probe/reconcile baselines leave this false so `close_resources`
+    // does not republish or fail close after another binding restores and clears them.
+    gp104_mc_local_dirty: AtomicBool,
+    // Locally recorded GP104 `(saved_pmc, loaded_pmc)` pair, mutation generation, and
+    // reset-evidence flag kept separate from imported `gp104_mc_baseline` so close handoff
+    // merges only locally owned toggles without republishing or re-stamping imports.
+    gp104_mc_local_pair: AtomicU64,
+    gp104_mc_local_mut_gen: AtomicU64,
+    gp104_mc_local_reset_ev: AtomicBool,
     // Unrecovered legacy PCIe control baselines from a failed legacy BIF link-speed
     // cleanup (synchronized by `LegacyPcieRetentionGuard`), plus latched recovery identity
     // (PCIe DSN + 128-bit BAR0 silicon fuse UUID), monotonic binding generation, one-way
@@ -966,6 +1001,65 @@ impl GpuLease {
             if let Some(id) = (*self.raw.as_ptr()).pci_identity {
                 let dsn = (*self.raw.as_ptr()).pci_dsn.load(Ordering::Acquire);
                 clear_retained_gp100_baseline(id, dsn, (*self.raw.as_ptr()).boot.boot0);
+            }
+        }
+    }
+    /// Returns any retained GP104 `(saved_pmc, loaded_pmc)` pair awaiting verified restore.
+    pub(crate) fn gp104_mc_baseline(&self) -> Option<(u32, u32)> {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads an atomic field.
+        let raw = unsafe { (*self.raw.as_ptr()).gp104_mc_baseline.load(Ordering::Acquire) };
+        (raw != 0).then_some((raw as u32, (raw >> 32) as u32))
+    }
+    /// Records the GP104 `(saved_pmc, loaded_pmc)` pair, preserving any earlier retained
+    /// `saved_pmc` baseline and previously toggled bits (or clearing when nothing is toggled).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn record_gp104_mc_baseline(&self, saved_pmc: u32, loaded_pmc: u32) {
+        self.record_gp104_mc_baseline_with_evidence(saved_pmc, loaded_pmc, false);
+    }
+    /// Records the GP104 `(saved_pmc, loaded_pmc)` pair together with whether the mutation
+    /// occurred without observing `DEVINIT_COMPLETED` set.
+    fn record_gp104_mc_baseline_with_evidence(
+        &self,
+        saved_pmc: u32,
+        loaded_pmc: u32,
+        requires_reset_evidence: bool,
+    ) {
+        // SAFETY: live pinned lease; `gp104_mc_baseline`, `gp104_mc_local_dirty`,
+        // `gp104_mc_mut_gen`, `gp104_mc_reset_evidence_required`, `gp104_mc_local_pair`,
+        // `gp104_mc_local_mut_gen`, and `gp104_mc_local_reset_ev` are atomic.
+        let gpu = unsafe { &*self.raw.as_ptr() };
+        record_gp104_mc_baseline_fields(
+            &gpu.gp104_mc_baseline,
+            &gpu.gp104_mc_reset_evidence_required,
+            &gpu.gp104_mc_mut_gen,
+            &gpu.gp104_mc_local_dirty,
+            &gpu.gp104_mc_local_pair,
+            &gpu.gp104_mc_local_mut_gen,
+            &gpu.gp104_mc_local_reset_ev,
+            saved_pmc,
+            loaded_pmc,
+            requires_reset_evidence,
+        );
+    }
+    /// Clears the retained GP104 `NV_PMC_ENABLE` baseline once restore succeeds.
+    pub(crate) fn clear_gp104_mc_baseline(&self) {
+        // SAFETY: live pinned lease; `gp104_mc_baseline`, its flag, and `boot.boot0` are safe to read.
+        unsafe {
+            let gpu = &*self.raw.as_ptr();
+            let claimed_gen = gpu.gp104_mc_claimed_gen.swap(0, Ordering::AcqRel);
+            gpu.gp104_mc_mut_gen.store(0, Ordering::Release);
+            gpu.gp104_mc_baseline.store(0, Ordering::Release);
+            gpu.gp104_mc_local_dirty.store(false, Ordering::Release);
+            gpu.gp104_mc_local_pair.store(0, Ordering::Release);
+            gpu.gp104_mc_local_mut_gen.store(0, Ordering::Release);
+            gpu.gp104_mc_local_reset_ev.store(false, Ordering::Release);
+            gpu.gp104_mc_reset_evidence_required
+                .store(false, Ordering::Release);
+            gpu.gp104_mc_probe_reconcile_inconclusive
+                .store(false, Ordering::Release);
+            let released_ref = gpu.gp104_mc_slot_reserved.swap(false, Ordering::AcqRel);
+            if let Some(uuid) = gpu.gp104_silicon_uuid.get() {
+                clear_retained_gp104_mc_baseline(uuid, gpu.boot.boot0, claimed_gen, released_ref);
             }
         }
     }
@@ -1599,6 +1693,27 @@ impl LockedGpuRegisters {
         if prev_progress == DevinitProgress::DmaRetained {
             self.devinit_progress().set(DevinitProgress::Idle);
         }
+        // Capture any unobserved pre-POST Devinit word before `run` executes so
+        // clean completion cannot leave `gp104_pre_post_devinit` empty while
+        // setting `gp104_devinit_posted = Some(true)`. Only latch
+        // `gp104_devinit_posted = Some(false)` on a verified cold reset so a
+        // failed/retained re-POST with `DEVINIT_COMPLETED` already set stays
+        // conservative in `retain_devinit_dma`.
+        if track_recovery {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            // SAFETY: `gpu` and `(*gpu).pci` are live for this active `LockedGpuRegisters`.
+            unsafe {
+                if (*gpu).gp104_devinit_posted.get().is_none()
+                    && let Some((devinit_word, obs_gen)) =
+                        read_verified_devinit_observation((*gpu).pci.as_ptr())
+                {
+                    latch_gp104_pre_post_devinit(&*gpu, devinit_word, obs_gen);
+                    if is_verified_cold_reset_word(devinit_word) {
+                        (*gpu).gp104_devinit_posted.set(Some(false));
+                    }
+                }
+            }
+        }
         let result = run(self, &mut dma);
         let attempt_retained = self.devinit_progress().get() == DevinitProgress::DmaRetained;
         if prev_progress == DevinitProgress::DmaRetained {
@@ -1627,6 +1742,100 @@ impl LockedGpuRegisters {
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this locked register guard.
         unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_reset_checked.get() }
     }
+    /// Caches the GP104 silicon fuse UUID, reconciles any retained baseline (applying
+    /// the reset-evidence rule), and pre-reserves a module-pinned retention slot while
+    /// register I/O is locked, before any `NV_PMC_ENABLE` mutation.
+    pub(crate) fn reserve_gp104_mc_baseline_slot(&self) -> bool {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        unsafe {
+            let gpu = self.registers.gpu.raw.as_ptr();
+            let Some(uuid) = read_or_cached_gp104_silicon_uuid(gpu) else {
+                return false;
+            };
+            let boot0 = (*gpu).boot.boot0;
+            // Capture current Devinit POST state if unobserved so a subsequent MC mutation
+            // records the same reset-evidence requirement as PMU recovery state.
+            let mut devinit_word = None;
+            if (*gpu).gp104_devinit_posted.get().is_none() {
+                devinit_word = read_verified_devinit_observation((*gpu).pci.as_ptr());
+                if let Some((word, obs_gen)) = devinit_word {
+                    observe_gp104_devinit_word(&*gpu, word, obs_gen);
+                }
+            }
+            let probe_inconclusive = (*gpu)
+                .gp104_mc_probe_reconcile_inconclusive
+                .load(Ordering::Acquire);
+            let has_retained = has_any_retained_gp104_mc_baseline();
+            if should_reconcile_gp104_mc_on_reserve(
+                probe_inconclusive,
+                has_retained,
+                (*gpu).gp104_mc_baseline.load(Ordering::Acquire),
+                (*gpu).gp104_mc_local_dirty.load(Ordering::Acquire),
+            ) {
+                if (probe_inconclusive || has_retained)
+                    && (*gpu).gp104_pre_post_devinit.get().is_none()
+                    && devinit_word.is_none()
+                {
+                    devinit_word = read_verified_devinit_observation((*gpu).pci.as_ptr());
+                }
+                let reconcile_word =
+                    gp104_mc_reconcile_devinit_word(pre_post_observation(&*gpu), devinit_word);
+                reconcile_gp104_mc_baseline_fields_with_hooks(
+                    &(*gpu).gp104_mc_baseline,
+                    &(*gpu).gp104_mc_reset_evidence_required,
+                    &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                    &(*gpu).gp104_mc_claimed_gen,
+                    &(*gpu).gp104_mc_mut_gen,
+                    &(*gpu).gp104_mc_local_dirty,
+                    uuid,
+                    boot0,
+                    reconcile_word,
+                    real_gv100_module_put,
+                );
+            }
+            if (*gpu).gp104_mc_slot_reserved.load(Ordering::Acquire) {
+                return true;
+            }
+            let reserved = reserve_gp104_mc_slot_with_hooks(
+                uuid,
+                boot0,
+                real_gv100_module_get,
+                real_gv100_module_put,
+            );
+            if reserved {
+                (*gpu).gp104_mc_slot_reserved.store(true, Ordering::Release);
+            }
+            reserved
+        }
+    }
+    /// Records a GP104 `(saved_pmc, loaded_pmc)` baseline under the register lock, tagging
+    /// it as requiring reset evidence whenever POST has not been observed complete.
+    pub(crate) fn record_gp104_mc_baseline(&self, saved_pmc: u32, loaded_pmc: u32) {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        let requires_reset_evidence =
+            unsafe { (*self.registers.gpu.raw.as_ptr()).gp104_devinit_posted.get() != Some(true) };
+        self.registers.gpu.record_gp104_mc_baseline_with_evidence(
+            saved_pmc,
+            loaded_pmc,
+            requires_reset_evidence,
+        );
+    }
+    /// Releases a pre-reserved GP104 MC retention slot when no `NV_PMC_ENABLE` bits changed.
+    pub(crate) fn release_unused_gp104_mc_baseline_slot(&self) {
+        // SAFETY: `self` holds `lock_register_io()` on a live pinned `KernelGpu`.
+        unsafe {
+            let gpu = &*self.registers.gpu.raw.as_ptr();
+            if gpu.gp104_mc_slot_reserved.swap(false, Ordering::AcqRel) {
+                if let Some(uuid) = gpu.gp104_silicon_uuid.get() {
+                    release_unused_gp104_mc_slot_with_hooks(
+                        uuid,
+                        gpu.boot.boot0,
+                        real_gv100_module_put,
+                    );
+                }
+            }
+        }
+    }
     pub(crate) fn gp104_pmu_i2c_recovery(&self) -> Gp104PmuI2cRecovery {
         let _guard = Gp104RetentionGuard::lock();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
@@ -1647,11 +1856,10 @@ impl LockedGpuRegisters {
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
         unsafe {
             if (*gpu).gp104_devinit_posted.get().is_none()
-                && let Some(devinit_word) = read_verified_devinit_word((*gpu).pci.as_ptr())
+                && let Some((devinit_word, obs_gen)) =
+                    read_verified_devinit_observation((*gpu).pci.as_ptr())
             {
-                (*gpu).gp104_devinit_posted.set(Some(
-                    devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
-                ));
+                observe_gp104_devinit_word(&*gpu, devinit_word, obs_gen);
             }
         }
         let _guard = Gp104RetentionGuard::lock();
@@ -1716,20 +1924,25 @@ impl LockedGpuRegisters {
         };
         has_other_reserved_gp104_recovery(uuid, boot0, owner_gen)
     }
-    fn read_and_record_gp104_devinit_if_unchecked(&self) -> Result<Option<u32>, i32> {
+    fn read_and_record_gp104_devinit_if_unchecked(&self) -> Result<Option<(u32, u64)>, i32> {
         let gpu = self.registers.gpu.raw.as_ptr();
         // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
         if unsafe { (*gpu).gp104_reset_checked.get() } {
             return Ok(None);
         }
         // SAFETY: `(*gpu).pci` is a valid live PCI token owned by this active `LockedGpuRegisters`.
-        let Some(devinit_word) = (unsafe { read_verified_devinit_word((*gpu).pci.as_ptr()) }) else {
+        let Some((devinit_word, obs_gen)) =
+            (unsafe { read_verified_devinit_observation((*gpu).pci.as_ptr()) })
+        else {
             return Err(-5);
         };
-        self.record_gp104_devinit_posted(
-            devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
+        observe_gp104_devinit_word(
+            // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this active `LockedGpuRegisters`.
+            unsafe { &*gpu },
+            devinit_word,
+            obs_gen,
         );
-        Ok(Some(devinit_word))
+        Ok(Some((devinit_word, obs_gen)))
     }
 
     /// Verifies cold-reset status (before any legacy programming runs) and claims any
@@ -1768,9 +1981,34 @@ impl LockedGpuRegisters {
             // create recovery state. Otherwise a later open with pending obligations
             // reads the same uncompleted POST word and mistakes it for a fresh cold
             // reset that superseded them.
-            if self.read_and_record_gp104_devinit_if_unchecked()?.is_some() {
+            if let Some(devinit_word) = self.read_and_record_gp104_devinit_if_unchecked()? {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
-                unsafe { (*gpu).gp104_reset_checked.set(true) };
+                unsafe {
+                    (*gpu).gp104_reset_checked.set(true);
+                    if ((*gpu)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .load(Ordering::Acquire)
+                        || (is_verified_cold_reset_word(devinit_word.0)
+                            && has_any_retained_gp104_mc_baseline()))
+                        && let Some(uuid) = read_or_cached_gp104_silicon_uuid(gpu)
+                    {
+                        reconcile_gp104_mc_baseline_fields_with_hooks(
+                            &(*gpu).gp104_mc_baseline,
+                            &(*gpu).gp104_mc_reset_evidence_required,
+                            &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                            &(*gpu).gp104_mc_claimed_gen,
+                            &(*gpu).gp104_mc_mut_gen,
+                            &(*gpu).gp104_mc_local_dirty,
+                            uuid,
+                            boot0,
+                            gp104_mc_reconcile_devinit_word(
+                                pre_post_observation(&*gpu),
+                                Some(devinit_word),
+                            ),
+                            real_gv100_module_put,
+                        );
+                    }
+                }
             }
             return Ok(());
         }
@@ -1785,7 +2023,7 @@ impl LockedGpuRegisters {
             }
             observed_uuid = Some(uuid);
         }
-        if let Some(devinit_word) = self.read_and_record_gp104_devinit_if_unchecked()? {
+        if let Some((devinit_word, obs_gen)) = self.read_and_record_gp104_devinit_if_unchecked()? {
             if is_verified_cold_reset_word(devinit_word) {
                 // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
                 let Some(uuid) = (unsafe { read_or_cached_gp104_silicon_uuid(gpu) }) else {
@@ -1794,6 +2032,30 @@ impl LockedGpuRegisters {
                 let view = gp104_verified_reset_view(Some(uuid), boot0, owner_gen);
                 if view.other_reserved {
                     return Err(-16);
+                }
+                // Reconcile any probe-imported MC baseline whose Devinit read failed at probe
+                // (or record the verified cold reset on any occupied MC slot) before retiring
+                // PMU recovery or mutating state on this verified cold reset.
+                // SAFETY: `gpu` is a valid live `KernelGpu` pointer owned by this lease/register guard.
+                unsafe {
+                    if (*gpu)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .load(Ordering::Acquire)
+                        || has_any_retained_gp104_mc_baseline()
+                    {
+                        reconcile_gp104_mc_baseline_fields_with_hooks(
+                            &(*gpu).gp104_mc_baseline,
+                            &(*gpu).gp104_mc_reset_evidence_required,
+                            &(*gpu).gp104_mc_probe_reconcile_inconclusive,
+                            &(*gpu).gp104_mc_claimed_gen,
+                            &(*gpu).gp104_mc_mut_gen,
+                            &(*gpu).gp104_mc_local_dirty,
+                            uuid,
+                            boot0,
+                            Some((devinit_word, obs_gen)),
+                            real_gv100_module_put,
+                        );
+                    }
                 }
                 let local_unproven = {
                     // SAFETY: `gpu` is a valid live `KernelGpu` pointer; access follows the lease/retention lock discipline.
@@ -2281,6 +2543,8 @@ impl KernelGpu {
                 gp104_slot_owned: Cell::new(false),
                 gp104_reset_checked: Cell::new(false),
                 gp104_devinit_posted: Cell::new(None),
+                gp104_pre_post_devinit: Cell::new(None),
+                gp104_pre_post_devinit_gen: Cell::new(0),
                 gp104_pmu_i2c_recovery: Cell::new(Gp104PmuI2cRecovery::default()),
                 boot: BootRegisters {
                     boot0: info.boot0,
@@ -2294,6 +2558,16 @@ impl KernelGpu {
                 pci_dsn: AtomicU64::new(0),
                 software: UnsafeCell::new(None),
                 gp100_hbm_baseline: AtomicU32::new(0),
+                gp104_mc_baseline: AtomicU64::new(0),
+                gp104_mc_reset_evidence_required: AtomicBool::new(false),
+                gp104_mc_slot_reserved: AtomicBool::new(false),
+                gp104_mc_probe_reconcile_inconclusive: AtomicBool::new(false),
+                gp104_mc_claimed_gen: AtomicU64::new(0),
+                gp104_mc_mut_gen: AtomicU64::new(0),
+                gp104_mc_local_dirty: AtomicBool::new(false),
+                gp104_mc_local_pair: AtomicU64::new(0),
+                gp104_mc_local_mut_gen: AtomicU64::new(0),
+                gp104_mc_local_reset_ev: AtomicBool::new(false),
                 legacy_pcie_pending: UnsafeCell::new(empty_pending_legacy_pcie()),
                 legacy_pcie_owner_gen: NEXT_LEGACY_PCIE_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 legacy_pcie_dsn: AtomicU64::new(0),
@@ -2325,6 +2599,21 @@ impl KernelGpu {
         result
     }
     fn close_resources(&mut self) -> Result<(), i32> {
+        handoff_gp104_mc_baseline_on_close_with_hooks(
+            &self.gp104_mc_baseline,
+            &self.gp104_mc_local_dirty,
+            &self.gp104_mc_reset_evidence_required,
+            &self.gp104_mc_probe_reconcile_inconclusive,
+            &self.gp104_mc_claimed_gen,
+            &self.gp104_mc_mut_gen,
+            &self.gp104_mc_local_pair,
+            &self.gp104_mc_local_mut_gen,
+            &self.gp104_mc_local_reset_ev,
+            &self.gp104_mc_slot_reserved,
+            self.gp104_silicon_uuid.get(),
+            self.boot.boot0,
+            real_gv100_module_put,
+        )?;
         let pending_hbm = self.gp100_hbm_baseline.load(Ordering::Acquire);
         if pending_hbm != 0 {
             let dsn = self.pci_dsn.load(Ordering::Acquire);
@@ -2493,6 +2782,14 @@ impl KernelGpu {
                 self.gp104_devinit_posted,
             );
             ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_pre_post_devinit),
+                self.gp104_pre_post_devinit,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_pre_post_devinit_gen),
+                self.gp104_pre_post_devinit_gen,
+            );
+            ptr::write(
                 ptr::addr_of_mut!((*storage).gp104_pmu_i2c_recovery),
                 self.gp104_pmu_i2c_recovery,
             );
@@ -2515,6 +2812,46 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp100_hbm_baseline),
                 self.gp100_hbm_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_baseline),
+                self.gp104_mc_baseline,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_reset_evidence_required),
+                self.gp104_mc_reset_evidence_required,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_slot_reserved),
+                self.gp104_mc_slot_reserved,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_probe_reconcile_inconclusive),
+                self.gp104_mc_probe_reconcile_inconclusive,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_claimed_gen),
+                self.gp104_mc_claimed_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_mut_gen),
+                self.gp104_mc_mut_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_dirty),
+                self.gp104_mc_local_dirty,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_pair),
+                self.gp104_mc_local_pair,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_mut_gen),
+                self.gp104_mc_local_mut_gen,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp104_mc_local_reset_ev),
+                self.gp104_mc_local_reset_ev,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).legacy_pcie_pending),
@@ -2615,6 +2952,41 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if let Ok(retained) = load_retained_gp100_baseline_verified(id, dsn, boot0) {
             (*storage).gp100_hbm_baseline.store(retained, Ordering::Release);
         }
+        if has_any_retained_gp104_mc_baseline()
+            && boot0 != u32::MAX
+            && ((boot0 >> 20) & 0x1ff) == 0x134
+            && let Some(uuid) = read_or_cached_gp104_silicon_uuid(storage)
+        {
+            let devinit_word = read_verified_devinit_observation((*storage).pci.as_ptr());
+            if let Some((retained_mc, reset_ev, pair_gen, mut_gen)) =
+                reconcile_retained_gp104_mc_baseline_with_hooks(
+                    uuid,
+                    boot0,
+                    devinit_word,
+                    real_gv100_module_put,
+                )
+            {
+                if reset_ev {
+                    (*storage)
+                        .gp104_mc_reset_evidence_required
+                        .store(true, Ordering::Release);
+                }
+                (*storage)
+                    .gp104_mc_claimed_gen
+                    .store(pair_gen, Ordering::Release);
+                (*storage)
+                    .gp104_mc_mut_gen
+                    .store(mut_gen, Ordering::Release);
+                (*storage)
+                    .gp104_mc_baseline
+                    .store(retained_mc, Ordering::Release);
+                if devinit_word.is_none() {
+                    (*storage)
+                        .gp104_mc_probe_reconcile_inconclusive
+                        .store(true, Ordering::Release);
+                }
+            }
+        }
         if has_any_retained_legacy_pcie_slot() {
             let silicon_uuid =
                 read_silicon_uuid_from_pci((*storage).pci.as_ptr()).unwrap_or([0u8; 16]);
@@ -2685,10 +3057,10 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         }
         if is_gp10x_pmu_i2c_boot0(boot0) && has_any_waiting_gp104_recovery() {
             let silicon_uuid = read_or_cached_gp104_silicon_uuid(storage);
-            if let Some(devinit_word) = read_verified_devinit_word((*storage).pci.as_ptr()) {
-                (*storage).gp104_devinit_posted.set(Some(
-                    devinit_word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
-                ));
+            if let Some((devinit_word, obs_gen)) =
+                read_verified_devinit_observation((*storage).pci.as_ptr())
+            {
+                observe_gp104_devinit_word(&*storage, devinit_word, obs_gen);
                 if is_verified_cold_reset_word(devinit_word) {
                     if let Some(uuid) = silicon_uuid {
                         let view = gp104_verified_reset_view(
@@ -2993,6 +3365,457 @@ fn load_retained_gp100_baseline_verified(id: PciIdentity, dsn: u64, boot0: u32) 
     if unverified { Err(-11) } else { Ok(0) }
 }
 
+fn merge_gp104_mc_pair(cur: u64, saved_pmc: u32, loaded_pmc: u32) -> u64 {
+    if cur == 0 {
+        return if saved_pmc == loaded_pmc {
+            0
+        } else {
+            (u64::from(loaded_pmc) << 32) | u64::from(saved_pmc)
+        };
+    }
+    let prev_saved = cur as u32;
+    let prev_loaded = (cur >> 32) as u32;
+    let prev_toggled = prev_loaded ^ prev_saved;
+    // Preserve the value observed before each newly tracked toggle so later session-owned
+    // bit changes (e.g. PGRAPH gated by `Session::stop`) are not dropped on merge.
+    let new_only = (loaded_pmc ^ saved_pmc) & !prev_toggled;
+    let eff_saved = (prev_saved & !new_only) | (saved_pmc & new_only);
+    let eff_loaded = eff_saved ^ (prev_toggled | new_only);
+    if eff_saved == eff_loaded {
+        0
+    } else {
+        (u64::from(eff_loaded) << 32) | u64::from(eff_saved)
+    }
+}
+
+struct RetainedGp104McBaseline {
+    occupied: bool,
+    module_pinned: bool,
+    reset_evidence_required: bool,
+    reserve_refs: u32,
+    pair_gen: u64,
+    mut_gen: u64,
+    // Highest `NEXT_GP104_MC_PAIR_GEN - 1` snapshot at which a verified cold reset was
+    // observed for this die while the slot was occupied, preventing a late pre-reset handoff
+    // from merging obsolete toggles into an empty or post-reset pair.
+    verified_reset_gen: u64,
+    // Per-bit mutation generation and reset-evidence mask so a newer post-reset mutation
+    // merged in the same slot cannot shield older pre-reset toggle bits from retirement.
+    reset_ev_bits: u32,
+    bit_mut_gen: [u64; 32],
+    silicon_uuid: [u8; 16],
+    boot0: u32,
+    pair: u64,
+}
+
+const EMPTY_RETAINED_GP104_MC: RetainedGp104McBaseline = RetainedGp104McBaseline {
+    occupied: false,
+    module_pinned: false,
+    reset_evidence_required: false,
+    reserve_refs: 0,
+    pair_gen: 0,
+    mut_gen: 0,
+    verified_reset_gen: 0,
+    reset_ev_bits: 0,
+    bit_mut_gen: [0u64; 32],
+    silicon_uuid: [0u8; 16],
+    boot0: 0,
+    pair: 0,
+};
+
+static NEXT_GP104_MC_PAIR_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_gp104_mc_pair_gen() -> u64 {
+    loop {
+        let generation = NEXT_GP104_MC_PAIR_GEN.fetch_add(1, Ordering::AcqRel);
+        if generation != 0 {
+            return generation;
+        }
+    }
+}
+
+fn current_gp104_mc_pair_gen() -> u64 {
+    NEXT_GP104_MC_PAIR_GEN.load(Ordering::Acquire).saturating_sub(1)
+}
+
+fn zero_gp104_mc_bit_mut_gen(arr: &mut [u64; 32]) {
+    let mut i = 0usize;
+    while i < 32 {
+        // SAFETY: `arr` is an exclusively borrowed `[u64; 32]` and `i < 32`; volatile write
+        // prevents LLVM from lowering the zero loop to a `memset` call in the kernel object.
+        unsafe { core::ptr::write_volatile(&mut arr[i], 0) };
+        i += 1;
+    }
+}
+
+fn reset_gp104_mc_slot(slot: &mut RetainedGp104McBaseline) {
+    slot.occupied = false;
+    slot.module_pinned = false;
+    slot.reset_evidence_required = false;
+    slot.reserve_refs = 0;
+    slot.pair_gen = 0;
+    slot.mut_gen = 0;
+    slot.verified_reset_gen = 0;
+    slot.reset_ev_bits = 0;
+    zero_gp104_mc_bit_mut_gen(&mut slot.bit_mut_gen);
+    nv_rs_core::le::idx::zero(&mut slot.silicon_uuid);
+    slot.boot0 = 0;
+    slot.pair = 0;
+}
+
+/// Whether `slot` is the occupied GP104 MC retention slot for `(uuid, boot0)`.
+fn gp104_mc_slot_matches(slot: &RetainedGp104McBaseline, uuid: &[u8; 16], boot0: u32) -> bool {
+    slot.occupied && slot.boot0 == boot0 && nv_rs_core::le::idx::eq(&slot.silicon_uuid, uuid)
+}
+
+struct RetainedGp104McTable(UnsafeCell<[RetainedGp104McBaseline; 32]>);
+// SAFETY: every access to `RETAINED_GP104_MC_BASELINES` is serialized by `ClockRetentionGuard`.
+unsafe impl Sync for RetainedGp104McTable {}
+
+static RETAINED_GP104_MC_BASELINES: RetainedGp104McTable =
+    RetainedGp104McTable(UnsafeCell::new([EMPTY_RETAINED_GP104_MC; 32]));
+static HAS_RETAINED_GP104_MC: AtomicBool = AtomicBool::new(false);
+
+fn has_any_retained_gp104_mc_baseline() -> bool {
+    HAS_RETAINED_GP104_MC.load(Ordering::Acquire)
+}
+
+fn reserve_gp104_mc_slot_with_hooks(
+    uuid: [u8; 16],
+    boot0: u32,
+    module_get: fn() -> bool,
+    module_put: fn(),
+) -> bool {
+    if nv_rs_core::le::idx::eq(&uuid, &[0u8; 16]) {
+        return false;
+    }
+    {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_GP104_MC_BASELINES.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| gp104_mc_slot_matches(s, &uuid, boot0))
+        {
+            let Some(next) = slot.reserve_refs.checked_add(1) else {
+                return false;
+            };
+            slot.reserve_refs = next;
+            return true;
+        }
+    }
+    if !module_get() {
+        return false;
+    }
+    let (ok, need_put) = {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_GP104_MC_BASELINES.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| gp104_mc_slot_matches(s, &uuid, boot0))
+        {
+            match slot.reserve_refs.checked_add(1) {
+                Some(next) => {
+                    slot.reserve_refs = next;
+                    (true, true)
+                }
+                None => (false, true),
+            }
+        } else if let Some(slot) = slots.iter_mut().find(|s| !s.occupied) {
+            reset_gp104_mc_slot(slot);
+            slot.occupied = true;
+            slot.module_pinned = true;
+            slot.reserve_refs = 1;
+            nv_rs_core::le::idx::copy(&mut slot.silicon_uuid, &uuid);
+            slot.boot0 = boot0;
+            HAS_RETAINED_GP104_MC.store(true, Ordering::Release);
+            (true, false)
+        } else {
+            (false, true)
+        }
+    };
+    if need_put {
+        module_put();
+    }
+    ok
+}
+
+fn release_unused_gp104_mc_slot_with_hooks(uuid: [u8; 16], boot0: u32, module_put: fn()) {
+    clear_retained_gp104_mc_baseline_with_hooks(uuid, boot0, 0, true, module_put);
+}
+
+fn retain_gp104_mc_baseline_for_identity(
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    pair: u64,
+    mut_gen: u64,
+    reset_evidence_required: bool,
+) -> bool {
+    let (saved_pmc, loaded_pmc) = (pair as u32, (pair >> 32) as u32);
+    if pair == 0 || saved_pmc == loaded_pmc {
+        return true;
+    }
+    let Some(uuid) = silicon_uuid.filter(|u| !nv_rs_core::le::idx::eq(u, &[0u8; 16])) else {
+        return false;
+    };
+    let _guard = ClockRetentionGuard::lock();
+    // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+    let slots = unsafe { &mut *RETAINED_GP104_MC_BASELINES.0.get() };
+    let Some(slot) = slots
+        .iter_mut()
+        .find(|s| gp104_mc_slot_matches(s, &uuid, boot0))
+    else {
+        return false;
+    };
+    if !reset_evidence_required
+        && mut_gen != 0
+        && slot.verified_reset_gen != 0
+        && mut_gen <= slot.verified_reset_gen
+    {
+        // A verified cold reset already superseded this pre-reset mutation; discard only
+        // the obsolete handoff without merging toggles into an empty or post-reset slot.
+        return true;
+    }
+    slot.pair = merge_gp104_mc_pair(slot.pair, saved_pmc, loaded_pmc);
+    if slot.pair == 0 {
+        slot.pair_gen = 0;
+        slot.mut_gen = 0;
+        slot.reset_evidence_required = false;
+        slot.reset_ev_bits = 0;
+        zero_gp104_mc_bit_mut_gen(&mut slot.bit_mut_gen);
+    } else {
+        let new_pair_gen = next_gp104_mc_pair_gen();
+        let incoming_mut_gen = if mut_gen != 0 { mut_gen } else { new_pair_gen };
+        let incoming_toggle = saved_pmc ^ loaded_pmc;
+        let merged_toggle = (slot.pair as u32) ^ ((slot.pair >> 32) as u32);
+        let mut max_mut_gen = 0u64;
+        let mut b = 0usize;
+        while b < 32 {
+            let bit = 1u32 << b;
+            if (merged_toggle & bit) == 0 {
+                slot.bit_mut_gen[b] = 0;
+                slot.reset_ev_bits &= !bit;
+            } else if (incoming_toggle & bit) != 0 {
+                slot.bit_mut_gen[b] = slot.bit_mut_gen[b].max(incoming_mut_gen);
+                if reset_evidence_required {
+                    slot.reset_ev_bits |= bit;
+                }
+            }
+            if slot.bit_mut_gen[b] > max_mut_gen {
+                max_mut_gen = slot.bit_mut_gen[b];
+            }
+            b += 1;
+        }
+        slot.pair_gen = new_pair_gen;
+        slot.mut_gen = max_mut_gen;
+        slot.reset_evidence_required = slot.reset_ev_bits != 0;
+    }
+    HAS_RETAINED_GP104_MC.store(true, Ordering::Release);
+    true
+}
+
+fn reconcile_retained_gp104_mc_baseline_with_hooks(
+    uuid: [u8; 16],
+    boot0: u32,
+    devinit_obs: Option<(u32, u64)>,
+    module_put: fn(),
+) -> Option<(u64, bool, u64, u64)> {
+    if nv_rs_core::le::idx::eq(&uuid, &[0u8; 16]) {
+        return None;
+    }
+    let cold_reset_gen =
+        devinit_obs.and_then(|(word, obs_gen)| is_verified_cold_reset_word(word).then_some(obs_gen));
+    let (result, need_put) = {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_GP104_MC_BASELINES.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| gp104_mc_slot_matches(s, &uuid, boot0))
+        {
+            if let Some(obs_gen) = cold_reset_gen {
+                slot.verified_reset_gen = slot.verified_reset_gen.max(obs_gen);
+            }
+            if slot.pair == 0 {
+                (None, false)
+            } else if let Some(obs_gen) = cold_reset_gen {
+                let mut saved = slot.pair as u32;
+                let loaded = (slot.pair >> 32) as u32;
+                let mut retire_mask = 0u32;
+                let mut max_mut_gen = 0u64;
+                let mut b = 0usize;
+                while b < 32 {
+                    let bit = 1u32 << b;
+                    let bit_gen = slot.bit_mut_gen[b];
+                    if bit_gen != 0 && bit_gen <= obs_gen && (slot.reset_ev_bits & bit) == 0 {
+                        retire_mask |= bit;
+                        slot.bit_mut_gen[b] = 0;
+                    } else if slot.bit_mut_gen[b] > max_mut_gen {
+                        max_mut_gen = slot.bit_mut_gen[b];
+                    }
+                    b += 1;
+                }
+                if retire_mask != 0 {
+                    saved = (saved & !retire_mask) | (loaded & retire_mask);
+                    if saved == loaded {
+                        slot.pair = 0;
+                        slot.pair_gen = 0;
+                        slot.mut_gen = 0;
+                        slot.reset_evidence_required = false;
+                        slot.reset_ev_bits = 0;
+                        zero_gp104_mc_bit_mut_gen(&mut slot.bit_mut_gen);
+                        if slot.reserve_refs == 0 {
+                            let pinned = slot.module_pinned;
+                            reset_gp104_mc_slot(slot);
+                            HAS_RETAINED_GP104_MC
+                                .store(slots.iter().any(|s| s.occupied), Ordering::Release);
+                            (None, pinned)
+                        } else {
+                            (None, false)
+                        }
+                    } else {
+                        slot.pair = (u64::from(loaded) << 32) | u64::from(saved);
+                        slot.pair_gen = next_gp104_mc_pair_gen();
+                        slot.mut_gen = max_mut_gen;
+                        slot.reset_evidence_required = slot.reset_ev_bits != 0;
+                        (
+                            Some((
+                                slot.pair,
+                                slot.reset_evidence_required,
+                                slot.pair_gen,
+                                slot.mut_gen,
+                            )),
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        Some((
+                            slot.pair,
+                            slot.reset_evidence_required,
+                            slot.pair_gen,
+                            slot.mut_gen,
+                        )),
+                        false,
+                    )
+                }
+            } else {
+                (
+                    Some((slot.pair, slot.reset_evidence_required, slot.pair_gen, slot.mut_gen)),
+                    false,
+                )
+            }
+        } else {
+            (None, false)
+        }
+    };
+    if need_put {
+        module_put();
+    }
+    result
+}
+
+#[cfg(test)]
+fn load_retained_gp104_mc_slot_field<T>(
+    uuid: [u8; 16],
+    boot0: u32,
+    require_pair: bool,
+    f: impl FnOnce(&RetainedGp104McBaseline) -> T,
+) -> Option<T> {
+    if nv_rs_core::le::idx::eq(&uuid, &[0u8; 16]) {
+        return None;
+    }
+    let _guard = ClockRetentionGuard::lock();
+    // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+    let slots = unsafe { &*RETAINED_GP104_MC_BASELINES.0.get() };
+    slots
+        .iter()
+        .find(|s| gp104_mc_slot_matches(s, &uuid, boot0) && (!require_pair || s.pair != 0))
+        .map(f)
+}
+
+#[cfg(test)]
+fn load_retained_gp104_mc_baseline(uuid: [u8; 16], boot0: u32) -> Option<u64> {
+    load_retained_gp104_mc_slot_field(uuid, boot0, true, |s| s.pair)
+}
+
+#[cfg(test)]
+fn load_retained_gp104_mc_gen(uuid: [u8; 16], boot0: u32) -> Option<u64> {
+    load_retained_gp104_mc_slot_field(uuid, boot0, true, |s| s.pair_gen)
+}
+
+#[cfg(test)]
+fn load_retained_gp104_mc_mut_gen(uuid: [u8; 16], boot0: u32) -> Option<u64> {
+    load_retained_gp104_mc_slot_field(uuid, boot0, true, |s| s.mut_gen)
+}
+
+#[cfg(test)]
+fn load_retained_gp104_mc_verified_reset_gen(uuid: [u8; 16], boot0: u32) -> Option<u64> {
+    load_retained_gp104_mc_slot_field(uuid, boot0, false, |s| s.verified_reset_gen)
+}
+
+fn clear_retained_gp104_mc_baseline_with_hooks(
+    uuid: [u8; 16],
+    boot0: u32,
+    claimed_gen: u64,
+    release_ref: bool,
+    module_put: fn(),
+) {
+    if nv_rs_core::le::idx::eq(&uuid, &[0u8; 16]) {
+        return;
+    }
+    let need_put = {
+        let _guard = ClockRetentionGuard::lock();
+        // SAFETY: `ClockRetentionGuard` serializes all access to `RETAINED_GP104_MC_BASELINES`.
+        let slots = unsafe { &mut *RETAINED_GP104_MC_BASELINES.0.get() };
+        if let Some(slot) = slots
+            .iter_mut()
+            .find(|s| gp104_mc_slot_matches(s, &uuid, boot0))
+        {
+            if claimed_gen != 0 && slot.pair_gen == claimed_gen {
+                slot.pair = 0;
+                slot.pair_gen = 0;
+                slot.mut_gen = 0;
+                slot.reset_evidence_required = false;
+                slot.reset_ev_bits = 0;
+                zero_gp104_mc_bit_mut_gen(&mut slot.bit_mut_gen);
+            }
+            if release_ref {
+                slot.reserve_refs = slot.reserve_refs.saturating_sub(1);
+            }
+            if slot.pair == 0 && slot.reserve_refs == 0 {
+                let pinned = slot.module_pinned;
+                reset_gp104_mc_slot(slot);
+                HAS_RETAINED_GP104_MC.store(slots.iter().any(|s| s.occupied), Ordering::Release);
+                pinned
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if need_put {
+        module_put();
+    }
+}
+
+fn clear_retained_gp104_mc_baseline(
+    uuid: [u8; 16],
+    boot0: u32,
+    claimed_gen: u64,
+    release_ref: bool,
+) {
+    clear_retained_gp104_mc_baseline_with_hooks(
+        uuid,
+        boot0,
+        claimed_gen,
+        release_ref,
+        real_gv100_module_put,
+    );
+}
+
 fn clear_retained_gp100_baseline(id: PciIdentity, dsn: u64, boot0: u32) {
     let dsn = normalize_dsn(dsn);
     let key = gp100_bdf_key(id);
@@ -3147,6 +3970,42 @@ pub(crate) fn fixture_waiting_gv100_recovery(uuid: [u8; 16]) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_gp104_pre_post_devinit(guard: &LockedGpuRegisters) -> Option<u32> {
+    // SAFETY: `guard` holds register I/O on a live `KernelGpu`.
+    unsafe { (*guard.registers.gpu.raw.as_ptr()).gp104_pre_post_devinit.get() }
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_seed_gp104_mc_baseline(uuid: [u8; 16], boot0: u32, pair: u64) -> bool {
+    let ok =
+        reserve_gp104_mc_slot_with_hooks(uuid, boot0, real_gv100_module_get, real_gv100_module_put)
+            && retain_gp104_mc_baseline_for_identity(Some(uuid), boot0, pair, 0, false);
+    if ok {
+        // Drop the seed's reservation ref so retirement exercises the `reserve_refs == 0`
+        // slot-free + module-unpin path.
+        release_unused_gp104_mc_slot_with_hooks(uuid, boot0, real_gv100_module_put);
+    }
+    ok
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_clear_gp104_mc_baseline(uuid: [u8; 16], boot0: u32) {
+    let pair_gen = load_retained_gp104_mc_gen(uuid, boot0).unwrap_or(0);
+    clear_retained_gp104_mc_baseline_with_hooks(
+        uuid,
+        boot0,
+        pair_gen,
+        false,
+        real_gv100_module_put,
+    );
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_has_gp104_mc_baseline(uuid: [u8; 16], boot0: u32) -> bool {
+    load_retained_gp104_mc_baseline(uuid, boot0).is_some()
+}
+
+#[cfg(test)]
 pub(crate) fn fixture_retire_gv100_recovery(uuid: [u8; 16], generation: u64) -> bool {
     retire_waiting_gv100_recovery_after_verified_reset_with_hooks(
         Some(uuid),
@@ -3154,6 +4013,251 @@ pub(crate) fn fixture_retire_gv100_recovery(uuid: [u8; 16], generation: u64) -> 
         generation,
         real_gv100_module_put,
     )
+}
+
+/// Latches the first Devinit word seen before any POST alongside the current GP104 MC
+/// pair generation snapshot so cached pre-POST words cannot retire pairs published later.
+fn latch_gp104_pre_post_devinit(gpu: &KernelGpu, word: u32, obs_gen: u64) {
+    if gpu.gp104_pre_post_devinit.get().is_none() {
+        gpu.gp104_pre_post_devinit.set(Some(word));
+        gpu.gp104_pre_post_devinit_gen.set(obs_gen);
+    }
+}
+
+fn pre_post_observation(gpu: &KernelGpu) -> Option<(u32, u64)> {
+    gpu.gp104_pre_post_devinit
+        .get()
+        .map(|word| (word, gpu.gp104_pre_post_devinit_gen.get()))
+}
+
+/// Records a verified Devinit word as this binding's POST observation. The first word seen
+/// before any POST is also latched in `gp104_pre_post_devinit` (with its generation snapshot)
+/// so reserve-time MC reconciliation still sees a pre-POST cold reset after POST sets the flag.
+fn observe_gp104_devinit_word(gpu: &KernelGpu, word: u32, obs_gen: u64) {
+    if gpu.gp104_devinit_posted.get().is_none() {
+        latch_gp104_pre_post_devinit(gpu, word, obs_gen);
+    }
+    gpu.gp104_devinit_posted.set(Some(
+        word & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0,
+    ));
+}
+
+/// Devinit observation for reserve-time MC reconciliation: a pre-POST observation wins over a
+/// live read because POST may have already cleared the reset word the retained pair depends on,
+/// unless both are verified cold-reset words and the live observation carries a newer generation.
+fn gp104_mc_reconcile_devinit_word(
+    pre_post: Option<(u32, u64)>,
+    live: Option<(u32, u64)>,
+) -> Option<(u32, u64)> {
+    match (pre_post, live) {
+        (Some((pre_w, pre_gen)), Some((live_w, live_gen)))
+            if is_verified_cold_reset_word(pre_w)
+                && is_verified_cold_reset_word(live_w)
+                && live_gen > pre_gen =>
+        {
+            Some((live_w, live_gen))
+        }
+        _ => pre_post.or(live),
+    }
+}
+
+/// Whether `reserve_gp104_mc_baseline_slot` should reconcile against the retained slot
+/// before MC load: always when probe reconciliation was inconclusive, whenever an imported
+/// (non-dirty) baseline is held (even if a peer cleared the last retained slot), or whenever
+/// any retained slot exists and this binding has no local pair yet.
+fn should_reconcile_gp104_mc_on_reserve(
+    probe_inconclusive: bool,
+    has_retained: bool,
+    local_baseline: u64,
+    local_dirty: bool,
+) -> bool {
+    probe_inconclusive
+        || (has_retained && local_baseline == 0)
+        || (local_baseline != 0 && !local_dirty)
+}
+
+fn merge_gp104_mc_atomic(slot: &AtomicU64, saved_pmc: u32, loaded_pmc: u32) {
+    let mut cur = slot.load(Ordering::Acquire);
+    loop {
+        let next = merge_gp104_mc_pair(cur, saved_pmc, loaded_pmc);
+        match slot.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_gp104_mc_baseline_fields(
+    baseline: &AtomicU64,
+    reset_ev_flag: &AtomicBool,
+    mut_gen_field: &AtomicU64,
+    local_dirty: &AtomicBool,
+    local_pair: &AtomicU64,
+    local_mut_gen: &AtomicU64,
+    local_reset_ev: &AtomicBool,
+    saved_pmc: u32,
+    loaded_pmc: u32,
+    requires_reset_evidence: bool,
+) {
+    if saved_pmc != loaded_pmc {
+        let mut_gen = next_gp104_mc_pair_gen();
+        if requires_reset_evidence {
+            reset_ev_flag.store(true, Ordering::Release);
+            local_reset_ev.store(true, Ordering::Release);
+        }
+        mut_gen_field.fetch_max(mut_gen, Ordering::AcqRel);
+        local_mut_gen.fetch_max(mut_gen, Ordering::AcqRel);
+        merge_gp104_mc_atomic(local_pair, saved_pmc, loaded_pmc);
+        local_dirty.store(true, Ordering::Release);
+    }
+    merge_gp104_mc_atomic(baseline, saved_pmc, loaded_pmc);
+}
+
+/// Hands off a locally mutated GP104 MC baseline on `close_resources`, or discards an
+/// imported-only baseline without republishing or failing close if another binding already
+/// restored and cleared it. Only locally recorded toggle contributions (`local_pair`) are
+/// merged into the retained slot so imported toggles keep their original per-bit generation
+/// and reset-evidence state.
+#[allow(clippy::too_many_arguments)]
+fn handoff_gp104_mc_baseline_on_close_with_hooks(
+    baseline: &AtomicU64,
+    local_dirty: &AtomicBool,
+    reset_ev_flag: &AtomicBool,
+    inconclusive: &AtomicBool,
+    claimed_gen: &AtomicU64,
+    local_mut_gen: &AtomicU64,
+    local_pair: &AtomicU64,
+    local_mut_gen_only: &AtomicU64,
+    local_reset_ev: &AtomicBool,
+    slot_reserved: &AtomicBool,
+    silicon_uuid: Option<[u8; 16]>,
+    boot0: u32,
+    module_put: fn(),
+) -> Result<(), i32> {
+    let pending_mc = baseline.load(Ordering::Acquire);
+    let dirty = local_dirty.load(Ordering::Acquire);
+    let local_pending_mc = local_pair.load(Ordering::Acquire);
+    if dirty && local_pending_mc != 0 {
+        let pending_reset_ev = local_reset_ev.load(Ordering::Acquire);
+        let pending_mut_gen = local_mut_gen_only.load(Ordering::Acquire);
+        let retained = retain_gp104_mc_baseline_for_identity(
+            silicon_uuid,
+            boot0,
+            local_pending_mc,
+            pending_mut_gen,
+            pending_reset_ev,
+        );
+        if !retained {
+            // Never free the only copy of an unrestored GP104 NV_PMC_ENABLE baseline.
+            return Err(-5);
+        }
+    }
+    if pending_mc != 0 || dirty || local_pending_mc != 0 {
+        // Either the retained slot now owns our locally mutated pair, or this binding
+        // only imported a retained pair without mutating NV_PMC_ENABLE (so another binding
+        // may already have restored and cleared it). Clear local copies so cleanup retries
+        // cannot republish an obsolete pair or fail close after a peer cleared it.
+        baseline.store(0, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        inconclusive.store(false, Ordering::Release);
+        claimed_gen.store(0, Ordering::Release);
+        local_mut_gen.store(0, Ordering::Release);
+        local_pair.store(0, Ordering::Release);
+        local_mut_gen_only.store(0, Ordering::Release);
+        local_reset_ev.store(false, Ordering::Release);
+    }
+    if slot_reserved.swap(false, Ordering::AcqRel)
+        && let Some(uuid) = silicon_uuid
+    {
+        release_unused_gp104_mc_slot_with_hooks(uuid, boot0, module_put);
+    }
+    Ok(())
+}
+
+/// Reconciles a GP104 MC baseline against the retained slot and (when readable) a Devinit
+/// word, retiring both local and retained state only when the reset-evidence rule and
+/// observation generation permit it. When `reconcile_word` is `None` and `inconclusive` is
+/// set, both copies and the inconclusive flag are preserved; when `inconclusive` is clear,
+/// a readable word is not required to import or refresh a newer retained generation.
+/// Locally mutated obligations are never overwritten or cleared by reconciliation.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_gp104_mc_baseline_fields_with_hooks(
+    baseline: &AtomicU64,
+    reset_ev_flag: &AtomicBool,
+    inconclusive: &AtomicBool,
+    claimed_gen: &AtomicU64,
+    local_mut_gen: &AtomicU64,
+    local_dirty: &AtomicBool,
+    uuid: [u8; 16],
+    boot0: u32,
+    reconcile_word: Option<(u32, u64)>,
+    module_put: fn(),
+) {
+    let is_inconclusive = inconclusive.load(Ordering::Acquire);
+    if reconcile_word.is_none() && is_inconclusive {
+        return;
+    }
+    let local_reset_ev = reset_ev_flag.load(Ordering::Acquire);
+    let is_local_dirty = local_dirty.load(Ordering::Acquire);
+    match reconcile_retained_gp104_mc_baseline_with_hooks(
+        uuid,
+        boot0,
+        reconcile_word,
+        module_put,
+    ) {
+        Some((pair, reset_ev, pair_gen, mut_gen)) => {
+            let cur_baseline = baseline.load(Ordering::Acquire);
+            let cur_claimed = claimed_gen.load(Ordering::Acquire);
+            if cur_baseline == 0 {
+                if reset_ev {
+                    reset_ev_flag.store(true, Ordering::Release);
+                }
+                claimed_gen.store(pair_gen, Ordering::Release);
+                local_mut_gen.store(mut_gen, Ordering::Release);
+                baseline.store(pair, Ordering::Release);
+            } else if !is_local_dirty && pair_gen > cur_claimed {
+                reset_ev_flag.store(reset_ev, Ordering::Release);
+                claimed_gen.store(pair_gen, Ordering::Release);
+                local_mut_gen.store(mut_gen, Ordering::Release);
+                baseline.store(pair, Ordering::Release);
+            } else if reset_ev && cur_claimed == pair_gen {
+                reset_ev_flag.store(true, Ordering::Release);
+                local_mut_gen.fetch_max(mut_gen, Ordering::AcqRel);
+            }
+        }
+        None => {
+            if !is_local_dirty && baseline.load(Ordering::Acquire) != 0 {
+                let cleared_by_peer = !is_inconclusive;
+                let retired_by_cold_reset = !local_reset_ev
+                    && reconcile_word.is_some_and(|(word, obs_gen)| {
+                        let cur_claimed = claimed_gen.load(Ordering::Acquire);
+                        let cur_mut = local_mut_gen.load(Ordering::Acquire);
+                        let retire_gen = if cur_mut != 0 { cur_mut } else { cur_claimed };
+                        is_verified_cold_reset_word(word) && retire_gen <= obs_gen
+                    });
+                if cleared_by_peer || retired_by_cold_reset {
+                    baseline.store(0, Ordering::Release);
+                    claimed_gen.store(0, Ordering::Release);
+                    local_mut_gen.store(0, Ordering::Release);
+                    reset_ev_flag.store(false, Ordering::Release);
+                }
+            }
+        }
+    }
+    if is_inconclusive {
+        inconclusive.store(false, Ordering::Release);
+    }
+}
+
+/// Reads `REG_DEVINIT_COMPLETED` (`0x2240c`) paired with a `NEXT_GP104_MC_PAIR_GEN - 1`
+/// snapshot taken immediately before the read, so any retained pair published concurrently
+/// with or after this observation carries a strictly greater `pair_gen`.
+unsafe fn read_verified_devinit_observation(pci: *mut c_void) -> Option<(u32, u64)> {
+    let obs_gen = current_gp104_mc_pair_gen();
+    // SAFETY: caller guarantees `pci` is a live PCI token.
+    unsafe { read_verified_devinit_word(pci) }.map(|word| (word, obs_gen))
 }
 
 /// Reads `REG_DEVINIT_COMPLETED` (`0x2240c`) and returns `Some(word)` only when the PCI
@@ -7717,6 +8821,1136 @@ mod pm_tests {
                 reserve_gp104_recovery_slot_with_hooks([0x5a; 16], boot0, 2, pin_get, pin_put);
             assert!(!ok && prev.is_none(), "{boot0:#x}");
         }
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn gp104_mc_baseline_survives_unbind_by_silicon_uuid() {
+        static TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static PINS: AtomicU32 = AtomicU32::new(0);
+        fn pin_get() -> bool {
+            PINS.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn pin_put() {
+            PINS.fetch_sub(1, Ordering::AcqRel);
+        }
+        struct Cleanup([u8; 16], u32);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                for _ in 0..4 {
+                    let pair_gen = load_retained_gp104_mc_gen(self.0, self.1).unwrap_or(0);
+                    clear_retained_gp104_mc_baseline_with_hooks(
+                        self.0, self.1, pair_gen, true, pin_put,
+                    );
+                }
+            }
+        }
+        let _lock = TABLE.lock().unwrap_or_else(|e| e.into_inner());
+        PINS.store(0, Ordering::Release);
+        let (uuid_a, uuid_b) = ([0x11u8; 16], [0x22u8; 16]);
+        let boot0 = 0x1340_00a1;
+        let _cleanup = Cleanup(uuid_a, boot0);
+        let pair1 = (u64::from(0x1c6c_f1e1u32) << 32) | 0x7121;
+        let pair2 = (u64::from(0x1c6c_f3e1u32) << 32) | 0x1c6c_f1e1;
+        let noop = (u64::from(0x7121u32) << 32) | 0x7121;
+        assert!(!reserve_gp104_mc_slot_with_hooks([0u8; 16], boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(None, boot0, noop, 0, false));
+        assert!(!retain_gp104_mc_baseline_for_identity(None, boot0, pair1, 0, false));
+        assert!(!retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        // Owner A reserves; successor B reuses the same slot before A hands off.
+        // B's unused release must keep A's reservation alive so A can still retain.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert!(has_any_retained_gp104_mc_baseline());
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        assert!(has_any_retained_gp104_mc_baseline());
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_b, boot0), None);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        // Unused release must never drop a non-zero retained baseline.
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        // Unposted mutation marks only its own toggled bits as requiring reset evidence; a
+        // clear Devinit word retires the older posted toggles from `pair1` while preserving
+        // the unposted toggle from `pair2`.
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, true));
+        let merged = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        let merged_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let merged_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        assert_eq!((merged as u32, (merged >> 32) as u32), (0x7121, 0x1c6c_f3e1));
+        let after_mixed = reconcile_retained_gp104_mc_baseline_with_hooks(
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        )
+        .unwrap();
+        assert_eq!((after_mixed.0 as u32, (after_mixed.0 >> 32) as u32), (0x1c6c_f1e1, 0x1c6c_f3e1));
+        assert_eq!(after_mixed.0, pair2);
+        assert!(after_mixed.1);
+        assert!(after_mixed.2 > merged_gen);
+        assert_eq!(after_mixed.3, merged_mut_gen);
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, after_mixed.2, false, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // A posted baseline (reset_evidence_required = false) is retired on a
+        // verified clear Devinit word and releases its pin once no reservation remains.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some((0, current_gp104_mc_pair_gen())),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Clearing a baseline while another lease holds a reservation preserves the slot.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let pair1_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, pair1_gen, true, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert!(has_any_retained_gp104_mc_baseline());
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Interleaving 1: successor reserves before predecessor publishes its failed-restore
+        // pair. When successor restores only its own change and clears with `claimed_gen = 0`,
+        // predecessor's pair, reset-evidence flag, and module pin must survive until a later
+        // binding claims and clears the published generation.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put)); // pred
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put)); // succ (claimed_gen=0)
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, true));
+        let pred_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let pred_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put); // pred handoff ref release
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, 0, true, pin_put); // succ clear
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some((0, current_gp104_mc_pair_gen())),
+                pin_put,
+            ),
+            Some((pair1, true, pred_gen, pred_mut_gen))
+        );
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        // Interleaving 2: a stale non-zero claimed_gen must not wipe a newer published pair
+        // or its reset-evidence upgrade.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, true));
+        let newer_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let newer_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        assert_ne!(newer_gen, pred_gen);
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, pred_gen, false, pin_put);
+        let merged2 = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some((0, current_gp104_mc_pair_gen())),
+                pin_put,
+            ),
+            Some((merged2, true, newer_gen, newer_mut_gen))
+        );
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, newer_gen, true, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Clean pre-reserved slot releases its pin cleanly when unused.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // B1: the probe-time UUID read failed, so a retained posted pair from a failed open was
+        // not reconciled at probe. A verified cold reset observed before POST is latched, and
+        // POST then sets DEVINIT_COMPLETED. Reserve-time reconciliation must use the pre-POST
+        // word and retire the pair rather than merge it into the new baseline.
+        let devinit_completed = nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT;
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let pre_post_after_pair1 = (0, current_gp104_mc_pair_gen());
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                gp104_mc_reconcile_devinit_word(
+                    Some(pre_post_after_pair1),
+                    Some((devinit_completed, current_gp104_mc_pair_gen())),
+                ),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Without a pre-POST observation the live word is used, so a POSTed word keeps the pair.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let keep_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let keep_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                gp104_mc_reconcile_devinit_word(
+                    None,
+                    Some((devinit_completed, current_gp104_mc_pair_gen())),
+                ),
+                pin_put,
+            ),
+            Some((pair1, false, keep_gen, keep_mut_gen))
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, keep_gen, true, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Probe-imported MC baseline with inconclusive Devinit read: a later None word
+        // preserves both local and retained state; a verified cold reset retires a posted pair
+        // and preserves one requiring reset evidence; a non-cold-reset word with no retained
+        // slot does not clear local state without reset evidence.
+        let baseline = AtomicU64::new(pair1);
+        let reset_ev_flag = AtomicBool::new(false);
+        let inconclusive = AtomicBool::new(true);
+        let claimed_gen = AtomicU64::new(0);
+        let local_mut_gen = AtomicU64::new(0);
+        let local_dirty = AtomicBool::new(false);
+        let local_pair = AtomicU64::new(0);
+        let local_mut_gen_only = AtomicU64::new(0);
+        let local_reset_ev = AtomicBool::new(false);
+        let slot_reserved = AtomicBool::new(false);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let gen1 = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        claimed_gen.store(gen1, Ordering::Release);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            None,
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair1);
+        assert!(inconclusive.load(Ordering::Acquire));
+        assert_eq!(claimed_gen.load(Ordering::Acquire), gen1);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), 0);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), 0);
+        assert!(!inconclusive.load(Ordering::Acquire));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Same path when `reset_evidence_required` is true: both copies survive, flag clears.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, true));
+        let gen2 = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        baseline.store(pair2, Ordering::Release);
+        claimed_gen.store(gen2, Ordering::Release);
+        reset_ev_flag.store(true, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair2);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), gen2);
+        assert!(reset_ev_flag.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair2));
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, gen2, false, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // No retained slot + POSTed word: local baseline is preserved, inconclusive clears.
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(0, Ordering::Release);
+        local_mut_gen.store(0, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((devinit_completed, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair1);
+        assert!(!inconclusive.load(Ordering::Acquire));
+        // Between a cold POST and MC reservation, check_or_claim_gp104_recovery sees the
+        // live POST-completed word while gp104_pre_post_devinit holds the latched cold word (0)
+        // captured after `pair1` was published. Passing gp104_mc_reconcile_devinit_word must
+        // retire the posted pair rather than keep it and clear inconclusive.
+        baseline.store(pair1, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let gen3 = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        claimed_gen.store(gen3, Ordering::Release);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        let pre_post = (0, current_gp104_mc_pair_gen());
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            gp104_mc_reconcile_devinit_word(
+                Some(pre_post),
+                Some((devinit_completed, current_gp104_mc_pair_gen())),
+            ),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), 0);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), 0);
+        assert!(!inconclusive.load(Ordering::Acquire));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Item 1 regression: A imports G (local_dirty = false), B restores and clears G
+        // (both slot-freed and slot-reused-by-C cases), then A closes without failing (-5)
+        // or republishing obsolete G.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let gen_a = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        // Sub-case 1a: B clears and frees the slot completely before A closes.
+        baseline.store(pair1, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        claimed_gen.store(gen_a, Ordering::Release);
+        local_mut_gen.store(0, Ordering::Release);
+        slot_reserved.store(false, Ordering::Release);
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, gen_a, false, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), 0);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), 0);
+        assert!(!inconclusive.load(Ordering::Acquire));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Sub-case 1b: C reserves the freed slot (empty pair) before A closes; A must not
+        // republish obsolete pair1 into C's slot.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        baseline.store(pair1, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        claimed_gen.store(gen_a, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Local mutation (local_dirty = true) still refuses to drop without a slot (-5),
+        // keeping its local fields intact for cleanup retry, and hands off once reserved.
+        baseline.store(pair2, Ordering::Release);
+        local_dirty.store(true, Ordering::Release);
+        reset_ev_flag.store(true, Ordering::Release);
+        local_pair.store(pair2, Ordering::Release);
+        local_mut_gen_only.store(0, Ordering::Release);
+        local_reset_ev.store(true, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Err(-5)
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair2);
+        assert!(local_dirty.load(Ordering::Acquire));
+        assert_eq!(local_pair.load(Ordering::Acquire), pair2);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        slot_reserved.store(true, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert!(!local_dirty.load(Ordering::Acquire));
+        assert_eq!(local_pair.load(Ordering::Acquire), 0);
+        assert!(!slot_reserved.load(Ordering::Acquire));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair2));
+        let dirty_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, dirty_gen, false, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Item 2 regression: stale imported baseline + newer retained pair_gen must update
+        // baseline, claimed_gen, and reset_evidence_required together while clearing inconclusive;
+        // locally dirty obligations must never be overwritten or cleared by reconciliation.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, true));
+        let old_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let old_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, false));
+        let fresh_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let fresh_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        let fresh_pair = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert!(fresh_gen > old_gen);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(old_gen, Ordering::Release);
+        local_mut_gen.store(old_mut_gen, Ordering::Release);
+        reset_ev_flag.store(true, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((devinit_completed, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), fresh_pair);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), fresh_gen);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), fresh_mut_gen);
+        assert!(reset_ev_flag.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        // Now clear and publish a brand-new posted pair (reset_ev = false) with newer gen;
+        // stale imported reset_ev = true must refresh to false alongside baseline and claimed_gen.
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, fresh_gen, false, pin_put);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, false));
+        let posted_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let posted_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((devinit_completed, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair2);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), posted_gen);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), posted_mut_gen);
+        assert!(!reset_ev_flag.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        // Locally dirty baseline must not be overwritten when a newer retained pair exists,
+        // nor cleared on a cold-reset word when no retained slot exists.
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(old_gen, Ordering::Release);
+        local_mut_gen.store(old_mut_gen, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_dirty.store(true, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((devinit_completed, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair1);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), old_gen);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), old_mut_gen);
+        assert!(local_dirty.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, posted_gen, false, pin_put);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair1);
+        assert!(local_dirty.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Item 3 regression: a cached pre-POST cold-reset word latched BEFORE pair_later was
+        // published must NOT retire pair_later, even when live reports POST completed.
+        let stale_pre_post = (0, current_gp104_mc_pair_gen());
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let later_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let later_mut_gen = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        assert!(later_gen > stale_pre_post.1);
+        assert!(later_mut_gen > stale_pre_post.1);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                gp104_mc_reconcile_devinit_word(
+                    Some(stale_pre_post),
+                    Some((devinit_completed, current_gp104_mc_pair_gen())),
+                ),
+                pin_put,
+            ),
+            Some((pair1, false, later_gen, later_mut_gen))
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(pair1));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        // Local imported baseline with claimed_gen/mut_gen > stale_pre_post.1 must also survive
+        // when the retained slot is absent.
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(later_gen, Ordering::Release);
+        local_mut_gen.store(later_mut_gen, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        inconclusive.store(true, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            Some(stale_pre_post),
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), pair1);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), later_gen);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), later_mut_gen);
+        // A newer live cold-reset word overrides the stale pre-POST cold word and retires later_gen.
+        let newer_live_cold = (0, current_gp104_mc_pair_gen());
+        assert!(newer_live_cold.1 >= later_mut_gen);
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                gp104_mc_reconcile_devinit_word(Some(stale_pre_post), Some(newer_live_cold)),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Review regression (conclusive probe import + newer retained publication):
+        // reserve-time reconciliation must inspect retained state even when probe_inconclusive
+        // is false whenever local_baseline is nonzero and local_dirty is false, refreshing
+        // pair, claimed_gen, mut_gen, and reset_evidence_required together (even if devinit
+        // is unreadable), while leaving locally dirty pairs untouched.
+        assert!(should_reconcile_gp104_mc_on_reserve(false, false, pair1, false));
+        assert!(should_reconcile_gp104_mc_on_reserve(false, true, pair1, false));
+        assert!(!should_reconcile_gp104_mc_on_reserve(false, false, 0, false));
+        assert!(!should_reconcile_gp104_mc_on_reserve(false, true, pair1, true));
+        assert!(should_reconcile_gp104_mc_on_reserve(false, true, 0, true));
+        assert!(should_reconcile_gp104_mc_on_reserve(true, false, pair1, true));
+        // Imported baseline must be cleared when a peer restores and clears the last retained slot.
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(1, Ordering::Release);
+        local_mut_gen.store(1, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        inconclusive.store(false, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            None,
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), 0);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), 0);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair1, 0, false));
+        let conc_gen1 = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let conc_mut1 = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        baseline.store(pair1, Ordering::Release);
+        claimed_gen.store(conc_gen1, Ordering::Release);
+        local_mut_gen.store(conc_mut1, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        inconclusive.store(false, Ordering::Release);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(Some(uuid_a), boot0, pair2, 0, true));
+        let conc_gen2 = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        let conc_mut2 = load_retained_gp104_mc_mut_gen(uuid_a, boot0).unwrap();
+        let conc_pair2 = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert!(should_reconcile_gp104_mc_on_reserve(
+            inconclusive.load(Ordering::Acquire),
+            has_any_retained_gp104_mc_baseline(),
+            baseline.load(Ordering::Acquire),
+            local_dirty.load(Ordering::Acquire),
+        ));
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            None,
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), conc_pair2);
+        assert_eq!(claimed_gen.load(Ordering::Acquire), conc_gen2);
+        assert_eq!(local_mut_gen.load(Ordering::Acquire), conc_mut2);
+        assert!(reset_ev_flag.load(Ordering::Acquire));
+        assert!(!inconclusive.load(Ordering::Acquire));
+        // Clean up retained slot.
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, conc_gen2, false, pin_put);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Review regression (mutate -> observe cold reset -> publish -> reserve):
+        // a pre-reset mutation published after a cold-reset observation must still be retired
+        // by comparing `mut_gen <= obs_gen`, so teardown targets the post-reset baseline.
+        let pre_reset_pair = (u64::from(0x1c6c_f1e1u32) << 32) | 0x7121;
+        let post_reset_pair = (u64::from(0x1c6c_f1e1u32) << 32) | 0x6121;
+        let pre_mut_gen = next_gp104_mc_pair_gen();
+        let cold_obs_after_pre_mut = (0, current_gp104_mc_pair_gen());
+        assert!(pre_mut_gen <= cold_obs_after_pre_mut.1);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        baseline.store(pre_reset_pair, Ordering::Release);
+        local_dirty.store(true, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_mut_gen.store(pre_mut_gen, Ordering::Release);
+        local_pair.store(pre_reset_pair, Ordering::Release);
+        local_mut_gen_only.store(pre_mut_gen, Ordering::Release);
+        local_reset_ev.store(false, Ordering::Release);
+        slot_reserved.store(true, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        let late_publish_pair_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        assert!(late_publish_pair_gen > cold_obs_after_pre_mut.1);
+        assert_eq!(load_retained_gp104_mc_mut_gen(uuid_a, boot0), Some(pre_mut_gen));
+        // Reserve-time reconciliation retires the late-published pre-reset pair.
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some(cold_obs_after_pre_mut),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Post-reset baseline stands alone as teardown target (no merge with pre-reset 0x7121).
+        let merged_post = merge_gp104_mc_pair(
+            0,
+            post_reset_pair as u32,
+            (post_reset_pair >> 32) as u32,
+        );
+        assert_eq!(merged_post, post_reset_pair);
+        // Merging pairs in one slot preserves the newest mutation generation on post-reset bits
+        // while retiring pre-reset-only toggle bits merged before reconciliation.
+        let older_mut = next_gp104_mc_pair_gen();
+        let obs_between = (0, current_gp104_mc_pair_gen());
+        let newer_mut = next_gp104_mc_pair_gen();
+        assert!(older_mut <= obs_between.1 && obs_between.1 < newer_mut);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            post_reset_pair,
+            newer_mut,
+            false,
+        ));
+        let first_pair_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            pair2,
+            older_mut,
+            false,
+        ));
+        let second_pair_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        assert!(second_pair_gen > first_pair_gen);
+        assert_eq!(load_retained_gp104_mc_mut_gen(uuid_a, boot0), Some(newer_mut));
+        let combined = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert_ne!(combined, post_reset_pair);
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        let (reconciled_pair, reconciled_ev, reconciled_gen, reconciled_mut) =
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some(obs_between),
+                pin_put,
+            )
+            .unwrap();
+        // `pair2`'s pre-reset-only bit is retired while `post_reset_pair`'s bits and `newer_mut` survive.
+        let post_toggle = (post_reset_pair as u32) ^ ((post_reset_pair >> 32) as u32);
+        let reconciled_toggle = (reconciled_pair as u32) ^ ((reconciled_pair >> 32) as u32);
+        assert_eq!(reconciled_toggle, post_toggle);
+        assert!(!reconciled_ev);
+        assert!(reconciled_gen > second_pair_gen);
+        assert_eq!(reconciled_mut, newer_mut);
+        // Claim/clear matching still uses the refreshed `pair_gen`.
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, first_pair_gen, false, pin_put);
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, second_pair_gen, false, pin_put);
+        assert_eq!(
+            load_retained_gp104_mc_baseline(uuid_a, boot0),
+            Some(reconciled_pair)
+        );
+        clear_retained_gp104_mc_baseline_with_hooks(uuid_a, boot0, reconciled_gen, false, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Review regression (empty reserved slot -> observe cold reset -> publish new pair ->
+        // late pre-reset handoff): a verified cold reset recorded against a reserved-but-empty
+        // slot must prevent the old binding's late handoff from merging pre-reset toggles (such
+        // as PGRAPH) into the new post-reset pair, while preserving post-reset changes and
+        // baselines that still require reset evidence.
+        let pgraph_bit = nv_rs_core::gpu::legacy_hal::pre_gsp_boot::NV_PMC_ENABLE_PGRAPH;
+        assert_ne!(pgraph_bit, 0);
+        let old_pgraph_saved = 0x7121u32 & !pgraph_bit;
+        let loaded_with_pgraph = 0x1c6c_f1e1u32 | pgraph_bit;
+        let new_pgraph_saved = 0x7121u32 | pgraph_bit;
+        let old_pair = (u64::from(loaded_with_pgraph) << 32) | u64::from(old_pgraph_saved);
+        let new_pair = (u64::from(loaded_with_pgraph) << 32) | u64::from(new_pgraph_saved);
+        // Old binding holds a reserved, empty slot with a pre-reset dirty PGRAPH toggle.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(load_retained_gp104_mc_verified_reset_gen(uuid_a, boot0), Some(0));
+        let old_pre_reset_mut = next_gp104_mc_pair_gen();
+        // Successor observes a verified cold reset while the matching slot is reserved & empty.
+        let reset_obs = (0, current_gp104_mc_pair_gen());
+        assert!(old_pre_reset_mut <= reset_obs.1);
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some(reset_obs),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(
+            load_retained_gp104_mc_verified_reset_gen(uuid_a, boot0),
+            Some(reset_obs.1)
+        );
+        // A non-cold-reset word must not lower or advance verified_reset_gen.
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some((devinit_completed, current_gp104_mc_pair_gen())),
+                pin_put,
+            ),
+            None
+        );
+        assert_eq!(
+            load_retained_gp104_mc_verified_reset_gen(uuid_a, boot0),
+            Some(reset_obs.1)
+        );
+        // Successor reserves and publishes a post-reset pair that did NOT toggle PGRAPH.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        let new_post_reset_mut = next_gp104_mc_pair_gen();
+        assert!(new_post_reset_mut > reset_obs.1);
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            new_pair,
+            new_post_reset_mut,
+            false,
+        ));
+        let new_pair_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), Some(new_pair));
+        assert_eq!(PINS.load(Ordering::Acquire), 1);
+        // Old binding finally closes and attempts to hand off its pre-reset dirty PGRAPH pair.
+        baseline.store(old_pair, Ordering::Release);
+        local_dirty.store(true, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_mut_gen.store(old_pre_reset_mut, Ordering::Release);
+        local_pair.store(old_pair, Ordering::Release);
+        local_mut_gen_only.store(old_pre_reset_mut, Ordering::Release);
+        local_reset_ev.store(false, Ordering::Release);
+        claimed_gen.store(0, Ordering::Release);
+        slot_reserved.store(true, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert!(!local_dirty.load(Ordering::Acquire));
+        assert!(!slot_reserved.load(Ordering::Acquire));
+        // The pre-reset PGRAPH toggle was discarded; restore leaves PGRAPH set.
+        let retained_after_late = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert_eq!(retained_after_late, new_pair);
+        assert_eq!(load_retained_gp104_mc_gen(uuid_a, boot0), Some(new_pair_gen));
+        let saved_after = retained_after_late as u32;
+        let loaded_after = (retained_after_late >> 32) as u32;
+        let toggled_after = loaded_after ^ saved_after;
+        let restored_pmc = (loaded_after & !toggled_after) | (saved_after & toggled_after);
+        assert_eq!(restored_pmc & pgraph_bit, pgraph_bit);
+        // A post-reset change (mut_gen > reset_obs.1) MUST still be preserved and merged.
+        let post_extra_bit = 0x0000_0100u32;
+        assert_ne!(loaded_with_pgraph & post_extra_bit, 0);
+        let post_extra_pair = (u64::from(loaded_with_pgraph) << 32)
+            | u64::from(loaded_with_pgraph & !post_extra_bit);
+        let post_extra_mut = next_gp104_mc_pair_gen();
+        assert!(post_extra_mut > reset_obs.1);
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            post_extra_pair,
+            post_extra_mut,
+            false,
+        ));
+        let after_post_extra = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert_eq!((after_post_extra as u32) & post_extra_bit, 0);
+        assert_eq!((after_post_extra as u32) & pgraph_bit, pgraph_bit);
+        // A baseline that still requires reset evidence MUST be preserved even if mut_gen <= reset_obs.1.
+        let ev_bit = 0x0000_0020u32;
+        assert_ne!(loaded_with_pgraph & ev_bit, 0);
+        let ev_pair = (u64::from(loaded_with_pgraph) << 32)
+            | u64::from(loaded_with_pgraph & !ev_bit);
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            ev_pair,
+            old_pre_reset_mut,
+            true,
+        ));
+        let after_ev = load_retained_gp104_mc_baseline(uuid_a, boot0).unwrap();
+        assert_eq!((after_ev as u32) & ev_bit, 0);
+        assert_eq!((after_ev as u32) & pgraph_bit, pgraph_bit);
+        let final_gen = load_retained_gp104_mc_gen(uuid_a, boot0).unwrap();
+        // A cold observation retires the proven posted toggles (`new_pair` and `post_extra_bit`)
+        // independently while preserving only the unposted `ev_bit` toggle and its generation.
+        let after_ev_reconcile = reconcile_retained_gp104_mc_baseline_with_hooks(
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        )
+        .unwrap();
+        let surviving_toggle = (after_ev_reconcile.0 as u32) ^ ((after_ev_reconcile.0 >> 32) as u32);
+        assert_eq!(surviving_toggle, ev_bit);
+        assert_eq!(after_ev_reconcile.0, ev_pair);
+        assert!(after_ev_reconcile.1);
+        assert!(after_ev_reconcile.2 > final_gen);
+        assert_eq!(after_ev_reconcile.3, old_pre_reset_mut);
+        clear_retained_gp104_mc_baseline_with_hooks(
+            uuid_a,
+            boot0,
+            after_ev_reconcile.2,
+            false,
+            pin_put,
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Late pre-reset handoff against a still-empty reserved slot discards the stale pair,
+        // frees the slot, and drops the module pin cleanly.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        let empty_pre_reset_mut = next_gp104_mc_pair_gen();
+        let empty_reset_obs = (0, current_gp104_mc_pair_gen());
+        assert_eq!(
+            reconcile_retained_gp104_mc_baseline_with_hooks(
+                uuid_a,
+                boot0,
+                Some(empty_reset_obs),
+                pin_put,
+            ),
+            None
+        );
+        baseline.store(old_pair, Ordering::Release);
+        local_dirty.store(true, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        local_mut_gen.store(empty_pre_reset_mut, Ordering::Release);
+        local_pair.store(old_pair, Ordering::Release);
+        local_mut_gen_only.store(empty_pre_reset_mut, Ordering::Release);
+        local_reset_ev.store(false, Ordering::Release);
+        claimed_gen.store(0, Ordering::Release);
+        slot_reserved.store(true, Ordering::Release);
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
+        assert_eq!(load_retained_gp104_mc_verified_reset_gen(uuid_a, boot0), None);
+        assert_eq!(PINS.load(Ordering::Acquire), 0);
+        // Review regression: importing a posted toggle, recording a different unposted toggle,
+        // and handing off after restore failure must NOT republish the imported toggle as local
+        // or taint it with reset-evidence / newer generation; a cold observation must retire
+        // only the proven imported toggle.
+        let imported_bit = 0x0000_0400u32;
+        let local_unposted_bit = 0x0000_0800u32;
+        let imported_saved = 0x0000_7121u32;
+        let imported_loaded = imported_saved | imported_bit;
+        let imported_pair = (u64::from(imported_loaded) << 32) | u64::from(imported_saved);
+        let unposted_saved = imported_loaded;
+        let unposted_loaded = imported_loaded | local_unposted_bit;
+        let unposted_pair = (u64::from(unposted_loaded) << 32) | u64::from(unposted_saved);
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        let imported_mut = next_gp104_mc_pair_gen();
+        assert!(retain_gp104_mc_baseline_for_identity(
+            Some(uuid_a),
+            boot0,
+            imported_pair,
+            imported_mut,
+            false,
+        ));
+        release_unused_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_put);
+        // Import into this binding (local_pair stays 0, local_dirty stays false).
+        baseline.store(0, Ordering::Release);
+        reset_ev_flag.store(false, Ordering::Release);
+        inconclusive.store(false, Ordering::Release);
+        claimed_gen.store(0, Ordering::Release);
+        local_mut_gen.store(0, Ordering::Release);
+        local_dirty.store(false, Ordering::Release);
+        local_pair.store(0, Ordering::Release);
+        local_mut_gen_only.store(0, Ordering::Release);
+        local_reset_ev.store(false, Ordering::Release);
+        reconcile_gp104_mc_baseline_fields_with_hooks(
+            &baseline,
+            &reset_ev_flag,
+            &inconclusive,
+            &claimed_gen,
+            &local_mut_gen,
+            &local_dirty,
+            uuid_a,
+            boot0,
+            None,
+            pin_put,
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), imported_pair);
+        assert!(!local_dirty.load(Ordering::Acquire));
+        assert_eq!(local_pair.load(Ordering::Acquire), 0);
+        // Reserve and record a different local unposted toggle.
+        assert!(reserve_gp104_mc_slot_with_hooks(uuid_a, boot0, pin_get, pin_put));
+        slot_reserved.store(true, Ordering::Release);
+        record_gp104_mc_baseline_fields(
+            &baseline,
+            &reset_ev_flag,
+            &local_mut_gen,
+            &local_dirty,
+            &local_pair,
+            &local_mut_gen_only,
+            &local_reset_ev,
+            unposted_saved,
+            unposted_loaded,
+            true,
+        );
+        let unposted_mut = local_mut_gen_only.load(Ordering::Acquire);
+        assert!(unposted_mut > imported_mut);
+        assert_eq!(
+            (baseline.load(Ordering::Acquire) as u32)
+                ^ ((baseline.load(Ordering::Acquire) >> 32) as u32),
+            imported_bit | local_unposted_bit
+        );
+        assert_eq!(local_pair.load(Ordering::Acquire), unposted_pair);
+        assert!(local_reset_ev.load(Ordering::Acquire));
+        // Hand off on restore failure; only `local_pair` is merged into the retained slot.
+        assert_eq!(
+            handoff_gp104_mc_baseline_on_close_with_hooks(
+                &baseline,
+                &local_dirty,
+                &reset_ev_flag,
+                &inconclusive,
+                &claimed_gen,
+                &local_mut_gen,
+                &local_pair,
+                &local_mut_gen_only,
+                &local_reset_ev,
+                &slot_reserved,
+                Some(uuid_a),
+                boot0,
+                pin_put,
+            ),
+            Ok(())
+        );
+        assert_eq!(baseline.load(Ordering::Acquire), 0);
+        assert_eq!(local_pair.load(Ordering::Acquire), 0);
+        assert_eq!(local_mut_gen_only.load(Ordering::Acquire), 0);
+        assert!(!local_reset_ev.load(Ordering::Acquire));
+        assert!(!local_dirty.load(Ordering::Acquire));
+        // A cold observation must retire only the proven imported toggle (`imported_bit`).
+        let after_imp_retire = reconcile_retained_gp104_mc_baseline_with_hooks(
+            uuid_a,
+            boot0,
+            Some((0, current_gp104_mc_pair_gen())),
+            pin_put,
+        )
+        .unwrap();
+        let imp_surviving_toggle =
+            (after_imp_retire.0 as u32) ^ ((after_imp_retire.0 >> 32) as u32);
+        assert_eq!(imp_surviving_toggle, local_unposted_bit);
+        assert_eq!(after_imp_retire.0, unposted_pair);
+        assert!(after_imp_retire.1);
+        assert_eq!(after_imp_retire.3, unposted_mut);
+        clear_retained_gp104_mc_baseline_with_hooks(
+            uuid_a,
+            boot0,
+            after_imp_retire.2,
+            false,
+            pin_put,
+        );
+        assert_eq!(load_retained_gp104_mc_baseline(uuid_a, boot0), None);
         assert_eq!(PINS.load(Ordering::Acquire), 0);
     }
 
