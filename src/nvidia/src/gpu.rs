@@ -150,6 +150,7 @@ pub mod gp104_mclk_check;
 pub mod gp104_mclk_latch;
 pub mod gp104_nonstall;
 pub mod gp104_nvenc;
+pub mod gp104_open_loop;
 pub mod gp104_pmu_init;
 pub mod gp104_sec2;
 pub mod gp106_acr;
