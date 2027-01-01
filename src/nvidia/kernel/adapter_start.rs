@@ -3914,6 +3914,7 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     lease: &GpuLease,
     pci: *mut core::ffi::c_void,
     partition_mask: u16,
+    poll_ltc: bool,
 ) {
     // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
     let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
@@ -3922,7 +3923,15 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
         unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
         return;
     };
-    let ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
+    let mut ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
+    if poll_ltc {
+        // GP100 LTC has two slices per active partition; other Pascal/GV100 never poll LTC.
+        ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(
+            &mut regs,
+            partition_mask,
+            0x3,
+        );
+    }
     drop(regs);
     // SAFETY: `pci` is an active registered PCI token for this runtime.
     unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
@@ -4635,6 +4644,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
+            let gp100_ltc_poll = profile.id == ChipId::Gp100;
             if park_err.is_none() {
                 #[cfg(not(nv_rs_edu_guest))]
                 let energy_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -4672,7 +4682,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     init_power_mw,
                 );
                 if pascal_ecc_mask != 0 {
-                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask, gp100_ltc_poll);
                 }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(signed_gr) = signed.as_ref().and_then(|slot| slot.as_ref().running())
@@ -4779,7 +4789,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     }
                                 }
                                 if pascal_ecc_mask != 0 {
-                                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                                    poll_and_publish_legacy_fbpa_ecc(
+                                        lease,
+                                        pci,
+                                        pascal_ecc_mask,
+                                        gp100_ltc_poll,
+                                    );
                                 }
                                 // Every 200 ms.
                                 if let Some(signed_gr) =
