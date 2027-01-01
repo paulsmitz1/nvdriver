@@ -46312,6 +46312,11 @@ mod tests {
             attrib_phys: 0x1_ff23_3000,
             attrib_bytes: 0x62_8000,
         };
+        // Rejects unaligned/out-of-range fields without publishing any state.
+        let mut bad = handoff;
+        bad.attrib_va = 1u64 << 40;
+        assert!(!engine.install_saved_golden(&bad));
+        assert!(!engine.gr_golden_ready);
         assert!(engine.install_saved_golden(&handoff));
         assert!(engine.gr_golden_ready);
         assert_eq!(engine.gr_ctx_vram, handoff.ctx_phys);
@@ -46324,12 +46329,9 @@ mod tests {
                 (handoff.attrib_va, handoff.attrib_phys, handoff.attrib_bytes),
             ]
         );
-        // Rejects double-install and unaligned/out-of-range fields.
+        // Rejects double-install while the saved golden is still installed.
         assert!(!engine.install_saved_golden(&handoff));
-        let mut bad = handoff;
-        bad.attrib_va = 1u64 << 40;
-        engine.gr_golden_ready = false;
-        assert!(!engine.install_saved_golden(&bad));
+        assert!(engine.gr_golden_ready);
         // `deactivate` resets all golden override fields cleanly.
         assert!(engine.deactivate());
         assert!(!engine.gr_golden_ready);
