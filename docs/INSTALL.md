@@ -514,7 +514,7 @@ done
 
 ## Tesla P100 (GP100)
 
-**State:** `nvidia-smi` works. CUDA does not run yet: a program hangs or fails when it creates its CUDA context, because the driver does not start the card's context controllers (FECS and GPCCS). After such a program the card can stay blocked until a reboot. This was seen on the PCIe 16 GB board (`10de:15f8`). The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
+**State:** `nvidia-smi` works. CUDA does not run yet: a program hangs or fails when it creates its CUDA context, because by default the driver does not start the card's context controllers (FECS and GPCCS). With `gp100_signed_gr=1` in runtime mode the driver starts FECS and GPCCS with NVIDIA's signed firmware (see the firmware notes below), but CUDA still does not run. After such a program the card can stay blocked until a reboot. This was seen on the PCIe 16 GB board (`10de:15f8`). The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
 
 Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-running-driver). At this first open the kernel log (`dmesg | grep nvidia_rs`) can have these lines:
 
