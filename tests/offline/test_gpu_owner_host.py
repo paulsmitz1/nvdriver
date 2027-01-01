@@ -2052,11 +2052,16 @@ static void test_owner_lifecycle_and_diag_open(void)
     M.pm_has_resume_failed = false;
     assert(M.registered_misc->fops->open(&inode, &filp) == -EBUSY);
     assert(pci.pm_hold_count == 0);
-    /* Suspended WITH resume_failed -> allowed so recovery can run */
+    /* Suspended WITH resume_failed -> allowed so recovery can run. A direct
+     * open that finishes clears the handoff it may have set. */
     M.pm_has_resume_failed = true;
     filp.private_data = M.registered_misc;
+    int handoff_done_before = M.signed_gr_handoff_done_calls;
+    M.signed_gr_live = true;
     assert(M.registered_misc->fops->open(&inode, &filp) == 0);
     assert(M.first_open_calls == 1 && pci.pm_hold_count == 1);
+    assert(M.signed_gr_handoff_done_calls == handoff_done_before + 1);
+    assert(!M.signed_gr_live);
     assert(M.registered_misc->fops->release(&inode, &filp) == 0);
     assert(pci.pm_hold_count == 0);
     M.pm_is_suspended = false;
@@ -2344,9 +2349,6 @@ static void test_runtime_kthread_and_requests(void)
     assert(!nv_rs_gpu_owner_runtime_active(owner));
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
-
-    /* A direct open that finishes clears the handoff it may have set. */
-    assert(M.signed_gr_handoff_done_calls > 0);
 
     nv_rs_gpu_owner_remove(owner);
     assert(nv_rs_gpu_owner_pending() == 0);
