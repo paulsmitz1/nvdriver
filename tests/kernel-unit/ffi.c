@@ -2733,6 +2733,20 @@ u32 nv_rs_gm107_gddr5_profile(void) { return 0; }
 size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
 void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
 void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+static u32 fixture_gp100_hbm_log_mask;
+/* Bit `what` of every `nv_rs_gp100_hbm_log` call since the last take. */
+u32 fixture_gp100_hbm_log_take(void)
+{
+    u32 mask = fixture_gp100_hbm_log_mask;
+
+    fixture_gp100_hbm_log_mask = 0;
+    return mask;
+}
+void nv_rs_gp100_hbm_log(void *, u32 what, u32, u64, u64)
+{
+    if (what < 32)
+        fixture_gp100_hbm_log_mask |= 1u << what;
+}
 bool nv_rs_unlock_ada_tpc(void) { return false; }
 u32 nv_rs_ada_tpc_drop_ms(void) { return 335; }
 void nv_rs_ada_tpc_unlock_log(u32, uint8_t, u32, u32, u32, u32) {}

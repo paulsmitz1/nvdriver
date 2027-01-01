@@ -1084,6 +1084,41 @@ Existing entries keep their original numbers.
   (`runtime_hbm_startup`, `runtime_hbm_teardown`), `kernel-open/nvidia/gpu_owner.c` (`v100_hbm_ndiv`).
 - **Status:** open.
 
+### SD-5492b: a GP100's HBM2 clock can be raised above the factory clock (`p100_hbm_ndiv`)
+
+- **Stock:** 580.178.04 leaves the HBM2 PLL of a GP100 at the clock the VBIOS set, 715.5 MHz (NDIV 53) on a Tesla
+  P100 PCIe 12/16 GB (`0x15f7`, `0x15f8`) and SXM2 (`0x15f9`), NVIDIA's 1.4 Gbps, 732 GB/s datasheet clock.
+- **nvdriver:** with `p100_hbm_ndiv` (or `p100_hbm_ndiv_map`) set, the start of the GPU runtime writes the GP100
+  broadcast coefficient `0x9a1250` with the new NDIV (45..66, 13.5 MHz steps, 66 = 891 MHz), waits for the four
+  HBMPLL sites to lock and read back, and otherwise rolls back. Default `0` writes nothing. A sysfs write is not
+  applied live: it takes effect the next time the runtime starts.
+  - ECC: a raise above the factory clock needs `0x9a050c` bits 0 and 4 set. Bit 0 is what this driver reads as
+    "ECC on" and gates its FBPA SEC/DED polling on; bit 4 is what stock turns into the DRAM-ECC-enabled flag on a
+    physical GP100 (`_nv044317rm`, `gp100_ecc_state` of #5109). Both are needed until a stock P100 capture confirms
+    which one decides. It also needs FBPA ECC counters that read: their totals before the raise are logged and arm a
+    watch. Otherwise the start logs "raise refused" with the word and keeps the clock; lowering needs no ECC.
+  - At a raised clock the runtime worker compares the counters with the armed totals every second. The first new
+    single- or double-bit error is logged with the counts and the NDIV, and the binding is marked: no later start
+    raises it until the card is unbound or the module reloaded. The clock is not stepped down under load, because
+    GP100 has no engine quiesce for a PLL change (the GV100 one, SD-192, is not ported); the runtime stop puts the
+    factory clock back. The counts at the stop are logged too.
+  - Unload: the teardown writes back the baseline and reads it back; a failed restore is kept on the GPU object and
+    retried before anything else at the next start (as before). A clock found above 715.5 MHz on the boards above is
+    a raise an earlier load could not undo: the baseline restored is 715.5 MHz, and with `p100_hbm_ndiv=0` the start
+    puts 715.5 MHz back at once, the one case where the default writes the PLL. Other GP100 boards (Quadro GP100,
+    CMP 100-100) keep the clock they were found at.
+- **Why:** HBM2 bandwidth limits LLM token generation; the matrix measured +22% copy bandwidth and +7% 27B tok/s at
+  NDIV 62 (837 MHz) on two P100s (#1). ECC is what makes a raise checkable. Stepping the PLL under load without a
+  quiesce could corrupt more data than the error that triggered it.
+- **Stock's likely reason:** guess: NVIDIA validates each board at one memory clock.
+- **Suspect it when:** a P100 loaded with `p100_hbm_ndiv` shows new ECC counts, Xid 48/63/64, wrong results or a
+  memory clock above 715.5 MHz after `rmmod`; "raise refused: DRAM ECC is off" on a P100 that has ECC on in stock
+  (then bit 4 or bit 0 of `0x9a050c` is not what the driver thinks).
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`HbmArchProfile::ecc_guards_raise`, `GP100_DRAM_ECC_ENABLE_MASK`,
+  `HbmArchProfile::cap_stranded_baseline`, `known_gp100_factory_ndiv`, `HbmEccWatch`), `src/nvidia/kernel/adapter_start.rs`
+  (`apply_opt_in_gp100_hbm`, `check_gp100_hbm_ecc`), `kernel-open/nvidia/gpu_owner.c` (`p100_hbm_ndiv`, `nv_rs_gp100_hbm_log`).
+- **Status:** open.
+
 ---
 
 ### SD-5491: `nvdriver-tune` calibrates each GV100's HBM2 and P0 GPC clock and lowers it after faults

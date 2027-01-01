@@ -500,6 +500,9 @@ pub struct KernelGpu {
     gp104_mc_local_pair: AtomicU64,
     gp104_mc_local_mut_gen: AtomicU64,
     gp104_mc_local_reset_ev: AtomicBool,
+    // Set when the FBPA ECC counters rose while `p100_hbm_ndiv` had the GP100 HBM2 clock
+    // raised: no further raise on this binding (stock divergence SD-5492b).
+    gp100_hbm_ecc_tripped: AtomicBool,
     // Unrecovered legacy PCIe control baselines from a failed legacy BIF link-speed
     // cleanup (synchronized by `LegacyPcieRetentionGuard`), plus latched recovery identity
     // (PCIe DSN + 128-bit BAR0 silicon fuse UUID), monotonic binding generation, one-way
@@ -990,6 +993,17 @@ impl GpuLease {
                 let _ = retain_gp100_baseline_for_identity(id, dsn, (*self.raw.as_ptr()).boot.boot0, coeff.0);
             }
         }
+    }
+    /// Whether ECC errors were seen on this binding while its GP100 HBM2 clock was raised.
+    pub(crate) fn gp100_hbm_ecc_tripped(&self) -> bool {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and reads an atomic field.
+        unsafe { (*self.raw.as_ptr()).gp100_hbm_ecc_tripped.load(Ordering::Acquire) }
+    }
+    /// Records that ECC errors were seen at a raised GP100 HBM2 clock: later starts on this
+    /// binding do not raise it (stock divergence SD-5492b).
+    pub(crate) fn mark_gp100_hbm_ecc_tripped(&self) {
+        // SAFETY: `self` holds a live pinned lease to `KernelGpu` and writes an atomic field.
+        unsafe { (*self.raw.as_ptr()).gp100_hbm_ecc_tripped.store(true, Ordering::Release) };
     }
     /// Clears the retained GP100 HBMPLL baseline once hardware restore has been verified.
     pub(crate) fn clear_gp100_hbm_baseline(&self) {
@@ -1580,6 +1594,10 @@ impl LockedGpuRegisters {
             }
         }
         Ok(lease.gp100_hbm_baseline())
+    }
+    /// [`GpuLease::gp100_hbm_ecc_tripped`] of the GPU behind these registers.
+    pub(crate) fn gp100_hbm_ecc_tripped(&self) -> bool {
+        self.registers.gpu.gp100_hbm_ecc_tripped()
     }
     pub(crate) fn reserve_gp100_hbm_slot(&self) -> bool {
         // SAFETY: `self.registers.gpu` keeps `KernelGpu` alive; only immutable/atomic fields are read.
@@ -2568,6 +2586,7 @@ impl KernelGpu {
                 gp104_mc_local_pair: AtomicU64::new(0),
                 gp104_mc_local_mut_gen: AtomicU64::new(0),
                 gp104_mc_local_reset_ev: AtomicBool::new(false),
+                gp100_hbm_ecc_tripped: AtomicBool::new(false),
                 legacy_pcie_pending: UnsafeCell::new(empty_pending_legacy_pcie()),
                 legacy_pcie_owner_gen: NEXT_LEGACY_PCIE_OWNER_GEN.fetch_add(1, Ordering::Relaxed),
                 legacy_pcie_dsn: AtomicU64::new(0),
@@ -2852,6 +2871,10 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).gp104_mc_local_reset_ev),
                 self.gp104_mc_local_reset_ev,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).gp100_hbm_ecc_tripped),
+                self.gp100_hbm_ecc_tripped,
             );
             ptr::write(
                 ptr::addr_of_mut!((*storage).legacy_pcie_pending),
