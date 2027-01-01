@@ -5032,43 +5032,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             #[cfg(not(nv_rs_edu_guest))]
             if park_err.is_none() && profile.id == ChipId::Gp104 {
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        if !g.reserve_gp104_mc_baseline_slot() {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, 0x0300_0000 | 5);
-                            park_err = Some(-5);
-                        } else {
-                            match enable_gp104_mc_engines_with_io(&mut McRegisters(&mut g)) {
-                                Ok(pair) => {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD, pair.1);
-                                    if pair.0 == pair.1 && lease.gp104_mc_baseline().is_none() {
-                                        g.release_unused_gp104_mc_baseline_slot();
-                                    } else {
-                                        g.record_gp104_mc_baseline(pair.0, pair.1);
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Some((saved_pmc, loaded_pmc)) = err.pending_restore {
-                                        g.record_gp104_mc_baseline(saved_pmc, loaded_pmc);
-                                    } else if lease.gp104_mc_baseline().is_none() {
-                                        g.release_unused_gp104_mc_baseline_slot();
-                                    }
-                                    let tag = if err.rollback_failed { 0x0100_0000 } else { 0 };
-                                    nv_rs_bringup_note(
-                                        pci,
-                                        NOTE_LEGACY_MC_LOAD_FAIL,
-                                        tag | ((-err.errno) as u32),
-                                    );
-                                    park_err = Some(err.errno);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32);
-                        park_err = Some(err);
-                    }
-                }
+                park_err = gp104_mc_load(pci, lease);
             }
             // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` and
             // `mc_load::load` finish; arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries
@@ -5497,6 +5461,81 @@ impl SignedState {
 #[cfg(not(nv_rs_edu_guest))]
 type SignedSlot = crate::ga10x_gsp::Heap<SignedState>;
 
+/// GP104 `OBJMC` `StateLoad` after the PMU I2C start (#5271), out of line so its frame stays
+/// off `boot_maxwell_pascal_pre_gsp_inner`'s (integration/all: that frame was over 1024 bytes).
+/// Returns the error to park with, `None` on success.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mc_load(pci: *mut core::ffi::c_void, lease: &GpuLease) -> Option<i32> {
+    // SAFETY: the runtime start holds `lease`, and no register guard is held here.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if !g.reserve_gp104_mc_baseline_slot() {
+                // SAFETY: `pci` is kept live by `lease`.
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, 0x0300_0000 | 5) };
+                return Some(-5);
+            }
+            {
+                match enable_gp104_mc_engines_with_io(&mut McRegisters(&mut g)) {
+                    Ok(pair) => {
+                        // SAFETY: `pci` is kept live by `lease`.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD, pair.1) };
+                        if pair.0 == pair.1 && lease.gp104_mc_baseline().is_none() {
+                            g.release_unused_gp104_mc_baseline_slot();
+                        } else {
+                            g.record_gp104_mc_baseline(pair.0, pair.1);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some((saved_pmc, loaded_pmc)) = err.pending_restore {
+                            g.record_gp104_mc_baseline(saved_pmc, loaded_pmc);
+                        } else if lease.gp104_mc_baseline().is_none() {
+                            g.release_unused_gp104_mc_baseline_slot();
+                        }
+                        let tag = if err.rollback_failed { 0x0100_0000 } else { 0 };
+                        // SAFETY: `pci` is kept live by `lease`.
+                        unsafe {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, tag | ((-err.errno) as u32))
+                        };
+                        return Some(err.errno);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            // SAFETY: `pci` is kept live by `lease`.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32) };
+            return Some(err);
+        }
+    }
+    None
+}
+
+/// `raw.read()` in `u64` words: a plain move of a `SignedState` is lowered to `memcpy`.
+///
+/// # Safety
+/// As [`core::ptr::read`]; `raw` is a heap slot, so it is 8-byte aligned.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn read_signed_state(raw: *mut SignedState) -> SignedState {
+    let mut out = core::mem::MaybeUninit::<SignedState>::uninit();
+    // SAFETY: the caller's contract; `out` is a separate stack slot.
+    unsafe {
+        copy_words_u64_volatile(out.as_mut_ptr(), raw);
+        out.assume_init()
+    }
+}
+
+/// `raw.write(state)` in `u64` words, for the same reason as [`read_signed_state`].
+///
+/// # Safety
+/// As [`core::ptr::write`]; `raw` is a heap slot, so it is 8-byte aligned.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn write_signed_state(raw: *mut SignedState, state: SignedState) {
+    let state = core::mem::ManuallyDrop::new(state);
+    // SAFETY: the caller's contract; `state` is not dropped here.
+    unsafe { copy_words_u64_volatile(raw, &*state) };
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn new_signed_slot(state: SignedState) -> Option<SignedSlot> {
@@ -5505,7 +5544,9 @@ fn new_signed_slot(state: SignedState) -> Option<SignedSlot> {
     unsafe {
         let mut storage =
             crate::ga10x_gsp::Heap::<core::mem::MaybeUninit<SignedState>>::zeroed()?;
-        storage.get().as_mut_ptr().write(state);
+        // In words: a plain move of the state is lowered to `memcpy` in the kernel object.
+        let state = core::mem::ManuallyDrop::new(state);
+        copy_words_u64_volatile(storage.get().as_mut_ptr(), &*state);
         crate::ga10x_gsp::Heap::from_raw(storage.into_raw().cast())
     }
 }
@@ -5555,13 +5596,14 @@ fn start_signed_slot(
 ) -> Result<u32, i32> {
     let slot = signed.take().ok_or(-22)?;
     let raw = slot.into_raw();
-    // SAFETY: `raw` is the live, initialized allocation of `slot`.
-    let state = unsafe { raw.read() };
+    // SAFETY: `raw` is the live, initialized allocation of `slot`; the words are moved out, and
+    // the allocation is written again or freed below.
+    let state = unsafe { read_signed_state(raw) };
     let firmware = match state {
         SignedState::Firmware(firmware) => firmware,
         other => {
             // SAFETY: writes the moved value back into the same allocation.
-            unsafe { raw.write(other) };
+            unsafe { write_signed_state(raw, other) };
             // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.
             *signed = unsafe { crate::ga10x_gsp::Heap::from_raw(raw) };
             return Err(-22);
@@ -5577,7 +5619,7 @@ fn start_signed_slot(
     };
     let main = started.ctx_size;
     // SAFETY: `raw` is the same live allocation, uninitialized since `raw.read`.
-    unsafe { raw.write(SignedState::Running(started)) };
+    unsafe { write_signed_state(raw, SignedState::Running(started)) };
     // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.
     *signed = unsafe { crate::ga10x_gsp::Heap::from_raw(raw) };
     Ok(main)
@@ -5589,8 +5631,8 @@ fn start_signed_slot(
 fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<(), i32> {
     let signed_gr = signed.and_then(|slot| {
         let raw = slot.into_raw();
-        // SAFETY: `raw` is the live, initialized allocation of `slot`.
-        let state = unsafe { raw.read() };
+        // SAFETY: `raw` is the live, initialized allocation of `slot`; it is freed right after.
+        let state = unsafe { read_signed_state(raw) };
         // The value was moved out, so only the allocation is left to free.
         crate::ga10x_gsp::free(raw.cast::<u8>());
         match state {

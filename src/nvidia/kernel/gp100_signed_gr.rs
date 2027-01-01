@@ -665,9 +665,8 @@ pub(super) struct SignedGr {
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
-    /// The open-loop core clock (`gp100_open_loop`), from the start until [`retire`]. On the heap:
-    /// inline it makes `SignedState` 200 bytes, which the kernel build moves with `memcpy`.
-    clocks: Option<Heap<Clocks>>,
+    /// The open-loop core clock (`gp100_open_loop`), from the start until [`retire`].
+    clocks: Clocks,
 }
 
 impl SignedGr {
@@ -877,7 +876,7 @@ pub(super) fn start(
     #[cfg(test)]
     if tests::start_works() {
         let mut started = tests::running(firmware);
-        started.clocks = Clocks::find(guard).on_heap();
+        started.clocks = Clocks::find(guard);
         return Ok(started);
     }
     let failed = |failed: Failed| report(pci, failed);
@@ -937,7 +936,7 @@ pub(super) fn start(
         firmware,
         unload_image: buffers.unload,
         session,
-        clocks: Clocks::find(guard).on_heap(),
+        clocks: Clocks::find(guard),
     })
 }
 
@@ -1002,9 +1001,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
     }
     // A voltage that changed or does not read is no voltage to run a raised clock at.
     let trusted = result.is_ok() && !session.distrusted() && !session.unreadable();
-    if let Some(clocks) = gr.clocks.as_mut() {
-        clocks.get().tick(&mut guard, trusted);
-    }
+    gr.clocks.tick(&mut guard, trusted);
 }
 
 /// What a check while the card is in use tells the log. `again`: an earlier one has found something
@@ -1039,7 +1036,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
     } = gr;
     // The clocks go back to the VBIOS's before the PMU is stopped. An error here does not keep the
     // falcons running: it is returned after the release.
-    let clocks = clocks.as_mut().map_or(Ok(()), |clocks| clocks.get().stop(guard, true));
+    let clocks = clocks.stop(guard, true);
     let session = session.get();
     // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
     let unload = firmware.unload_acr().ok();
@@ -1146,18 +1143,6 @@ pub(super) struct Clocks {
 }
 
 impl Clocks {
-    /// `self` in kernel heap memory. `None` when the allocation fails: nothing was written by
-    /// [`find`](Self::find), so the card simply keeps the VBIOS clocks.
-    fn on_heap(self) -> Option<Heap<Clocks>> {
-        // SAFETY: `MaybeUninit` takes the all-zero pattern; the storage holds a `Clocks` only
-        // after the value was written.
-        unsafe {
-            let mut storage = Heap::<core::mem::MaybeUninit<Clocks>>::zeroed()?;
-            storage.get().as_mut_ptr().write(self);
-            Heap::from_raw(storage.into_raw().cast())
-        }
-    }
-
     /// The controller of a card whose VBIOS words are where the VBIOS leaves them, or none. A word
     /// of somebody else, or of an earlier driver that left the clock raised, is refused and logged.
     fn find(guard: &mut LockedGpuRegisters) -> Self {
