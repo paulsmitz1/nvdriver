@@ -1845,7 +1845,11 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return true;
     }
     bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dwork, unsigned long delay) {
-        (void)wq; (void)delay;
+        if (delay == 0 && dwork) {
+            M.last_delayed_work = dwork;
+            return queue_work(wq, &dwork->work);
+        }
+        (void)wq;
         M.last_delayed_work = dwork;
         for (int i = 0; i < g_pending_dwork_count; i++)
             if (g_pending_dworks[i] == dwork) return false;
@@ -1896,6 +1900,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
                 ? g_pending_dworks[g_pending_dwork_count - 1]
                 : NULL;
         }
+        if (dwork && cancel_work_sync(&dwork->work))
+            found = true;
         return found;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }

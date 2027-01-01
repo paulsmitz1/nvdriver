@@ -1031,7 +1031,7 @@ static void nv_rs_vidmem_put_work_fn(struct work_struct *work)
 #endif
 	}
 }
-static DECLARE_WORK(nv_rs_vidmem_put_work, nv_rs_vidmem_put_work_fn);
+static DECLARE_DELAYED_WORK(nv_rs_vidmem_put_work, nv_rs_vidmem_put_work_fn);
 
 static void nv_rs_vidmem_put_dmabuf(struct nv_rs_vidmem_dmabuf_entry *entry)
 {
@@ -1049,8 +1049,8 @@ static void nv_rs_vidmem_put_dmabuf(struct nv_rs_vidmem_dmabuf_entry *entry)
 	}
 	spin_unlock_irqrestore(&nv_rs_vidmem_put_lock, flags);
 	if (need_queue)
-		queue_work(nv_rs_fence_wq ? nv_rs_fence_wq : NV_RS_SYSTEM_PERCPU_WQ,
-			   &nv_rs_vidmem_put_work);
+		queue_delayed_work(nv_rs_fence_wq ? nv_rs_fence_wq : NV_RS_SYSTEM_PERCPU_WQ,
+				   &nv_rs_vidmem_put_work, 0);
 }
 
 static atomic64_t nv_rs_vidmem_revoke_pass = ATOMIC64_INIT(0);
@@ -8265,11 +8265,7 @@ static void __exit nv_rs_drm_exit(void)
 	/* Cancel any pending inbound waits, armed semsurf timeout works, and drain deferred fence/dmabuf releases. */
 	nv_rs_cancel_pending_waits(NULL);
 	nv_rs_cancel_active_fences(NULL);
-#ifdef KBUILD_MODNAME
-	flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ);
-#else
-	flush_work(&nv_rs_vidmem_put_work);
-#endif
+	flush_delayed_work(&nv_rs_vidmem_put_work);
 	if (nv_rs_fence_wq) {
 		flush_workqueue(nv_rs_fence_wq);
 		nv_rs_fence_wq = NULL;
