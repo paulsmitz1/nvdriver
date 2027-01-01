@@ -682,6 +682,7 @@ HARNESS_C = r"""
 extern void *mock_param_allow_laptop_tgp_override(void);
 extern void *mock_param_v100_p0_volt_uv(void);
 extern void *mock_param_runtime_engines(void);
+extern void *mock_param_gp100_signed_gr(void);
 extern void *mock_param_firmware_provenance(void);
 extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_offset_mhz(void);
 extern void *mock_cb_arg_gpc_clk_offset_mhz(void);
@@ -2309,6 +2310,18 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_gpu_owner_runtime_stop(owner) == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
+
+    /* With gp100_signed_gr=0 no signed start can begin: shutdown quiesce
+     * returns before the cancellation takes the adapter's access mutex. */
+    *(bool *)mock_param_gp100_signed_gr() = false;
+    M.signed_gr_cancel = false;
+    M.signed_gr_cancel_calls = 0;
+    M.signed_gr_publish_cancel_calls = 0;
+    M.signed_gr_active_polls = 3;
+    nv_rs_gpu_owner_quiesce_signed_gr(owner);
+    assert(!M.signed_gr_cancel && M.signed_gr_cancel_calls == 0);
+    assert(M.signed_gr_active_polls == 3);
+    *(bool *)mock_param_gp100_signed_gr() = true;
 
     /* Shutdown quiesce posts cancellation and waits until the signed start leaves. */
     M.signed_gr_cancel = false;

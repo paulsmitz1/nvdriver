@@ -358,6 +358,8 @@ static void wait_for_completion(struct completion *c)
     c->done = true;
 }
 static int kthread_stop(struct task_struct *t) { (void)t; return 0; }
+/* The module parameter nv_rs_gpu_owner_quiesce_signed_gr reads. */
+static bool gp100_signed_gr = true;
 """
 
 CHECKS = r"""
@@ -536,6 +538,21 @@ int main(void)
     assert(pci_get_calls == 1 && pci_put_calls == 1);
     assert(power_get_calls == 1 && power_put_calls == 1);
     assert(!owner.runtime_lock.locked);
+
+    /* 7g. With gp100_signed_gr=0 no signed start can begin, so shutdown
+     *     quiesce returns at once: no cancellation (which takes the adapter's
+     *     access mutex), no wait, no worker stop. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    gp100_signed_gr = false;
+    signed_gr_active_polls = 4;
+    signed_gr_handoff_polls = 4;
+    signed_gr_live = true;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 0);
+    assert(signed_gr_active_polls == 4 && signed_gr_handoff_polls == 4);
+    assert(runtime_stop_calls == 0);
+    gp100_signed_gr = true;
 
     /* 7c. Shutdown quiesce posts cancellation and waits for an active signed
      *     start and its starter. Unrelated startup keeps the bounded stop: with

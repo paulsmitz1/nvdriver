@@ -2907,12 +2907,14 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
  * stop and join that worker while Bus Master is still enabled so the signed
  * firmware retires before shutdown clears Bus Master. Only a signed-GR start sets
  * the handoff or live flag: another GPU's startup leaves both clear and keeps the
- * bounded stop its deadline. */
+ * bounded stop its deadline. With gp100_signed_gr=0 (read-only, 0400) no signed
+ * start can begin in this load, so shutdown returns before the cancellation takes
+ * the adapter's access mutex, which runtime cleanup can hold across a DMA drain. */
 void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
 {
     unsigned int waited_ms = 0;
 
-    if (!owner || !owner->pci)
+    if (!owner || !owner->pci || !gp100_signed_gr)
         return;
     nv_rs_pci_cancel_signed_gr(owner->pci);
     while (nv_rs_pci_signed_gr_busy(owner->pci)) {
