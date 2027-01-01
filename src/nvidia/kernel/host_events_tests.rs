@@ -606,6 +606,131 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
     assert_eq!(e.pending.load(Ordering::Acquire), 0);
 }
 
+/// Without a healthy stall source nothing is enabled and nothing has failed: the non-stall sources
+/// decide. The success of the non-stall sources does not hide a stall enable that failed.
+#[test]
+fn a_missing_stall_source_and_a_failed_stall_enable_are_different_arm_results() {
+    use crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL;
+    use core::sync::atomic::AtomicI32;
+    unsafe extern "C" {
+        fn fixture_irq_regs(
+            model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+        );
+    }
+    static STALL: AtomicI32 = AtomicI32::new(0);
+    static NONSTALL: AtomicI32 = AtomicI32::new(0);
+    static ENABLED: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "C" fn unmask_stall(_: *mut c_void) -> i32 {
+        STALL.load(Ordering::Acquire)
+    }
+    unsafe extern "C" fn mask_stall(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn top_stall(_: *mut c_void, _: u32) -> u32 {
+        NONE
+    }
+    unsafe extern "C" fn thread_stall(_: *mut c_void, _: u32) {}
+    unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+        if write && off == u64::from(PMC_INTR_EN_SET_NONSTALL) {
+            let rc = NONSTALL.load(Ordering::Acquire);
+            if rc == 0 {
+                // SAFETY: the fixture supplies the register value for each write.
+                ENABLED.store(unsafe { *v }, Ordering::Release);
+            }
+            return rc;
+        }
+        if !write {
+            // SAFETY: the fixture passes a valid output word.
+            unsafe { *v = 0 };
+        }
+        0
+    }
+    let (owner, pci) = (0x6100usize as *mut c_void, 0x6200usize as *mut c_void);
+    struct Guard(*mut c_void);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            owner_closed(self.0);
+            // SAFETY: reverses the `fixture_irq_regs(Some(regs))` of the test.
+            unsafe { fixture_irq_regs(None) };
+        }
+    }
+    let entry = {
+        let _lock = EventsLock::acquire();
+        let entry = ENTRIES
+            .0
+            .iter()
+            // SAFETY: the tests run one at a time and no IRQ is bound to a free slot.
+            .find(|c| unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() })
+            .expect("free entry");
+        // SAFETY: as above, and `EventsLock` is held.
+        let e = unsafe { &mut *entry.get() };
+        e.owner = owner;
+        e.inner = Some(IrqCallbacks {
+            mask: mask_stall,
+            unmask: unmask_stall,
+            top: top_stall,
+            thread: thread_stall,
+        });
+        e.inner_ctx = core::ptr::null_mut();
+        e.pending.store(0, Ordering::Release);
+        e.stuck.store(0, Ordering::Release);
+        e.pci.store(pci, Ordering::Release);
+        entry
+    };
+    let _guard = Guard(owner);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(regs)) };
+    // SAFETY: the slot belongs to this test until the guard drops.
+    let e = unsafe { &*entry.get() };
+    const PGRAPH: u32 = 1 << 12;
+    for owner_arm in [false, true] {
+        // The stall result, the mask and result of the non-stall sources, the arm's result, what is on.
+        for (stall, mask, nonstall, expected, enabled) in [
+            (0, PGRAPH, 0, 0, PGRAPH),
+            (0, PGRAPH, -19, -19, 0),
+            (UNMASK_NO_HEALTHY_STALL, PGRAPH, 0, 0, PGRAPH),
+            (UNMASK_NO_HEALTHY_STALL, PGRAPH, -19, -19, 0),
+            (UNMASK_NO_HEALTHY_STALL, 0, 0, -5, 0),
+            (-5, PGRAPH, 0, -5, PGRAPH),
+            (-5, PGRAPH, -19, -19, 0),
+            (-5, 0, 0, -5, 0),
+        ] {
+            STALL.store(stall, Ordering::Release);
+            NONSTALL.store(nonstall, Ordering::Release);
+            ENABLED.store(0, Ordering::Release);
+            e.mask.store(mask, Ordering::Release);
+            e.on.store(false, Ordering::Release);
+            // SAFETY: the live slot from above.
+            let rc = unsafe { unmask_mode(entry.get().cast(), owner_arm) };
+            let case = (owner_arm, stall, mask, nonstall);
+            assert_eq!((rc, ENABLED.load(Ordering::Acquire)), (expected, enabled), "{case:?}");
+            assert_eq!(e.on.load(Ordering::Acquire), enabled != 0, "{case:?}");
+        }
+    }
+    // A successful stall-only arm with every non-stall source quarantined (mask 0) enables nothing,
+    // but publishes delivery and schedules the event an earlier interrupt left pending, on both arms.
+    unsafe extern "C" {
+        fn nv_rs_test_engine_events_later_calls() -> u32;
+    }
+    for owner_arm in [false, true] {
+        STALL.store(0, Ordering::Release);
+        NONSTALL.store(0, Ordering::Release);
+        ENABLED.store(0, Ordering::Release);
+        e.mask.store(0, Ordering::Release);
+        e.on.store(false, Ordering::Release);
+        e.pending.store(PGRAPH, Ordering::Release);
+        // SAFETY: reads a fixture counter.
+        let later = unsafe { nv_rs_test_engine_events_later_calls() };
+        // SAFETY: the live slot from above.
+        let rc = unsafe { unmask_mode(entry.get().cast(), owner_arm) };
+        assert_eq!((rc, ENABLED.load(Ordering::Acquire)), (0, 0), "{owner_arm}");
+        assert!(e.on.load(Ordering::Acquire), "{owner_arm}");
+        // SAFETY: reads a fixture counter.
+        assert_eq!(unsafe { nv_rs_test_engine_events_later_calls() }, later + 1, "{owner_arm}");
+        e.pending.store(0, Ordering::Release);
+    }
+}
+
     #[test]
     fn gp104_p4_top_mask_unmask_and_close() {
         use nv_rs_core::gpu::timeout::GpuId;
@@ -821,8 +946,111 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
         assert!(e.p4.is_none() && !e.p4_mask_dirty.load(Ordering::Acquire));
     }
 
-/// A free table slot of the GP102 chip for a direct call of the top half or the arm: the given non-stall mask, GR bit and CE0
-/// bit (`u32::MAX`: none), nothing stuck or pending.
+/// A PRI fault word: the sentinel of a failed BAR0/PCI read (bit 1 set, but not `u32::MAX`),
+/// e.g. `0xbadf_5002` from upstream b2b6ab73e. [`HostEvents::top`] must not treat it as
+/// interrupt status: no claim on `PMC_INTR_NONSTALL`, no acknowledge and no posted slot on a
+/// `GR` or `CE` status word.
+const PRI_FAULT: u32 = 0xbadf_5002;
+
+const FAULT_READ_ROWS: usize = 8;
+const FAULT_WRITE_ROWS: usize = 8;
+
+/// Register-model state of the `top()` PRI-fault tests (single-threaded; each test resets it).
+static FAULT_READ_OFF: [AtomicU32; FAULT_READ_ROWS] =
+    [const { AtomicU32::new(u32::MAX) }; FAULT_READ_ROWS];
+static FAULT_READ_VAL: [AtomicU32; FAULT_READ_ROWS] = [const { AtomicU32::new(0) }; FAULT_READ_ROWS];
+static FAULT_WRITE_OFF: [AtomicU32; FAULT_WRITE_ROWS] = [const { AtomicU32::new(0) }; FAULT_WRITE_ROWS];
+static FAULT_WRITE_VAL: [AtomicU32; FAULT_WRITE_ROWS] = [const { AtomicU32::new(0) }; FAULT_WRITE_ROWS];
+static FAULT_WRITE_COUNT: AtomicU32 = AtomicU32::new(0);
+/// How many times the stubbed stall top half claimed a valid `PMC_INTR_STALL` word.
+static STALL_CLAIMS: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" {
+    fn fixture_irq_regs(
+        model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+    );
+    fn nv_rs_test_fast_nonstall_reset();
+}
+
+fn fault_reset() {
+    for i in 0..FAULT_READ_ROWS {
+        FAULT_READ_OFF[i].store(u32::MAX, Ordering::Release);
+    }
+    FAULT_WRITE_COUNT.store(0, Ordering::Release);
+    STALL_CLAIMS.store(0, Ordering::Release);
+    // SAFETY: the fast-post model answers with the whole mask while unregistered (no waiter),
+    // so a posted slot lands in `pending` deterministically.
+    unsafe { nv_rs_test_fast_nonstall_reset() };
+}
+
+fn fault_read(off: u32, val: u32) {
+    let row = FAULT_READ_OFF
+        .iter()
+        .position(|o| o.load(Ordering::Relaxed) == u32::MAX)
+        .expect("free read row");
+    FAULT_READ_VAL[row].store(val, Ordering::Relaxed);
+    FAULT_READ_OFF[row].store(off, Ordering::Relaxed);
+}
+
+fn fault_writes() -> Vec<(u32, u32)> {
+    let n = usize::try_from(FAULT_WRITE_COUNT.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+    (0..n.min(FAULT_WRITE_ROWS))
+        .map(|i| {
+            (
+                FAULT_WRITE_OFF[i].load(Ordering::Relaxed),
+                FAULT_WRITE_VAL[i].load(Ordering::Relaxed),
+            )
+        })
+        .collect()
+}
+
+/// The last value written to `off`, when anything was written there.
+fn fault_written(off: u32) -> Option<u32> {
+    fault_writes()
+        .into_iter()
+        .rev()
+        .find(|(o, _)| *o == off)
+        .map(|(_, v)| v)
+}
+
+unsafe extern "C" fn fault_regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+    if write {
+        let n = FAULT_WRITE_COUNT.fetch_add(1, Ordering::Relaxed);
+        if n < FAULT_WRITE_ROWS as u32 {
+            let i = usize::try_from(n).unwrap();
+            FAULT_WRITE_OFF[i].store(off as u32, Ordering::Relaxed);
+            // SAFETY: the fixture supplies the register value for each write.
+            FAULT_WRITE_VAL[i].store(unsafe { *v }, Ordering::Relaxed);
+        }
+        return 0;
+    }
+    // SAFETY: the fixture passes a valid output word.
+    let out = unsafe { &mut *v };
+    *out = 0;
+    for i in 0..FAULT_READ_ROWS {
+        if FAULT_READ_OFF[i].load(Ordering::Relaxed) == off as u32 {
+            *out = FAULT_READ_VAL[i].load(Ordering::Relaxed);
+            return 0;
+        }
+    }
+    0
+}
+
+/// Closes the owner of a `top_slot` test and removes its register model on drop.
+struct TopGuard(usize);
+
+impl Drop for TopGuard {
+    fn drop(&mut self) {
+        owner_closed(self.0 as *mut c_void);
+        // SAFETY: reverses the `fixture_irq_regs(Some(fault_regs))` of the test.
+        unsafe { fixture_irq_regs(None) };
+    }
+}
+
+/// Takes a free table slot for a direct [`HostEvents::top`] call: the GP102 chip (`gr_ack` 2),
+/// the given non-stall mask, GR bit (`u32::MAX` disables it) and CE0 bit (`u32::MAX` disables
+/// it), nothing stuck or pending. The stubbed stall context of the two-half tests is a `pci`
+/// token the test passes as `inner_ctx`.
 fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut HostEvents {
     let idx = ENTRIES
         .0
@@ -847,6 +1075,257 @@ fn top_slot(owner: usize, pci: usize, mask: u32, gr_bit: u32, ce0: u32) -> *mut 
     }
     e.inner_is_live_irq = false;
     e
+}
+
+/// GR and CE0 share PMC bit 12 and only one of them has an event: that one is acknowledged and
+/// posted, and the bit is not quarantined for the other's empty status. Both orders.
+#[test]
+fn top_shared_gr_and_ce_bit_is_not_masked_when_one_source_clears() {
+    for (gr, ce, slot, owner) in [(2, 0, 1u32, 0x7a00usize), (0, 2, 1 << 1, 0x7a40)] {
+        fault_reset();
+        fault_read(PMC_INTR_NONSTALL, 1 << 12);
+        fault_read(0x40_0120, gr);
+        fault_read(0x10_4410, ce);
+        // SAFETY: a static register model, removed by the guard.
+        unsafe { fixture_irq_regs(Some(fault_regs)) };
+        let _guard = TopGuard(owner);
+        let e = top_slot(owner, owner + 0x100, 1 << 12, 12, 12);
+        // SAFETY: the slot belongs to this test until the guard drops.
+        let e = unsafe { &*e };
+        assert!(e.top(), "{gr} {ce}");
+        assert_eq!(e.pending.load(Ordering::Acquire), slot, "{gr} {ce}");
+        assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), None, "{gr} {ce}: nothing masked");
+        assert_eq!(e.stuck.load(Ordering::Acquire) & 1 << 12, 0, "{gr} {ce}");
+        assert_ne!(e.mask.load(Ordering::Acquire) & 1 << 12, 0, "{gr} {ce}");
+        e.pending.store(0, Ordering::Release);
+    }
+    // Both empty: the bit is quarantined.
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, 1 << 12);
+    // SAFETY: as above.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7a80);
+    let e = top_slot(0x7a80, 0x7b80, 1 << 12, 12, 12);
+    // SAFETY: as above.
+    assert!(unsafe { (*e).top() });
+    assert_eq!(fault_written(PMC_INTR_EN_CLEAR_NONSTALL), Some(1 << 12));
+}
+
+/// A PRI fault word on `PMC_INTR_NONSTALL` claims nothing: its bit 1 matches the mask, but a
+/// failed BAR0 read is not an interrupt (upstream b2b6ab73e).
+#[test]
+fn top_rejects_pri_fault_word_on_nonstall_status() {
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, PRI_FAULT);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7100);
+    let e = top_slot(0x7100, 0x7200, 1 << 1, 1, u32::MAX);
+    // SAFETY: the slot belongs to this test until the guard drops.
+    assert!(
+        !unsafe { (*e).top() },
+        "a faulted non-stall word claims nothing"
+    );
+    assert_eq!(fault_writes(), [], "a faulted non-stall word writes nothing");
+    // SAFETY: as above.
+    assert_eq!(unsafe { (*e).pending.load(Ordering::Acquire) }, 0);
+}
+
+/// A PRI fault word on `GR_NONSTALL_STATUS` (its bit 1 set matches the acknowledge mask): no W1C
+/// to `0x400120` and no posted event slot; the bit goes to the stuck/mask branch.
+#[test]
+fn top_rejects_pri_fault_word_on_gr_nonstall_status() {
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, 1 << 12);
+    fault_read(0x40_0120, PRI_FAULT);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7300);
+    let e = top_slot(0x7300, 0x7400, 1 << 12, 12, u32::MAX);
+    // SAFETY: the slot belongs to this test until the guard drops.
+    assert!(unsafe { (*e).top() }, "the non-stall interrupt is still claimed");
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { (*e).pending.load(Ordering::Acquire) },
+        0,
+        "a faulted GR status posts no event slot"
+    );
+    assert_eq!(fault_written(0x40_0120), None, "no W1C to a faulted GR status");
+    assert_eq!(
+        fault_written(PMC_INTR_EN_CLEAR_NONSTALL),
+        Some(1 << 12),
+        "the bit goes to the stuck/mask branch"
+    );
+    // SAFETY: as above.
+    assert_ne!(unsafe { (*e).stuck.load(Ordering::Acquire) } & (1 << 12), 0);
+    assert_eq!(unsafe { (*e).mask.load(Ordering::Acquire) } & (1 << 12), 0);
+}
+
+/// The same for a copy engine's `CE_INTR_STATUS`: no W1C to `0x104410`, no posted slot, the bit
+/// goes to the stuck/mask branch.
+#[test]
+fn top_rejects_pri_fault_word_on_ce_intr_status() {
+    fault_reset();
+    fault_read(PMC_INTR_NONSTALL, 1 << 13);
+    fault_read(0x10_4410, PRI_FAULT);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7500);
+    let e = top_slot(0x7500, 0x7600, 1 << 13, u32::MAX, 13);
+    // SAFETY: the slot belongs to this test until the guard drops.
+    assert!(unsafe { (*e).top() }, "the non-stall interrupt is still claimed");
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { (*e).pending.load(Ordering::Acquire) },
+        0,
+        "a faulted CE status posts no event slot"
+    );
+    assert_eq!(
+        fault_written(0x10_4410),
+        None,
+        "no W1C to a faulted CE status"
+    );
+    assert_eq!(
+        fault_written(PMC_INTR_EN_CLEAR_NONSTALL),
+        Some(1 << 13),
+        "the bit goes to the stuck/mask branch"
+    );
+    // SAFETY: as above.
+    assert_ne!(unsafe { (*e).stuck.load(Ordering::Acquire) } & (1 << 13), 0);
+    assert_eq!(unsafe { (*e).mask.load(Ordering::Acquire) } & (1 << 13), 0);
+}
+
+/// The two halves of the callback are independent: a faulted stall read does not discard a valid
+/// non-stall interrupt. The stubbed stall top half runs first and claims nothing on the fault
+/// word; the non-stall half still acknowledges GR and posts its slot.
+#[test]
+fn faulted_stall_read_keeps_a_valid_nonstall_interrupt() {
+    fault_reset();
+    fault_read(0x100, PRI_FAULT); // the stall status read faults
+    fault_read(0x140, 1 << 10);
+    fault_read(PMC_INTR_NONSTALL, 1 << 12);
+    fault_read(0x40_0120, 2);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7700);
+    let e = top_slot(0x7700, 0x7800, 1 << 12, 12, u32::MAX);
+    unsafe extern "C" fn stall_mask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_unmask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_thread(_: *mut c_void, _: u32) {}
+    unsafe extern "C" fn stall_top(ctx: *mut c_void, _: u32) -> u32 {
+        // The stall half of the production callback: `PMC_INTR_STALL` only; a fault claims nothing.
+        let raw = rd(ctx, 0x100);
+        if raw != 0 && !is_pri_fault_word(raw) {
+            STALL_CLAIMS.fetch_add(1, Ordering::Relaxed);
+            return HANDLED;
+        }
+        NONE
+    }
+    // SAFETY: the slot belongs to this test; the stub reads through its context as a `pci` token.
+    unsafe {
+        (*e).inner = Some(IrqCallbacks {
+            mask: stall_mask,
+            unmask: stall_unmask,
+            top: stall_top,
+            thread: stall_thread,
+        });
+        (*e).inner_ctx = 0x7800usize as *mut c_void;
+        // SAFETY: the entry is the static bound to this test, and the inner context stays live.
+        assert_eq!(
+            top(e.cast(), 0),
+            WAKE_THREAD,
+            "the valid non-stall interrupt wakes the thread despite the faulted stall read"
+        );
+    }
+    assert_eq!(STALL_CLAIMS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        fault_written(0x40_0120),
+        Some(2),
+        "the valid GR interrupt is acknowledged"
+    );
+    // SAFETY: as above.
+    assert_eq!(
+        unsafe { (*e).pending.load(Ordering::Acquire) } & 1,
+        1,
+        "the GR event slot is posted"
+    );
+    assert_eq!(
+        fault_written(PMC_INTR_EN_CLEAR_NONSTALL),
+        None,
+        "nothing is stuck"
+    );
+}
+
+/// The other direction: a valid stall with a faulted non-stall word still claims the stall (the
+/// stall half runs before [`HostEvents::top`]); the non-stall half claims nothing, and the stall
+/// bit still goes through the mask-and-recheck path of the callback.
+#[test]
+fn valid_stall_survives_a_faulted_nonstall_word() {
+    fault_reset();
+    fault_read(0x100, 1 << 10);
+    fault_read(0x140, 1 << 10);
+    fault_read(PMC_INTR_NONSTALL, PRI_FAULT);
+    // SAFETY: a static register model, removed by the guard.
+    unsafe { fixture_irq_regs(Some(fault_regs)) };
+    let _guard = TopGuard(0x7900);
+    let e = top_slot(0x7900, 0x7a00, 1 << 12, 12, u32::MAX);
+    unsafe extern "C" fn stall_mask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_unmask(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn stall_thread(_: *mut c_void, _: u32) {}
+    unsafe extern "C" fn stall_top(ctx: *mut c_void, _: u32) -> u32 {
+        let raw = rd(ctx, 0x100);
+        if raw != 0 && !is_pri_fault_word(raw) {
+            STALL_CLAIMS.fetch_add(1, Ordering::Relaxed);
+            return HANDLED;
+        }
+        NONE
+    }
+    // SAFETY: the slot belongs to this test; the stub reads through its context as a `pci` token.
+    unsafe {
+        (*e).inner = Some(IrqCallbacks {
+            mask: stall_mask,
+            unmask: stall_unmask,
+            top: stall_top,
+            thread: stall_thread,
+        });
+        (*e).inner_ctx = 0x7a00usize as *mut c_void;
+        // SAFETY: the entry is the static bound to this test, and the inner context stays live.
+        assert_eq!(
+            top(e.cast(), 0),
+            HANDLED,
+            "the stall half still handles the interrupt"
+        );
+    }
+    assert_ne!(STALL_CLAIMS.load(Ordering::Relaxed), 0, "the stall half claimed the stall");
+    // SAFETY: the slot belongs to this test until the guard drops.
+    assert_eq!(
+        unsafe { (*e).pending.load(Ordering::Acquire) },
+        0,
+        "the faulted non-stall word posted no event slot"
+    );
+    assert_eq!(
+        fault_written(PMC_INTR_EN_CLEAR_NONSTALL),
+        None,
+        "the non-stall half claimed and masked nothing"
+    );
+    assert_eq!(
+        fault_written(0x180),
+        Some(1 << 10),
+        "the still-pending stall bit goes through the mask-and-recheck path"
+    );
+    assert_eq!(
+        fault_written(0x160),
+        None,
+        "the stall bit is still pending, so nothing clears it"
+    );
 }
 
 /// The ordinary arm takes the top half's exclusion (`owner->top_lock`) across the mask snapshot

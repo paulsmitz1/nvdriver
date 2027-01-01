@@ -27,7 +27,8 @@ use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{self, Workspace},
     gp100_acr::{AcrFirmware, LoadRecords},
-    gp100_gr_init, gp100_inforom,
+    gp100_gr_init::{self, Topology},
+    gp100_inforom,
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -36,6 +37,7 @@ use nv_rs_core::gpu::{
         pmu::debug_mode,
         Error, Host, Session, Stage,
     },
+    gr_golden::GoldenRegions,
     gr_netlist::{self, Netlist},
     pmu_fbq::Transport,
     vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
@@ -122,8 +124,11 @@ const ACR_BYTES: usize = 0x304c;
 const NETLIST_BYTES: usize = 0x2_0000;
 /// Room for a decoded record of the region; the largest is the PMU's image with 0x2d000 bytes.
 const REGION_RECORD_BYTES: usize = 0x4_0000;
-/// The netlist region `sw_non_ctx_load`.
+/// The netlist regions `sw_bundle_init`, `sw_ctx_load`, `sw_non_ctx_load` and `sw_method_init`.
+const REGION_BUNDLE_INIT: u32 = 4;
+const REGION_CTX: u32 = 5;
 const REGION_NONCTX: u32 = 6;
+const REGION_METHOD_INIT: u32 = 7;
 const PMU_HWCFG: u32 = 0x10_a108;
 
 impl Host for LockedGpuRegisters {
@@ -646,17 +651,33 @@ pub(super) struct SignedGr {
     /// Bytes of FECS's main context image.
     pub ctx_size: u32,
     sizes: ContextSizes,
+    topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
 }
 
 impl SignedGr {
-    /// The one line of a start that worked. It says that CUDA does not run all the same.
+    /// The one line of a start that worked.
     pub(super) fn log_running(&self, pci: *mut c_void) {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
         unsafe { nv_rs_gp100_signed_gr_log(pci, main, zcull, pm) };
+    }
+
+    pub(super) fn topology(&self) -> &Topology {
+        self.topology.as_ref()
+    }
+
+    /// The input of `gr_golden::gp100`: the geometry with `sw_ctx_load`, `sw_bundle_init` and
+    /// `sw_method_init`. A list that the netlist does not have is empty, and the save refuses it.
+    pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
+        let records = &self.firmware.records;
+        let mut regions = self.topology().regions();
+        regions.sw_ctx_load = records.list(REGION_CTX);
+        regions.sw_bundle_init = records.list(REGION_BUNDLE_INIT);
+        regions.sw_method_init = records.list(REGION_METHOD_INIT);
+        regions
     }
 }
 
@@ -692,9 +713,13 @@ fn place(vram_bytes: u64, rom: impl FnMut(u64) -> Option<u32>) -> Result<Layout,
     let unreadable = (Prepare::RetiredPages, -5);
     let bytes = match gp100_inforom::read_pbl_checked_presence(rom, object) {
         gp100_inforom::BlockFsPblRead::FoundClean(bytes) => bytes,
-        gp100_inforom::BlockFsPblRead::AbsentInArea => return Ok(layout),
+        // Every outcome without a readable list is refused, including the
+        // confirmed-absent area: the layout has no retirement list to work
+        // from, and whether the memory is good would only show after the
+        // region is protected (SD-262).
         gp100_inforom::BlockFsPblRead::FoundFallback(_)
         | gp100_inforom::BlockFsPblRead::NotPresent
+        | gp100_inforom::BlockFsPblRead::AbsentInArea
         | gp100_inforom::BlockFsPblRead::Failed => return Err(unreadable),
     };
     let object = object.get(..bytes).ok_or(unreadable)?;
@@ -856,6 +881,8 @@ pub(super) fn start(
     let no_memory = || failed((Prepare::PmuFirmware, -12));
     let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
     let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
+    // SAFETY: `Topology` holds only integers, for which all zeros is a value.
+    let mut topology = unsafe { Heap::<Topology>::zeroed() }.ok_or_else(no_memory)?;
     let pmu = PmuFirmware {
         boot_vector,
         transport: transport.get(),
@@ -873,8 +900,7 @@ pub(super) fn start(
         },
     };
     let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        // The topology it read is for the golden context, which nothing makes yet.
-        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+        *topology.get() = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())
     });
     // A stop posted during the last step must not report a running engine.
@@ -892,6 +918,7 @@ pub(super) fn start(
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,
+        topology,
         firmware,
         unload_image: buffers.unload,
         session,
