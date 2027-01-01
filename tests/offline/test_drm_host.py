@@ -1167,6 +1167,8 @@ MOCK_HEADERS: dict[str, str] = {
 
         void mock_drm_reset(void);
         void mock_drm_assert_clean(void);
+        int mock_pending_work_count(void);
+        int mock_pending_dwork_count(void);
         void mock_run_delayed_work(struct delayed_work *dwork);
 
         /* Kernel & DRM mock declarations */
@@ -1723,18 +1725,46 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return was_pending;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
-    bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    int mock_pending_work_count(void) { return g_pending_work_count; }
+    int mock_pending_dwork_count(void) { return g_pending_dwork_count; }
+    static bool pending_work_remove(struct work_struct *work) {
+        if (!work) return false;
+        for (int i = 0; i < g_pending_work_count; i++) {
+            if (g_pending_works[i] == work) {
+                for (int j = i + 1; j < g_pending_work_count; j++)
+                    g_pending_works[j - 1] = g_pending_works[j];
+                g_pending_work_count--;
+                if (M.last_queued_work == work)
+                    M.last_queued_work = NULL;
+                return true;
+            }
+        }
+        return false;
+    }
+    bool flush_work(struct work_struct *work) {
+        if (pending_work_remove(work)) {
+            if (work->func)
+                work->func(work);
+            return true;
+        }
+        return false;
+    }
     bool flush_delayed_work(struct delayed_work *dwork) {
-        if (dwork && pending_dwork_remove(dwork)) {
+        bool was_pending = false;
+        if (!dwork)
+            return false;
+        if (pending_dwork_remove(dwork)) {
             if (M.last_delayed_work == dwork)
                 M.last_delayed_work = g_pending_dwork_count > 0
                     ? g_pending_dworks[g_pending_dwork_count - 1]
                     : NULL;
-            if (dwork->work.func)
-                dwork->work.func(&dwork->work);
+            was_pending = true;
         }
-        drain_pending_works();
-        return true;
+        if (pending_work_remove(&dwork->work))
+            was_pending = true;
+        if (was_pending && dwork->work.func)
+            dwork->work.func(&dwork->work);
+        return was_pending;
     }
 
     size_t copy_from_user(void *to, const void __user *from, size_t n) { memcpy(to, from, n); return 0; }
@@ -4245,6 +4275,67 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_drm_assert_clean();
     }
 
+    struct mock_counted_work {
+        struct work_struct work;
+        int runs;
+    };
+    struct mock_counted_dwork {
+        struct delayed_work dwork;
+        int runs;
+    };
+    static void mock_counted_work_cb(struct work_struct *w)
+    {
+        struct mock_counted_work *cw = container_of(w, struct mock_counted_work, work);
+        cw->runs++;
+    }
+    static void mock_counted_dwork_cb(struct work_struct *w)
+    {
+        struct mock_counted_dwork *cdw = container_of(w, struct mock_counted_dwork, dwork.work);
+        cdw->runs++;
+    }
+    static void test_flush_targets_only_requested_work(void)
+    {
+        mock_drm_reset();
+        M.run_work_inline = false;
+
+        struct mock_counted_work gpu0_w = { 0 };
+        struct mock_counted_work gpu1_w = { 0 };
+        gpu0_w.work.func = mock_counted_work_cb;
+        gpu1_w.work.func = mock_counted_work_cb;
+
+        assert(queue_work(NULL, &gpu0_w.work));
+        assert(queue_work(NULL, &gpu1_w.work));
+        assert(mock_pending_work_count() == 2);
+
+        assert(flush_work(&gpu0_w.work));
+        assert(gpu0_w.runs == 1);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_work_count() == 1);
+        assert(!flush_work(&gpu0_w.work));
+
+        struct mock_counted_dwork gpu0_dw = { 0 };
+        struct mock_counted_dwork gpu1_dw = { 0 };
+        gpu0_dw.dwork.work.func = mock_counted_dwork_cb;
+        gpu1_dw.dwork.work.func = mock_counted_dwork_cb;
+
+        assert(queue_delayed_work(NULL, &gpu0_dw.dwork, 1));
+        assert(queue_delayed_work(NULL, &gpu1_dw.dwork, 1));
+        assert(mock_pending_dwork_count() == 2);
+
+        assert(flush_delayed_work(&gpu0_dw.dwork));
+        assert(gpu0_dw.runs == 1);
+        assert(gpu1_dw.runs == 0);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_dwork_count() == 1);
+        assert(mock_pending_work_count() == 1);
+
+        assert(flush_work(&gpu1_w.work));
+        assert(flush_delayed_work(&gpu1_dw.dwork));
+        assert(gpu1_w.runs == 1);
+        assert(gpu1_dw.runs == 1);
+        mock_drm_assert_clean();
+    }
+
     int main(int argc, char **argv)
     {
         char buf[64] = { 0 };
@@ -4269,6 +4360,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_fb_dumb_atomic_and_connectors();
         else if (strcmp(name, "dpp_partners") == 0)
             test_dpp_partner_connectors();
+        else if (strcmp(name, "flush_targets_only") == 0)
+            test_flush_targets_only_requested_work();
         else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 2;
@@ -4362,6 +4455,9 @@ class DrmHostTests(unittest.TestCase):
 
     def test_dpp_partner_connectors(self) -> None:
         self._run_case("dpp_partners")
+
+    def test_flush_targets_only_requested_work(self) -> None:
+        self._run_case("flush_targets_only")
 
 
 if __name__ == "__main__":
