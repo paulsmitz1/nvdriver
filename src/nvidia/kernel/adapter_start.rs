@@ -62,6 +62,7 @@ unsafe extern "C" {
         to_ndiv: u32,
         lock_us: u32,
     );
+    fn nv_rs_gp100_hbm_log(pci: *mut core::ffi::c_void, what: u32, word: u32, sbe: u64, dbe: u64);
     fn nv_rs_gddr5x_timing_profile() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_gm107_elcg() -> u32;
@@ -4241,6 +4242,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         crate::devinit_bringup::gp104_framebuffer_facts,
     )?;
     run_legacy_pcie_gen_or_restore_memory_baselines(lease, pci, profile.id, &mut guard)?;
+    // The ECC watch of a raised GP100 HBM2 clock, checked by the runtime worker (SD-5492b).
+    let mut gp100_hbm_watch: Option<nv_rs_core::gpu::hbm_clock::HbmEccWatch> = None;
+    let mut gp100_hbm_ticks: u32 = 0;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -4257,8 +4261,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 Gp100HbmTuneOutcome::Unchanged => {
                     lease.release_unused_gp100_hbm_slot();
                 }
-                Gp100HbmTuneOutcome::Tuned { baseline } => {
+                Gp100HbmTuneOutcome::Tuned { baseline, watch } => {
                     lease.record_gp100_hbm_baseline(baseline);
+                    gp100_hbm_watch = watch;
                 }
                 Gp100HbmTuneOutcome::FailedUnverified { baseline } => {
                     lease.record_gp100_hbm_baseline(baseline);
@@ -4754,6 +4759,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
+                                if let Some(watch) = gp100_hbm_watch.as_mut() {
+                                    gp100_hbm_ticks += 1;
+                                    if gp100_hbm_ticks % GP100_HBM_ECC_CHECK_TICKS == 0 {
+                                        check_gp100_hbm_ecc(lease, pci, watch, false);
+                                    }
+                                }
                                 #[cfg(not(nv_rs_edu_guest))]
                                 if gp102_events_started {
                                     crate::gp102_events::recheck_parked_stall(pci);
@@ -4823,6 +4834,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 crate::rmapi_node::clear_live_ecc(pci);
             }
             let mut restore_err: Option<i32> = None;
+            if let Some(watch) = gp100_hbm_watch.as_mut() {
+                check_gp100_hbm_ecc(lease, pci, watch, true);
+            }
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
@@ -4958,6 +4972,8 @@ enum Gp100HbmTuneOutcome {
     Unchanged,
     Tuned {
         baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
+        /// Armed when the clock went above the factory clock (stock divergence SD-5492b).
+        watch: Option<nv_rs_core::gpu::hbm_clock::HbmEccWatch>,
     },
     FailedUnverified {
         baseline: nv_rs_core::gpu::hbm_clock::HbmCoeff,
@@ -6453,14 +6469,24 @@ fn restore_gm107_gddr5_timings(
 
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
 /// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+///
+/// Stock divergence SD-5492b, as on GV100: a raise above the factory clock needs DRAM ECC on
+/// (`0x9a050c`, [`HbmArchProfile::ecc_guards_raise`]) and FBPA ECC counters that read, whose
+/// poll before the raise arms the [`HbmEccWatch`] the runtime worker checks; a binding that saw
+/// ECC errors at a raised clock is not raised again. A clock found above the factory clock of a
+/// known board is a raise an earlier load did not undo: the baseline restored on unload is the
+/// factory clock, and with no request the start puts it back at once. Lowering needs no ECC.
+///
+/// [`HbmArchProfile::ecc_guards_raise`]: nv_rs_core::gpu::hbm_clock::HbmArchProfile::ecc_guards_raise
+/// [`HbmEccWatch`]: nv_rs_core::gpu::hbm_clock::HbmEccWatch
 #[inline(never)]
 fn apply_opt_in_gp100_hbm(
     pci: *mut core::ffi::c_void,
     guard: &mut LockedGpuRegisters,
 ) -> Gp100HbmTuneOutcome {
     use nv_rs_core::gpu::hbm_clock::{
-        effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, HbmArch, HbmUnlockStatus,
-        PROFILE_GP100,
+        effective_hbm_ndiv_for_bdf, set_hbm_ndiv_for_profile, survey_hbm_for_profile, HbmArch,
+        HbmUnlockStatus, FBPA_ECC_CONTROL, PROFILE_GP100,
     };
     let global_ndiv = unsafe { nv_rs_p100_hbm_ndiv() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
@@ -6470,7 +6496,7 @@ fn apply_opt_in_gp100_hbm(
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target = if map_len > 0
+    let requested = if map_len > 0
         && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) }
     {
         let slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
@@ -6480,9 +6506,64 @@ fn apply_opt_in_gp100_hbm(
     } else {
         global_ndiv as u8
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    let device_id = guard.device_id().ok();
+    #[cfg(nv_rs_edu_guest)]
+    let device_id: Option<u16> = None;
+    // A clock above the factory clock of a known board is a stranded raise.
+    let found = survey_hbm_for_profile(guard, &PROFILE_GP100);
+    let stranded = found.and_then(|base| {
+        PROFILE_GP100
+            .cap_stranded_baseline(base, device_id)
+            .map(|factory| (base, factory))
+    });
+    if let Some((base, _)) = stranded {
+        unsafe { nv_rs_gp100_hbm_log(pci, GP100_HBM_LOG_STRANDED, u32::from(base.ndiv()), 0, 0) };
+    }
+    let factory_ndiv = stranded.map(|(_, factory)| factory.ndiv());
+    // With no request, a stranded raise goes back to the factory clock.
+    let mut target = if requested == 0 { factory_ndiv.unwrap_or(0) } else { requested };
     if target == 0 {
         return Gp100HbmTuneOutcome::Unchanged;
     }
+    let clamped = target.clamp(PROFILE_GP100.min_ndiv, PROFILE_GP100.max_safe_ndiv);
+    let floor = factory_ndiv
+        .or(found.map(|base| base.ndiv()))
+        .unwrap_or(PROFILE_GP100.stock_ndiv);
+    let mut watch = None;
+    if clamped > floor {
+        let refused = if guard.gp100_hbm_ecc_tripped() {
+            Some((GP100_HBM_LOG_TRIPPED_BEFORE, 0))
+        } else {
+            let ecc_control =
+                nv_rs_core::gpu::registers::RegisterIo::read32(guard, FBPA_ECC_CONTROL)
+                    .unwrap_or(u32::MAX);
+            if !PROFILE_GP100.ecc_guards_raise(ecc_control) {
+                Some((GP100_HBM_LOG_ECC_OFF, ecc_control))
+            } else {
+                watch = arm_gp100_hbm_ecc_watch(guard);
+                match watch {
+                    Some(armed) => {
+                        let (sbe, dbe) = armed.armed_counts();
+                        unsafe { nv_rs_gp100_hbm_log(pci, GP100_HBM_LOG_BEFORE, 0, sbe, dbe) };
+                        None
+                    }
+                    None => Some((GP100_HBM_LOG_ECC_UNREAD, 0)),
+                }
+            }
+        };
+        if let Some((what, word)) = refused {
+            unsafe { nv_rs_gp100_hbm_log(pci, what, word, 0, 0) };
+            // Without a raise a stranded clock still goes back to the factory clock.
+            match factory_ndiv {
+                Some(factory) => target = factory,
+                None => return Gp100HbmTuneOutcome::Unchanged,
+            }
+        }
+    }
+    let restore_to = |from: nv_rs_core::gpu::hbm_clock::HbmCoeff| {
+        stranded.map_or(from, |(_, factory)| factory)
+    };
     match set_hbm_ndiv_for_profile(guard, &PROFILE_GP100, target, |us| unsafe {
         nv_rs_os_busy_us(us);
     }) {
@@ -6497,13 +6578,84 @@ fn apply_opt_in_gp100_hbm(
                     lock_us,
                 );
             }
-            Gp100HbmTuneOutcome::Tuned { baseline: from }
+            let raised = to.ndiv() > restore_to(from).ndiv();
+            Gp100HbmTuneOutcome::Tuned {
+                baseline: restore_to(from),
+                watch: watch.filter(|_| raised),
+            }
         }
+        // Already at the target: only a stranded clock has something to restore.
+        HbmUnlockStatus::AlreadyAtOrAbove { current } => match stranded {
+            Some((_, factory)) => Gp100HbmTuneOutcome::Tuned {
+                baseline: factory,
+                watch: watch.filter(|_| current.ndiv() > factory.ndiv()),
+            },
+            None => Gp100HbmTuneOutcome::Unchanged,
+        },
         HbmUnlockStatus::FailedUnverified { from } => {
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, from.0) };
-            Gp100HbmTuneOutcome::FailedUnverified { baseline: from }
+            Gp100HbmTuneOutcome::FailedUnverified {
+                baseline: restore_to(from),
+            }
         }
         _ => Gp100HbmTuneOutcome::Unchanged,
+    }
+}
+
+/// Polls the FBPA ECC counters before a GP100 HBM2 raise and arms the watch with them. Out of
+/// line so that the snapshot and the 256-byte BDF map of [`apply_opt_in_gp100_hbm`] never share
+/// a frame (the module gate bounds every frame at 1 KiB).
+#[inline(never)]
+fn arm_gp100_hbm_ecc_watch(
+    guard: &mut LockedGpuRegisters,
+) -> Option<nv_rs_core::gpu::hbm_clock::HbmEccWatch> {
+    let before =
+        nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(guard, GP100_HBM_ECC_PARTITIONS);
+    nv_rs_core::gpu::hbm_clock::HbmEccWatch::arm(&before)
+}
+
+/// `nv_rs_gp100_hbm_log` lines (stock divergence SD-5492b), as `gpu_owner.c` numbers them.
+const GP100_HBM_LOG_ECC_OFF: u32 = 1;
+const GP100_HBM_LOG_ECC_UNREAD: u32 = 2;
+const GP100_HBM_LOG_STRANDED: u32 = 3;
+const GP100_HBM_LOG_NEW_ERRORS: u32 = 4;
+const GP100_HBM_LOG_TRIPPED_BEFORE: u32 = 5;
+const GP100_HBM_LOG_BEFORE: u32 = 6;
+const GP100_HBM_LOG_AT_STOP: u32 = 7;
+/// Every FBPA partition: the watch polls the same set before the raise and after, and a partition
+/// that does not exist reads as a PRI fault and is left out of both.
+const GP100_HBM_ECC_PARTITIONS: u16 = 0xffff;
+/// The runtime worker checks the watch every fifth 200 ms tick.
+const GP100_HBM_ECC_CHECK_TICKS: u32 = 5;
+
+/// Compares the FBPA ECC counters with the [`HbmEccWatch`] of a raised GP100 HBM2 clock, and
+/// the first time they rose marks the binding so that no later start raises it (stock divergence
+/// SD-5492b). The clock is not changed under load here: GP100 has no engine quiesce for a PLL
+/// change, and the stop of the runtime puts the factory clock back. `stopping`: also log the
+/// counts of this last check. Out of line so the snapshot stays out of the worker's frame.
+///
+/// [`HbmEccWatch`]: nv_rs_core::gpu::hbm_clock::HbmEccWatch
+#[inline(never)]
+fn check_gp100_hbm_ecc(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    watch: &mut nv_rs_core::gpu::hbm_clock::HbmEccWatch,
+    stopping: bool,
+) {
+    use nv_rs_core::gpu::hbm_clock::{poll_fbpa_ecc_partitions, survey_hbm_for_profile, PROFILE_GP100};
+    // SAFETY: `lease` is the active runtime lease; the guard serializes the BAR0 reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let now = poll_fbpa_ecc_partitions(&mut regs, GP100_HBM_ECC_PARTITIONS);
+    let ndiv = survey_hbm_for_profile(&mut regs, &PROFILE_GP100).map_or(0, |c| u32::from(c.ndiv()));
+    drop(regs);
+    if let Some(trip) = watch.check(&now) {
+        lease.mark_gp100_hbm_ecc_tripped();
+        unsafe { nv_rs_gp100_hbm_log(pci, GP100_HBM_LOG_NEW_ERRORS, ndiv, trip.new_sbe, trip.new_dbe) };
+    }
+    if stopping {
+        unsafe { nv_rs_gp100_hbm_log(pci, GP100_HBM_LOG_AT_STOP, ndiv, now.total_sbe, now.total_dbe) };
     }
 }
 

@@ -82,7 +82,7 @@ pub const FBPA_ECC_CONTROL: u32 = 0x009a_050c;
 /// backoff acts on the FBPA SEC/DED counters; with ECC off they see no error, and a word read
 /// wrong at a too-fast clock reaches the program unnoticed. A failed read refuses as well.
 pub const fn dram_ecc_guards_raise(ecc_control: u32) -> bool {
-    !is_bus_error(ecc_control) && ecc_control & 1 != 0
+    PROFILE_GV100.ecc_guards_raise(ecc_control)
 }
 
 const LOCK_POLL_US: u32 = 20;
@@ -998,6 +998,72 @@ pub fn poll_gv100_fbpa_ecc(io: &mut impl RegisterIo) -> FbpaEccSnapshot {
     poll_fbpa_ecc_partitions(io, 0xffff)
 }
 
+/// Watches the FBPA SEC/DED totals of a card whose HBM2 clock an opt-in raised (GP100
+/// `p100_hbm_ndiv`, stock divergence SD-5492b). Armed from a poll taken before the raise, so an
+/// error the clock change itself causes counts too. A poll that read a different set of
+/// subpartitions than the armed one is skipped, so a partition that read once and not the next
+/// time is no error. A count that falls (the overflow bit, SD-120) is taken as the new base.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmEccWatch {
+    subp_mask: u32,
+    sbe: u64,
+    dbe: u64,
+    tripped: bool,
+}
+
+/// What [`HbmEccWatch::check`] found: the single- and double-bit errors since it was armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HbmEccTrip {
+    pub new_sbe: u64,
+    pub new_dbe: u64,
+}
+
+impl HbmEccWatch {
+    /// Arms the watch from `before`. `None` when no subpartition read: there is nothing to
+    /// compare with, and the caller must not raise.
+    pub const fn arm(before: &FbpaEccSnapshot) -> Option<Self> {
+        if before.valid_subp_mask == 0 {
+            return None;
+        }
+        Some(Self {
+            subp_mask: before.valid_subp_mask,
+            sbe: before.total_sbe,
+            dbe: before.total_dbe,
+            tripped: false,
+        })
+    }
+
+    /// The counts of the armed poll: `(sbe, dbe)`.
+    pub const fn armed_counts(&self) -> (u64, u64) {
+        (self.sbe, self.dbe)
+    }
+
+    /// Whether a check has found errors.
+    pub const fn tripped(&self) -> bool {
+        self.tripped
+    }
+
+    /// Compares `now` with the armed counts. Returns the new errors the first time any are
+    /// found and `None` before that and after.
+    pub fn check(&mut self, now: &FbpaEccSnapshot) -> Option<HbmEccTrip> {
+        if self.tripped || now.valid_subp_mask != self.subp_mask {
+            return None;
+        }
+        // A count that fell is the new base of that count only.
+        self.sbe = self.sbe.min(now.total_sbe);
+        self.dbe = self.dbe.min(now.total_dbe);
+        let trip = HbmEccTrip {
+            new_sbe: now.total_sbe - self.sbe,
+            new_dbe: now.total_dbe - self.dbe,
+        };
+        if trip.new_sbe == 0 && trip.new_dbe == 0 {
+            return None;
+        }
+        self.tripped = true;
+        Some(trip)
+    }
+}
+
 /// Polls the FBPA ECC partitions selected by `partition_mask` (bit `i` = partition `i`)
 /// across both subpartitions (`0x900000 + i*0x4000 + {0x478, 0x480, 0x488} + 4*s`).
 pub fn poll_fbpa_ecc_partitions(io: &mut impl RegisterIo, partition_mask: u16) -> FbpaEccSnapshot {
@@ -1294,12 +1360,11 @@ impl HbmSession {
         } else {
             STOCK_V100_NDIV
         };
-        if let (Some(base), Some(factory)) = (self.baseline, device_id.and_then(known_factory_ndiv))
-            && base.mdiv() == STOCK_MDIV
-            && base.pldiv() == STOCK_PLDIV
-            && base.ndiv() > factory
+        if let Some(capped) = self
+            .baseline
+            .and_then(|base| PROFILE_GV100.cap_stranded_baseline(base, device_id))
         {
-            self.baseline = Some(base.with_ndiv(factory));
+            self.baseline = Some(capped);
             return true;
         }
         false
@@ -2490,6 +2555,24 @@ pub const GP100_MIN_NDIV: u8 = 45;
 pub const GP100_MAX_SAFE_NDIV: u8 = 66;
 pub const GP100_BACKOFF_LADDER: [u8; 5] = [66, 62, 58, 55, GP100_STOCK_NDIV];
 
+/// The factory HBM2 NDIV of the GP100 boards whose memory clock is known: 715.5 MHz (53) on
+/// the Tesla P100 PCIe 12 GB (`0x15f7`), PCIe 16 GB (`0x15f8`) and SXM2 16 GB (`0x15f9`),
+/// NVIDIA's 1.4 Gbps / 732 GB/s datasheet clock. Other GP100 boards (Quadro GP100, CMP
+/// 100-100) are `None` and keep their surveyed clock (stock divergence SD-5492b).
+pub const fn known_gp100_factory_ndiv(device_id: u16) -> Option<u8> {
+    match device_id {
+        0x15f7..=0x15f9 => Some(GP100_STOCK_NDIV),
+        _ => None,
+    }
+}
+
+/// `NV_PFB_FBPA_ECC_CONTROL` (`0x9a050c`) bits that must both be set before a GP100 HBM2
+/// raise: bit 0 is what this driver takes as "ECC on" for the FBPA SEC/DED counters
+/// (`GpuFacts::ecc_control_register`), and bit 4 is what stock 580.178.04 turns into the
+/// DRAM-ECC-enabled flag on a physical GP100 (`_nv044317rm`, see `gp100_ecc_state`). Needing
+/// both fails closed while the live P100 values are not recorded (stock divergence SD-5492b).
+pub const GP100_DRAM_ECC_ENABLE_MASK: u32 = 0x11;
+
 /// GV100 active HBMPLL FBPA sites (`0..16`).
 pub const GV100_HBMPLL_SITES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -2629,6 +2712,54 @@ impl HbmArchProfile {
             i += 1;
         }
         None
+    }
+
+    /// The factory HBM2 NDIV of the board `device_id` ([`known_factory_ndiv`] on GV100,
+    /// [`known_gp100_factory_ndiv`] on GP100), or `None` where it is not known.
+    pub const fn known_factory_ndiv(&self, device_id: u16) -> Option<u8> {
+        match self.arch {
+            HbmArch::Gv100 => known_factory_ndiv(device_id),
+            HbmArch::Gp100 => known_gp100_factory_ndiv(device_id),
+            HbmArch::Ga100 => None,
+        }
+    }
+
+    /// The baseline the teardown writes back when the surveyed `base` is a stranded raise: a
+    /// clock above the factory clock of a known board with the profile's dividers, which an
+    /// earlier load raised and could not put back (its restore failed and the module was
+    /// unloaded, or it stopped without a teardown). Writing such a baseline back would leave
+    /// the card raised after this unload too (stock divergence SD-5492). `None`: keep `base`.
+    pub const fn cap_stranded_baseline(
+        &self,
+        base: HbmCoeff,
+        device_id: Option<u16>,
+    ) -> Option<HbmCoeff> {
+        let Some(device_id) = device_id else {
+            return None;
+        };
+        let Some(factory) = self.known_factory_ndiv(device_id) else {
+            return None;
+        };
+        if self.accepts_mdiv(base.mdiv())
+            && base.pldiv() == self.expected_pldiv
+            && base.ndiv() > factory
+        {
+            Some(base.with_ndiv(factory))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the `NV_PFB_FBPA_ECC_CONTROL` word `ecc_control` lets a raise above the
+    /// baseline go ahead: DRAM ECC on, so the FBPA SEC/DED counters see an error that a too-fast
+    /// clock makes (stock divergence SD-5492). A failed read refuses as well. GV100 needs bit
+    /// 0, GP100 [`GP100_DRAM_ECC_ENABLE_MASK`].
+    pub const fn ecc_guards_raise(&self, ecc_control: u32) -> bool {
+        let mask = match self.arch {
+            HbmArch::Gp100 => GP100_DRAM_ECC_ENABLE_MASK,
+            HbmArch::Gv100 | HbmArch::Ga100 => 1,
+        };
+        !is_bus_error(ecc_control) && ecc_control & mask == mask
     }
 }
 
@@ -5975,6 +6106,116 @@ pub(crate) mod tests {
         assert_eq!(
             def.record_quiesce_abort(HbmQuiesceAbortReason::PreWriteBusy),
             Some(1)
+        );
+    }
+
+    /// GP100 (stock divergence SD-5492): a raise needs bits 0 and 4 of `0x9a050c`, and a read
+    /// that failed refuses; GV100 still needs bit 0 only.
+    #[test]
+    fn a_gp100_raise_needs_both_dram_ecc_bits() {
+        assert!(PROFILE_GP100.ecc_guards_raise(0x11));
+        assert!(PROFILE_GP100.ecc_guards_raise(0x1011));
+        for word in [0, 0x1, 0x10, 0x1010, u32::MAX, 0xbadf_1100] {
+            assert!(!PROFILE_GP100.ecc_guards_raise(word), "{word:#x}");
+        }
+        assert!(PROFILE_GV100.ecc_guards_raise(0x1));
+        assert!(!PROFILE_GV100.ecc_guards_raise(0x10));
+    }
+
+    /// A Tesla P100 found above 715.5 MHz is a stranded raise: the factory NDIV 53 is the
+    /// baseline, with either MDIV a P100 reports. Unknown boards and no device ID keep it.
+    #[test]
+    fn a_stranded_p100_raise_is_capped_at_the_factory_clock() {
+        for device in [0x15f7, 0x15f8, 0x15f9] {
+            assert_eq!(
+                PROFILE_GP100.known_factory_ndiv(device),
+                Some(GP100_STOCK_NDIV)
+            );
+        }
+        let raised_mdiv2 = HbmCoeff(0x0001_3e02); // NDIV 62, MDIV 2
+        let raised_mdiv1 = HbmCoeff(0x0001_3e01); // NDIV 62, MDIV 1
+        assert_eq!(
+            PROFILE_GP100.cap_stranded_baseline(raised_mdiv2, Some(0x15f8)),
+            Some(HbmCoeff(0x0001_3502))
+        );
+        assert_eq!(
+            PROFILE_GP100.cap_stranded_baseline(raised_mdiv1, Some(0x15f8)),
+            Some(HbmCoeff(0x0001_3501))
+        );
+        let stock = HbmCoeff(0x0001_3502);
+        assert_eq!(
+            PROFILE_GP100.cap_stranded_baseline(stock, Some(0x15f8)),
+            None
+        );
+        assert_eq!(
+            PROFILE_GP100.cap_stranded_baseline(raised_mdiv2, None),
+            None
+        );
+        // CMP 100-100 and Quadro GP100: factory clock not known.
+        assert_eq!(
+            PROFILE_GP100.cap_stranded_baseline(raised_mdiv2, Some(0x15f0)),
+            None
+        );
+        assert_eq!(PROFILE_GP100.known_factory_ndiv(0x1db4), None);
+        // The shared helper keeps GV100 as before.
+        assert_eq!(
+            PROFILE_GV100.known_factory_ndiv(0x1db4),
+            Some(STOCK_V100_NDIV)
+        );
+        assert_eq!(
+            PROFILE_GV100.cap_stranded_baseline(HbmCoeff(0x0001_5202), Some(0x1db4)),
+            Some(HbmCoeff(0x0001_4102))
+        );
+    }
+
+    fn ecc_snapshot(mask: u32, sbe: u64, dbe: u64) -> FbpaEccSnapshot {
+        let mut snap = FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = mask;
+        snap.total_sbe = sbe;
+        snap.total_dbe = dbe;
+        snap
+    }
+
+    /// The ECC watch of a raised clock (stock divergence SD-5492): nothing read refuses the
+    /// raise, new single- or double-bit errors trip it once, a poll of other subpartitions is
+    /// skipped, and a count that fell is the new base.
+    #[test]
+    fn the_hbm_ecc_watch_trips_once_on_new_errors() {
+        assert_eq!(HbmEccWatch::arm(&ecc_snapshot(0, 0, 0)), None);
+
+        let mut watch = HbmEccWatch::arm(&ecc_snapshot(0xff, 3, 1)).unwrap();
+        assert_eq!(watch.armed_counts(), (3, 1));
+        assert_eq!(watch.check(&ecc_snapshot(0xff, 3, 1)), None);
+        // A partition that did not read this time: no comparison.
+        assert_eq!(watch.check(&ecc_snapshot(0x7f, 9, 9)), None);
+        assert!(!watch.tripped());
+        assert_eq!(
+            watch.check(&ecc_snapshot(0xff, 5, 1)),
+            Some(HbmEccTrip {
+                new_sbe: 2,
+                new_dbe: 0
+            })
+        );
+        assert!(watch.tripped());
+        assert_eq!(watch.check(&ecc_snapshot(0xff, 50, 50)), None);
+
+        let mut watch = HbmEccWatch::arm(&ecc_snapshot(0xff, 10, 0)).unwrap();
+        // The SBE count fell (overflow bit, SD-120) while a DBE came in.
+        assert_eq!(
+            watch.check(&ecc_snapshot(0xff, 2, 1)),
+            Some(HbmEccTrip {
+                new_sbe: 0,
+                new_dbe: 1
+            })
+        );
+        let mut watch = HbmEccWatch::arm(&ecc_snapshot(0xff, 10, 0)).unwrap();
+        assert_eq!(watch.check(&ecc_snapshot(0xff, 2, 0)), None);
+        assert_eq!(
+            watch.check(&ecc_snapshot(0xff, 3, 0)),
+            Some(HbmEccTrip {
+                new_sbe: 1,
+                new_dbe: 0
+            })
         );
     }
 }

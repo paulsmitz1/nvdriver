@@ -458,7 +458,7 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
 }
 static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
-MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");
+MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step, e.g. 62=837MHz). Applied when the GPU runtime starts; a sysfs write takes effect the next time it starts, not live. Raises need DRAM ECC on, ECC errors at a raised clock stop further raises on that card, the factory clock is restored on unload (SD-5492b, #1 #170)");
 u32 nv_rs_p100_hbm_ndiv(void) { return READ_ONCE(p100_hbm_ndiv); }
 static char p100_hbm_ndiv_map[256] = "";
 module_param_string(p100_hbm_ndiv_map, p100_hbm_ndiv_map, sizeof(p100_hbm_ndiv_map), 0644);
@@ -512,6 +512,46 @@ void nv_rs_hbm_clock_arch_log(u32 arch_id, u32 from_khz, u32 to_khz, u32 from_nd
             from_khz / 1000, (from_khz % 1000) / 100,
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
+}
+/*
+ * GP100 HBM2 raise guards (stock divergence SD-5492b). `what`: 1 = raise refused, DRAM ECC off
+ * (`word` = 0x9a050c); 2 = raise refused, the FBPA ECC counters do not read; 3 = a stranded raise
+ * (`word` = NDIV found) is taken back to the factory clock; 4 = new ECC errors at the raised clock
+ * (`word` = NDIV); 5 = raise refused after ECC errors on this card; 6 = ECC counts before the raise;
+ * 7 = ECC counts when the runtime stops.
+ */
+void nv_rs_gp100_hbm_log(struct nv_rs_pci *pci, u32 what, u32 word, u64 sbe, u64 dbe)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (!dev)
+        return;
+    switch (what) {
+    case 1:
+        dev_warn(dev, "GP100 HBM2 raise refused: DRAM ECC is off (0x9a050c=0x%08x, needs bits 0 and 4); p100_hbm_ndiv above 715.5 MHz is ignored (SD-5492b)\n", word);
+        break;
+    case 2:
+        dev_warn(dev, "GP100 HBM2 raise refused: the FBPA ECC counters do not read, so errors at a raised clock would not be seen (SD-5492b)\n");
+        break;
+    case 3:
+        dev_warn(dev, "GP100 HBM2 found raised (NDIV %u) with no record of it; the factory 715.5 MHz is the clock restored on unload (SD-5492b)\n", word);
+        break;
+    case 4:
+        dev_warn(dev, "GP100 HBM2: %llu new single-bit and %llu new double-bit ECC errors at NDIV %u since the raise; no further raise on this card until it is unbound, the clock goes back to 715.5 MHz when the runtime stops (SD-5492b)\n",
+                 sbe, dbe, word);
+        break;
+    case 5:
+        dev_warn(dev, "GP100 HBM2 raise refused: this card had ECC errors at a raised clock; unbind the card or reload the module to try again (SD-5492b)\n");
+        break;
+    case 6:
+        dev_info(dev, "GP100 HBM2 ECC counts before the raise: %llu single-bit, %llu double-bit\n", sbe, dbe);
+        break;
+    case 7:
+        dev_info(dev, "GP100 HBM2 ECC counts at the stop of the raised clock (NDIV %u): %llu single-bit, %llu double-bit\n", word, sbe, dbe);
+        break;
+    default:
+        break;
+    }
 }
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,
                                  u32 lock_us, u32 reason_mask)
