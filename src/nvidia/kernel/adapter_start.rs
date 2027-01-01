@@ -7957,7 +7957,8 @@ mod pm_verify_tests {
             assert_eq!(clock_words(), RAISED_CLOCKS);
             // 200 W over 150 W at every clock: down to the VBIOS's, and no lower.
             assert_eq!(run(&mut gr, 30, 150_000, 200_000).map(|n| n < 80), Some(true));
-            assert_eq!(run(&mut gr, 120, 150_000, 200_000), Some(32));
+            // About 7 s a rung (a 5 s window after the clock settled), 12 rungs, then one more window.
+            assert_eq!(run(&mut gr, 200, 150_000, 200_000), Some(32));
             let lines = log_lines();
             assert!(lines.contains("gp100_pwr_cap: over the power limit, the core clock is held lower"));
             assert!(lines.contains("gp100_pwr_cap: over the power limit at the clock of the VBIOS"));
