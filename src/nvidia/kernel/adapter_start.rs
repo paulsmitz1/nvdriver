@@ -4313,6 +4313,31 @@ fn unload_gm107_netlist_fecs(
     )
 }
 
+/// The empty ECC sample of [`poll_and_publish_legacy_fbpa_ecc`], out of line: a second
+/// `FbpaEccSnapshot` in that frame took it over 1024 bytes once #5002 added the LTC counts
+/// (integration/all).
+///
+/// # Safety
+/// `pci` is an active registered PCI token for this runtime.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn publish_empty_legacy_fbpa_ecc(pci: *mut core::ffi::c_void) {
+    let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    // SAFETY: the caller's contract.
+    unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+}
+
+/// The GP100 LTC half of the sample, out of line for the same reason.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_gp100_ltc_into(
+    regs: &mut LockedGpuRegisters,
+    partition_mask: u16,
+    ecc: &mut nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(regs, partition_mask, 0x3);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn poll_and_publish_legacy_fbpa_ecc(
@@ -4323,19 +4348,14 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
 ) {
     // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
     let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
-        let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
-        // SAFETY: `pci` is an active registered PCI token for this runtime.
-        unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+        // SAFETY: as below.
+        unsafe { publish_empty_legacy_fbpa_ecc(pci) };
         return;
     };
     let mut ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
     if poll_ltc {
         // GP100 LTC has two slices per active partition; other Pascal/GV100 never poll LTC.
-        ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(
-            &mut regs,
-            partition_mask,
-            0x3,
-        );
+        poll_gp100_ltc_into(&mut regs, partition_mask, &mut ecc);
     }
     drop(regs);
     // SAFETY: `pci` is an active registered PCI token for this runtime.
@@ -5003,16 +5023,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         Ok(session) => {
                             // stock divergence SD-5253: publish the saved golden GR context to LiveEngine.
                             #[cfg(not(nv_rs_edu_guest))]
-                            if let Some(handoff) = session.golden_gr_handoff() {
-                                // `_api` (ApiGuard above) holds the RM API lock across this
-                                // activation, and `pci` is kept live by `lease` (the enclosing
-                                // `unsafe` block's contract).
-                                let installed =
-                                    crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
-                                if !installed {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1);
-                                }
-                            }
+                            install_gp104_golden_gr(pci, &session);
                             Some(session)
                         }
                         Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
@@ -5511,6 +5522,28 @@ fn gp104_mc_load(pci: *mut core::ffi::c_void, lease: &GpuLease) -> Option<i32> {
     None
 }
 
+/// stock divergence SD-5253: publishes the golden GR context that the GP104 PMU I2C start saved
+/// to the `LiveEngine`. Out of line so the handoff (15 words) stays off
+/// `boot_maxwell_pascal_pre_gsp_inner`'s frame (integration/all: over 1024 bytes).
+///
+/// # Safety
+/// The RM API lock is held (the activation's `ApiGuard`) and no other lock; `pci` is live.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn install_gp104_golden_gr(
+    pci: *mut core::ffi::c_void,
+    session: &crate::gp104_pmu_i2c::Session,
+) {
+    if let Some(handoff) = session.golden_gr_handoff() {
+        // SAFETY: the caller's contract.
+        let installed = unsafe { crate::rmapi_node::install_legacy_golden_gr(pci, &handoff) };
+        if !installed {
+            // SAFETY: `pci` is live (the caller's contract).
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1) };
+        }
+    }
+}
+
 /// `raw.read()` in `u64` words: a plain move of a `SignedState` is lowered to `memcpy`.
 ///
 /// # Safety
@@ -5629,18 +5662,19 @@ fn start_signed_slot(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn retire_signed_slot(lease: &GpuLease, signed: Option<SignedSlot>) -> Result<(), i32> {
-    let signed_gr = signed.and_then(|slot| {
-        let raw = slot.into_raw();
-        // SAFETY: `raw` is the live, initialized allocation of `slot`; it is freed right after.
-        let state = unsafe { read_signed_state(raw) };
-        // The value was moved out, so only the allocation is left to free.
-        crate::ga10x_gsp::free(raw.cast::<u8>());
-        match state {
-            SignedState::Running(signed_gr) => Some(signed_gr),
-            SignedState::Firmware(_) => None,
-        }
-    });
-    retire_signed_gr(lease, signed_gr)
+    let Some(slot) = signed else {
+        return Ok(());
+    };
+    let raw = slot.into_raw();
+    // SAFETY: `raw` is the live, initialized allocation of `slot`; it is freed right after.
+    let state = unsafe { read_signed_state(raw) };
+    // The value was moved out, so only the allocation is left to free.
+    crate::ga10x_gsp::free(raw.cast::<u8>());
+    // Not through an `Option<SignedGr>`: that move of the running state is lowered to `memcpy`.
+    match state {
+        SignedState::Running(signed_gr) => retire_running_signed_gr(lease, signed_gr),
+        SignedState::Firmware(_) => Ok(()),
+    }
 }
 
 /// Releases what `gp100_signed_gr::start` holds.
@@ -5650,9 +5684,19 @@ fn retire_signed_gr(
     lease: &GpuLease,
     signed_gr: Option<crate::gp100_signed_gr::SignedGr>,
 ) -> Result<(), i32> {
-    let Some(signed_gr) = signed_gr else {
-        return Ok(());
-    };
+    match signed_gr {
+        Some(signed_gr) => retire_running_signed_gr(lease, signed_gr),
+        None => Ok(()),
+    }
+}
+
+/// [`retire_signed_gr`] of a running start.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn retire_running_signed_gr(
+    lease: &GpuLease,
+    signed_gr: crate::gp100_signed_gr::SignedGr,
+) -> Result<(), i32> {
     // SAFETY: process context, and the caller dropped its register guard.
     match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => crate::gp100_signed_gr::retire(&mut guard, signed_gr),
