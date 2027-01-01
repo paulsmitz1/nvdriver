@@ -1184,6 +1184,7 @@ MOCK_HEADERS: dict[str, str] = {
         void mock_rmapi_reset(void);
         void mock_rmapi_assert_clean(void);
         int mock_pending_work_count(void);
+        int mock_pending_dwork_count(void);
         void mock_flush_pending_works(void);
         bool mock_render_proc(const char *name, struct seq_file *seq);
         int mock_active_alloc_count(void);
@@ -1563,6 +1564,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     static void drain_pending_works(void) { drain_pending_works_force(false); }
     int mock_pending_work_count(void) { return g_pending_work_count; }
+    int mock_pending_dwork_count(void) { return g_pending_dwork_count; }
     void mock_flush_pending_works(void) {
         assert(M.active_spinlocks == 0 && M.active_mutex_locks == 0);
         drain_pending_works_force(true);
@@ -1905,30 +1907,37 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return found;
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
-    bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    bool flush_work(struct work_struct *work) {
+        if (work && cancel_work_sync(work)) {
+            if (work->func)
+                work->func(work);
+            return true;
+        }
+        return false;
+    }
     bool flush_delayed_work(struct delayed_work *dwork) {
-        if (dwork) {
-            bool was_pending = false;
-            for (int i = 0; i < g_pending_dwork_count; i++) {
-                if (g_pending_dworks[i] == dwork) {
-                    for (int j = i + 1; j < g_pending_dwork_count; j++)
-                        g_pending_dworks[j - 1] = g_pending_dworks[j];
-                    g_pending_dwork_count--;
-                    was_pending = true;
-                    break;
-                }
-            }
-            if (was_pending) {
-                if (M.last_delayed_work == dwork)
-                    M.last_delayed_work = g_pending_dwork_count > 0
-                        ? g_pending_dworks[g_pending_dwork_count - 1]
-                        : NULL;
-                if (dwork->work.func)
-                    dwork->work.func(&dwork->work);
+        bool was_pending = false;
+        if (!dwork)
+            return false;
+        for (int i = 0; i < g_pending_dwork_count; i++) {
+            if (g_pending_dworks[i] == dwork) {
+                for (int j = i + 1; j < g_pending_dwork_count; j++)
+                    g_pending_dworks[j - 1] = g_pending_dworks[j];
+                g_pending_dwork_count--;
+                was_pending = true;
+                break;
             }
         }
-        drain_pending_works();
-        return true;
+        if (M.last_delayed_work == dwork) {
+            M.last_delayed_work = g_pending_dwork_count > 0
+                ? g_pending_dworks[g_pending_dwork_count - 1]
+                : NULL;
+        }
+        if (cancel_work_sync(&dwork->work))
+            was_pending = true;
+        if (was_pending && dwork->work.func)
+            dwork->work.func(&dwork->work);
+        return was_pending;
     }
     void flush_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
 
@@ -3661,6 +3670,76 @@ TEST_HARNESS_C = textwrap.dedent(
         mock_rmapi_assert_clean();
     }
 
+    struct mock_counted_work {
+        struct work_struct work;
+        int runs;
+    };
+    struct mock_counted_dwork {
+        struct delayed_work dwork;
+        int runs;
+    };
+    static void mock_counted_work_cb(struct work_struct *w) {
+        struct mock_counted_work *cw = container_of(w, struct mock_counted_work, work);
+        cw->runs++;
+    }
+    static void mock_counted_dwork_cb(struct work_struct *w) {
+        struct mock_counted_dwork *cdw = container_of(w, struct mock_counted_dwork, dwork.work);
+        cdw->runs++;
+    }
+    static void test_flush_targets_only_requested_work(void) {
+        mock_rmapi_reset();
+        M.run_work_inline = false;
+
+        struct mock_counted_work gpu0_w = { 0 };
+        struct mock_counted_work gpu1_w = { 0 };
+        gpu0_w.work.func = mock_counted_work_cb;
+        gpu1_w.work.func = mock_counted_work_cb;
+
+        assert(queue_work(system_wq, &gpu0_w.work));
+        assert(queue_work(system_wq, &gpu1_w.work));
+        assert(mock_pending_work_count() == 2);
+
+        assert(flush_work(&gpu0_w.work));
+        assert(gpu0_w.runs == 1);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_work_count() == 1);
+        assert(!flush_work(&gpu0_w.work));
+
+        struct mock_counted_dwork gpu0_dw = { 0 };
+        struct mock_counted_dwork gpu1_dw = { 0 };
+        struct mock_counted_dwork gpu0_zero_dw = { 0 };
+        gpu0_dw.dwork.work.func = mock_counted_dwork_cb;
+        gpu1_dw.dwork.work.func = mock_counted_dwork_cb;
+        gpu0_zero_dw.dwork.work.func = mock_counted_dwork_cb;
+
+        assert(queue_delayed_work(system_wq, &gpu0_dw.dwork, 1));
+        assert(queue_delayed_work(system_wq, &gpu1_dw.dwork, 1));
+        assert(queue_delayed_work(system_wq, &gpu0_zero_dw.dwork, 0));
+        assert(mock_pending_dwork_count() == 2);
+        assert(mock_pending_work_count() == 2);
+
+        assert(flush_delayed_work(&gpu0_dw.dwork));
+        assert(gpu0_dw.runs == 1);
+        assert(gpu1_dw.runs == 0);
+        assert(gpu0_zero_dw.runs == 0);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_dwork_count() == 1);
+        assert(mock_pending_work_count() == 2);
+
+        assert(flush_delayed_work(&gpu0_zero_dw.dwork));
+        assert(gpu0_zero_dw.runs == 1);
+        assert(gpu1_dw.runs == 0);
+        assert(gpu1_w.runs == 0);
+        assert(mock_pending_dwork_count() == 1);
+        assert(mock_pending_work_count() == 1);
+
+        assert(flush_work(&gpu1_w.work));
+        assert(flush_delayed_work(&gpu1_dw.dwork));
+        assert(gpu1_w.runs == 1);
+        assert(gpu1_dw.runs == 1);
+        mock_rmapi_assert_clean();
+    }
+
     int main(void)
     {
         char name[64];
@@ -3684,6 +3763,8 @@ TEST_HARNESS_C = textwrap.dedent(
             test_pid_gpu_nice_and_console_helpers();
         } else if (strcmp(name, "gpu_node_class_or_misc") == 0) {
             test_gpu_node_class_device_or_misc_fallback();
+        } else if (strcmp(name, "flush_targets_only") == 0) {
+            test_flush_targets_only_requested_work();
         } else {
             fprintf(stderr, "unknown test case: %s\n", name);
             return 3;
@@ -3782,6 +3863,9 @@ class RmapiNodeHostTests(unittest.TestCase):
 
     def test_gpu_node_class_device_or_misc_fallback(self) -> None:
         self._run_case("gpu_node_class_or_misc")
+
+    def test_flush_targets_only_requested_work(self) -> None:
+        self._run_case("flush_targets_only")
 
 
 def _c_function(name: str) -> str:
