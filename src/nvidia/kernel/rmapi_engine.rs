@@ -47224,6 +47224,10 @@ mod tests {
     /// gets its Xid.
     #[test]
     fn a_pascal_poll_keeps_a_pfifo_error_until_it_can_report_it() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_alloc() -> *mut c_void;
+            fn nv_rs_test_irq_free_raw(irq: *mut c_void);
+        }
         const GPU: u32 = 0x0b00;
         let _lock = crate::rmapi_node::lock_test_engine_pool();
         for (intr, xid, context, chip) in [
@@ -47247,8 +47251,11 @@ mod tests {
             );
             let engine = pool.by_gpu_mut(GPU).unwrap();
             engine.arch_mode = EngineArchMode::Pascal(chip);
-            // Stands for the bound interrupt. The poll only looks whether there is one.
-            engine.irq_handle = mock.pci();
+            // Stands for the bound interrupt. A test IRQ slot, not a fake pointer: with #5011 the poll
+            // quiesces the handle around the MMU fault units (integration/all).
+            // SAFETY: a slot of the kernel-unit fixture, freed at the end of this pass.
+            let irq = unsafe { nv_rs_test_irq_alloc() };
+            engine.irq_handle = irq;
             mock.with(|m| {
                 m.plain_regs.extend([(0x2100, intr | 1 << 30), (0x2a00, 1)]);
                 m.plain_regs.extend([(0x25a0, 2), (0x254c, 0xa), (0x40_0100, 0), (0x40_9b00, 0x8000_0200)]);
@@ -47283,6 +47290,7 @@ mod tests {
                 let pool = &mut *crate::rmapi_node::test_engine_pool();
                 pool.by_gpu_mut(GPU).unwrap().irq_handle = core::ptr::null_mut();
                 pool.clear_test_engine();
+                nv_rs_test_irq_free_raw(irq);
             }
         }
     }
