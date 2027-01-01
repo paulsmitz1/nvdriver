@@ -677,6 +677,9 @@ pub(super) struct SignedGr {
 struct Held {
     session: Session,
     clocks: Clocks,
+    /// The board power cap over the raised clock (`gp100_pwr_cap`, stock divergence SD-NNNN). Not
+    /// in `Clocks`, which `raise_clocks` returns by value: the kernel must not copy it.
+    cap: Cap,
 }
 
 /// The open-loop clocks of the session (`gp100_gpc_ndiv`, stock divergence SD-5484).
@@ -689,8 +692,6 @@ struct Clocks {
     lowering: bool,
     /// The error the log showed last, so that a restore tried every 200 ms says it once.
     shown: Option<ClockError>,
-    /// The board power cap over the raised clock (`gp100_pwr_cap`, stock divergence SD-NNNN).
-    cap: Cap,
 }
 
 impl Clocks {
@@ -709,7 +710,8 @@ impl SignedGr {
     /// VBIOS's. Writes no register. Without a raised clock, or once the clocks only go back,
     /// there is nothing to cap.
     pub(super) fn cap_power(&mut self, pci: *mut c_void, sample: power_cap::Sample) {
-        let Clocks { clock, lowering, cap, .. } = &mut self.held.get().clocks;
+        let Held { clocks, cap, .. } = self.held.get();
+        let Clocks { clock, lowering, .. } = clocks;
         let Some(open) = clock.as_mut().filter(|_| !*lowering) else {
             return;
         };
@@ -1171,7 +1173,7 @@ pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
         // Only for a card that is marked as removed, and a removal waits for this worker first.
         return;
     };
-    let Held { session, clocks } = gr.held.get();
+    let Held { session, clocks, .. } = gr.held.get();
     let again = session.pmu_runs() && (session.distrusted() || session.unreadable());
     let result = secure_boot::check_in_use(&mut guard, session);
     let pci = guard.pci_token();
@@ -1217,7 +1219,7 @@ pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(),
         mut held,
         ..
     } = gr;
-    let Held { session, clocks } = held.get();
+    let Held { session, clocks, .. } = held.get();
     // The clocks go back before the PMU is stopped. An error here does not keep the falcons
     // running: it is returned after the release, and the log says it again.
     clocks.shown = None;
