@@ -1496,18 +1496,20 @@ struct nv_rs_rmapi_dma_map {
     u64 encoded[]; /* 0 = unmapped; otherwise (u64)dma_addr + 1 */
 };
 struct nv_rs_ext_release_work {
-    struct work_struct work;
+    struct list_head list;
     void (*release_fn)(void *priv);
     void *release_priv;
     struct module *release_owner;
 };
 
-static struct workqueue_struct *nv_rs_ext_release_wq;
+static DEFINE_SPINLOCK(nv_rs_ext_release_lock);
+static LIST_HEAD(nv_rs_ext_release_list);
+static bool nv_rs_ext_release_enabled;
+static void nv_rs_ext_release_drain_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_ext_release_work, nv_rs_ext_release_drain_fn);
 
-static void nv_rs_ext_release_work_fn(struct work_struct *work)
+static void nv_rs_ext_release_run_one(struct nv_rs_ext_release_work *rel)
 {
-    struct nv_rs_ext_release_work *rel =
-        container_of(work, struct nv_rs_ext_release_work, work);
     void (*fn)(void *) = rel->release_fn;
     void *priv = rel->release_priv;
     struct module *owner = rel->release_owner;
@@ -1517,6 +1519,63 @@ static void nv_rs_ext_release_work_fn(struct work_struct *work)
         fn(priv);
     if (owner)
         module_put(owner);
+}
+
+static void nv_rs_ext_release_drain_fn(struct work_struct *work)
+{
+    LIST_HEAD(batch);
+    struct nv_rs_ext_release_work *rel, *tmp;
+    unsigned long flags;
+
+    (void)work;
+    for (;;) {
+        spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+        list_splice_init(&nv_rs_ext_release_list, &batch);
+        spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+        if (list_empty(&batch))
+            break;
+        list_for_each_entry_safe(rel, tmp, &batch, list) {
+            list_del(&rel->list);
+            nv_rs_ext_release_run_one(rel);
+        }
+    }
+}
+
+static void nv_rs_ext_release_enqueue(struct nv_rs_ext_release_work *rel)
+{
+    unsigned long flags;
+    bool queued = false;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    if (nv_rs_ext_release_enabled) {
+        list_add_tail(&rel->list, &nv_rs_ext_release_list);
+        queue_delayed_work(NV_RS_SYSTEM_PERCPU_WQ, &nv_rs_ext_release_work, 0);
+        queued = true;
+    }
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+    if (!queued)
+        nv_rs_ext_release_run_one(rel);
+}
+
+static void nv_rs_ext_release_init(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    INIT_LIST_HEAD(&nv_rs_ext_release_list);
+    nv_rs_ext_release_enabled = true;
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+}
+
+static void nv_rs_ext_release_shutdown(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_ext_release_lock, flags);
+    nv_rs_ext_release_enabled = false;
+    spin_unlock_irqrestore(&nv_rs_ext_release_lock, flags);
+    flush_delayed_work(&nv_rs_ext_release_work);
+    nv_rs_ext_release_drain_fn(NULL);
 }
 
 struct nv_rs_rmapi_alloc {
@@ -1534,7 +1593,7 @@ struct nv_rs_rmapi_alloc {
     /* Pre-mapped DMA addresses owned externally (e.g. imported PRIME DMA-BUF sg_table
      * exported via DRM_IOCTL_NVIDIA_GEM_EXPORT_DMABUF_MEMORY). `pages[]` has 0 entries;
      * GPU DMA lookups read `external_dma_addrs[]` directly and final teardown defers
-     * `external_rel_work` onto `nv_rs_ext_release_wq` outside `nv_rs_rmapi_lock`. */
+     * `external_rel_work` onto `nv_rs_ext_release_work` outside `nv_rs_rmapi_lock`. */
     bool external_dma;
     /* `kernel_uc` is true whenever `cache` is uncached (1) or write-combined (2) and the kernel
      * direct-map attribute was changed away from WB (`set_pages_array_uc` or `set_pages_array_wc`),
@@ -5597,12 +5656,8 @@ static void nv_rs_rmapi_alloc_destroy(struct nv_rs_rmapi_alloc *alloc, u64 charg
         nv_rs_rmapi_release_charge(charge, user_pinned);
         if (sorted_charge)
             nv_rs_rmapi_uncharge_extra(sorted_charge, user_pinned);
-        if (rel) {
-            if (nv_rs_ext_release_wq)
-                queue_work(nv_rs_ext_release_wq, &rel->work);
-            else
-                nv_rs_ext_release_work_fn(&rel->work);
-        }
+        if (rel)
+            nv_rs_ext_release_enqueue(rel);
         return;
     }
     nv_rs_rmapi_alloc_unmap_dma(alloc);
@@ -6375,7 +6430,7 @@ extern u32 nv_rs_rmapi_reg_ext_user_pages(u32 client, u32 device, u32 handle,
  * Ownership contract:
  *  - Returns 0: ownership of `(release_fn, release_priv, release_owner)` has
  *    transferred to the RM memory object; `release_fn(release_priv)` followed
- *    by `module_put(release_owner)` will run on `nv_rs_ext_release_wq` when
+ *    by `module_put(release_owner)` will run on `nv_rs_ext_release_work` when
  *    the last RM reference drops.
  *  - Returns negative errno: caller retains ownership and must release them.
  */
@@ -6469,7 +6524,7 @@ int nv_rs_rmapi_register_external_sgt(u32 client, u32 device, u32 handle,
             nv_rs_rmapi_unreserve(count, true);
             return -ENOMEM;
         }
-        INIT_WORK(&rel_work->work, nv_rs_ext_release_work_fn);
+        INIT_LIST_HEAD(&rel_work->list);
         rel_work->release_fn = release_fn;
         rel_work->release_priv = release_priv;
         rel_work->release_owner = release_owner;
@@ -19284,23 +19339,17 @@ int nv_rs_rmapi_node_init(void)
     state = kvzalloc(nv_rs_rmapi_state_size(), GFP_KERNEL);
     if (!state)
         return -ENOMEM;
-    nv_rs_ext_release_wq = NV_RS_SYSTEM_PERCPU_WQ;
-    if (!nv_rs_ext_release_wq) {
-        kvfree(state);
-        return -ENOMEM;
-    }
+    nv_rs_ext_release_init();
     result = nv_rs_dmabuf_aer_init();
     if (result) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
     result = nv_rs_bar1_lost_init();
     if (result) {
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
@@ -19315,8 +19364,7 @@ int nv_rs_rmapi_node_init(void)
     if (result) {
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
+        nv_rs_ext_release_shutdown();
         kvfree(state);
         return result;
     }
@@ -19437,10 +19485,7 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_state = NULL;
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        if (nv_rs_ext_release_wq) {
-            flush_workqueue(nv_rs_ext_release_wq);
-            nv_rs_ext_release_wq = NULL;
-        }
+        nv_rs_ext_release_shutdown();
         kvfree(state);
     } else {
         if (compat_chardev_major) {
@@ -19712,10 +19757,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_alloc_reg_release_storage();
         nv_rs_rmapi_shared_release_storage();
     }
-    if (nv_rs_ext_release_wq) {
-        flush_workqueue(nv_rs_ext_release_wq);
-        nv_rs_ext_release_wq = NULL;
-    }
+    nv_rs_ext_release_shutdown();
     /* every dma-buf is released (each holds the module); drop the pins the last ones handed back */
     nv_rs_dmabuf_flush_unpins();
     nv_rs_rmapi_trim_page_pools(0);
