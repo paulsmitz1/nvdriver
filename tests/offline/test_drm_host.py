@@ -339,6 +339,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define INIT_WORK(w, f) do { (w)->func = (f); } while (0)
         #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
+        #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
 
         /* ---- Basic kernel structs ---- */
         typedef struct { u64 pgprot; } pgprot_t;
@@ -1208,6 +1209,7 @@ MOCK_HEADERS: dict[str, str] = {
         bool cancel_delayed_work(struct delayed_work *dwork);
         bool cancel_delayed_work_sync(struct delayed_work *dwork);
         bool flush_work(struct work_struct *work);
+        bool flush_delayed_work(struct delayed_work *dwork);
         static inline bool schedule_work(struct work_struct *w) { return queue_work(NULL, w); }
         static inline bool schedule_delayed_work(struct delayed_work *dw, unsigned long d) { return queue_delayed_work(NULL, dw, d); }
         static inline void flush_workqueue(struct workqueue_struct *wq) { (void)wq; }
@@ -1722,6 +1724,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
+    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; drain_pending_works(); return true; }
 
     size_t copy_from_user(void *to, const void __user *from, size_t n) { memcpy(to, from, n); return 0; }
     size_t copy_to_user(void __user *to, const void *from, size_t n) { memcpy(to, from, n); return 0; }
