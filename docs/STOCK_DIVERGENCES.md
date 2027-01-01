@@ -470,7 +470,8 @@ Existing entries keep their original numbers.
   card does not open again before the module is reloaded (`Stop::Restore`), as for any register that was not put back. Every
   end of the runtime goes through it: unbind and module unload, shutdown, system suspend and AER recovery. A card
   whose four requests are not the VBIOS's known words is left alone. The clock stays at 1012.5 MHz while the card is
-  idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`).
+  idle, and the power is not read or limited (the board's power is not read with `gp100_signed_gr=1`)
+  unless `gp100_pwr_cap=1` (SD-NNNN).
 - **Why:** no clock request to this PMU firmware is known to be safe (SD-262), and at the VBIOS's clocks a P100 is
   about half as fast as stock on CUDA work. The limit is a clock at which stock needs no more voltage than the VBIOS
   sets: in 97 points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value
@@ -485,6 +486,42 @@ Existing entries keep their original numbers.
   `kernel-open/nvidia/gpu_owner.c`.
 - **Status:** open. Not run on hardware at this commit (hw-results request `p100-open-loop-wire`). More than 1012.5 MHz
   needs a voltage change, which is not written yet.
+
+### SD-NNNN: a GP100's power limit is kept by lowering its open-loop core clock, from the CPU's reading of the board power
+
+- **Stock:** 580.178.04 keeps `nvidia-smi -pl` (125 to 250 W on a Tesla P100 PCIe 16 GB, default 250 W [O]) in the
+  PMU's firmware: its power policies read the board's INA3221 monitors and lower clock and voltage together. The host
+  does not read the monitors.
+- **nvdriver:** with `gp100_pwr_cap=1` (default `0`, off), `gp100_signed_gr=1` and a raised clock (`gp100_gpc_ndiv`,
+  SD-5484) the runtime worker's CPU poll of the monitor (the one it runs without `gp100_signed_gr`) also runs while
+  NVIDIA's PMU firmware does. Before each poll it watches the port read-only (`gp100_power_sensor::watch`, 2 x 8 reads
+  20 us apart) and writes nothing unless the lines are high, the override and `CNTL` do not change and `CNTL` is not
+  busy; otherwise the poll is skipped (note `INA3221_PORT_BUSY`, 10) and tried at the next tick. The reading is what
+  `nvidia-smi` shows as `power.draw`. Once a second `gp100_power_cap::Governor` (#5108) compares the mean of five
+  readings with the limit in force and moves a ceiling over rungs of four core multipliers (50.6 MHz) between the
+  VBIOS's 32 (405 MHz) and `gp100_gpc_ndiv`: down one rung when over, up one after 20 s (120 s into the rung it last
+  left) below the limit by 10 W, released at once when the limit goes back to the default. `OpenLoop::limit` takes the
+  ceiling, and the 200 ms check moves the clocks there, the same way as for the temperature. Neither voltage regulator
+  is written. At the VBIOS's clock the card cannot go lower: it stays there and the log says so once. Bring-up notes
+  `4c470393` (multiplier allowed) and `4c470394` (mean mW) follow each decision. The limit itself is the one the driver
+  already stores for `0x2080e61e`; the release of the card clears it, and the release of the signed engine puts the
+  VBIOS's clocks back (SD-5484).
+- **Why:** without it a limit below the default is reported as enforced while nothing keeps it, and the board's power
+  is not shown under `gp100_signed_gr=1` (SD-262). No power request to this PMU firmware is known to be safe (SD-262),
+  so the cap can only lower the one thing the driver moves: the open-loop clock. The watch keeps the CPU off the bus
+  whenever the firmware is seen on it; a collision could only spoil a sensor reading, since the board's voltage
+  regulators are PWM (`0x20340`), not on this bus.
+- **Stock's likely reason:** the PMU's firmware samples faster and can also lower the voltage, so it keeps the limit
+  more tightly and lower.
+- **Suspect it when:** with `gp100_pwr_cap=1` `power.draw` differs from stock's at the same load or reads `N/A`, the
+  notes have `INA3221_PORT_BUSY` often, a `gp100_pwr_cap:` line says the power does not read, the clock does not step
+  down under a lowered limit or keeps stepping up and down, or a P100 is slower than expected under the default limit.
+- **Code:** `src/nvidia/src/gpu/gp100_open_loop_cap.rs`, `src/nvidia/kernel/gp100_signed_gr.rs` (`cap_power`),
+  `src/nvidia/kernel/adapter_start.rs` (`poll_cpu_board_power`, `poll_legacy_ina3221`, `gp100_power_sample`),
+  `OpenLoop::limit` in `src/nvidia/src/gpu/gp100_open_loop.rs`; comment `stock divergence SD-NNNN`; `gp100_pwr_cap`
+  in `kernel-open/nvidia/gpu_owner.c`.
+- **Status:** open. Not run on hardware at this commit (hw-results request `p100-power-cap`). Below what the card draws
+  at 405 MHz the limit is not kept: that needs a lower voltage, which is not written.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

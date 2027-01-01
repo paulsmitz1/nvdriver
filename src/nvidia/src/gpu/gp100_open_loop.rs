@@ -120,6 +120,9 @@ pub struct OpenLoop {
     /// The chip was hot, or without a temperature, and has not been cool since. The core clock belongs
     /// at the VBIOS's, also when the move there broke off and the chip is no longer hot.
     hot: bool,
+    /// The highest core multiplier a caller allows for now, at least the VBIOS's: the board power
+    /// cap (`gp100_pwr_cap`). `wanted` stays what was asked for.
+    ceiling: u16,
 }
 
 const fn ndiv(word: u32) -> u16 {
@@ -190,7 +193,24 @@ impl OpenLoop {
             disputed: None,
             attempted: None,
             hot: false,
+            ceiling: MAX_NDIV,
         })
+    }
+
+    /// The multiplier that was asked for, at most [`MAX_NDIV`].
+    pub fn wanted(&self) -> u16 {
+        self.wanted
+    }
+
+    /// The multiplier of the core clock as the VBIOS left it.
+    pub fn boot_ndiv(&self) -> u16 {
+        ndiv(self.boot[0])
+    }
+
+    /// Keeps the core clock at or below `ceiling` from the next [`settle`](Self::settle) on, never
+    /// below the VBIOS's. It only ever lowers the clock `settle` would choose.
+    pub fn limit(&mut self, ceiling: u16) {
+        self.ceiling = ceiling.max(self.boot_ndiv());
     }
 
     /// The multiplier of the core clock now: the higher one while a move has broken off.
@@ -368,12 +388,13 @@ impl OpenLoop {
             }
         }
         // After the restore, which sets `now`: between the two temperatures the clock stays where it is.
+        // A lower ceiling takes the clock down at any temperature; a higher one only when cool.
         let core = if cool {
             self.wanted
         } else {
             self.now.min(self.target)
         };
-        self.go(io, core, &mut delay_us)
+        self.go(io, core.min(self.ceiling), &mut delay_us)
     }
 
     /// Puts the requests back as they were found, also after an error of a move. A request that holds
@@ -684,6 +705,36 @@ mod tests {
         let mut clocks = OpenLoop::find(&mut card, 0).unwrap();
         clocks.settle(&mut card, Some(40), nap).unwrap();
         assert_eq!(clocks.ndiv(), 32);
+    }
+
+    #[test]
+    fn a_ceiling_lowers_the_core_clock_and_a_higher_one_lets_it_back() {
+        let mut card = Card::new();
+        let mut clocks = OpenLoop::find(&mut card, 80).unwrap();
+        assert_eq!((clocks.wanted(), clocks.boot_ndiv()), (80, 32));
+        let mut at = |ceiling, celsius| {
+            clocks.limit(ceiling);
+            clocks.settle(&mut card, celsius, nap).unwrap();
+            (clocks.ndiv(), card.multipliers())
+        };
+        assert_eq!(
+            at(60, Some(40)),
+            (60, [60, 60, 60, 65]),
+            "the others stay at the VBIOS's"
+        );
+        // Between the two temperatures the clock does not rise, but it does fall.
+        assert_eq!(at(48, Some(75)), (48, [48, 60, 60, 65]));
+        assert_eq!(at(80, Some(75)).0, 48);
+        assert_eq!(at(80, Some(40)).0, 80);
+        // Never below the VBIOS's, and hot is still hot.
+        assert_eq!(at(0, Some(40)).0, 32);
+        assert_eq!(at(80, Some(HOT_C)).0, 32);
+        assert_eq!(at(80, Some(COOL_C)).0, 80);
+        clocks.stop(&mut card, nap).unwrap();
+        assert_eq!(
+            FOUND.map(|(register, _)| card.words[&register]),
+            FOUND.map(|found| found.1)
+        );
     }
 
     #[test]

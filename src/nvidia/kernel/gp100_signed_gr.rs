@@ -30,6 +30,8 @@ use nv_rs_core::gpu::{
     gp100_gr_init::{self, Topology},
     gp100_inforom,
     gp100_open_loop::{Error as ClockError, OpenLoop},
+    gp100_open_loop_cap::{self as power_cap, Cap},
+    gp100_power_cap::Decision,
     gp100_secure_boot::{
         self as secure_boot,
         firmware::{boot_vector, PmuFirmware},
@@ -77,6 +79,10 @@ const NOTE_CLOCK: u32 = 0x4c47_0390;
 /// The register and the word that ended the last move of a clock.
 const NOTE_CLOCK_REGISTER: u32 = 0x4c47_0391;
 const NOTE_CLOCK_WORD: u32 = 0x4c47_0392;
+/// The board power cap (`gp100_pwr_cap`): the core multiplier it allows after a decision, and the
+/// mean board power in mW that made it.
+const NOTE_PWR_CAP_NDIV: u32 = 0x4c47_0393;
+const NOTE_PWR_CAP_MW: u32 = 0x4c47_0394;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -683,6 +689,8 @@ struct Clocks {
     lowering: bool,
     /// The error the log showed last, so that a restore tried every 200 ms says it once.
     shown: Option<ClockError>,
+    /// The board power cap over the raised clock (`gp100_pwr_cap`, stock divergence SD-NNNN).
+    cap: Cap,
 }
 
 impl Clocks {
@@ -695,6 +703,55 @@ impl Clocks {
 }
 
 impl SignedGr {
+    /// Gives the board power cap one 200 ms sample, before [`check_in_use`] settles the clocks
+    /// (`gp100_pwr_cap`, stock divergence SD-NNNN). Once a second the cap may lower or raise the
+    /// highest core clock `settle_clocks` moves to, never above `gp100_gpc_ndiv` nor below the
+    /// VBIOS's. Writes no register. Without a raised clock, or once the clocks only go back,
+    /// there is nothing to cap.
+    pub(super) fn cap_power(&mut self, pci: *mut c_void, sample: power_cap::Sample) {
+        let Clocks { clock, lowering, cap, .. } = &mut self.held.get().clocks;
+        let Some(open) = clock.as_mut().filter(|_| !*lowering) else {
+            return;
+        };
+        let now = power_cap::Clock {
+            boot: open.boot_ndiv(),
+            wanted: open.wanted(),
+            ndiv: open.ndiv(),
+        };
+        let Some((decision, top)) = cap.tick(sample, now) else {
+            return;
+        };
+        open.limit(top);
+        let (what, mean_mw): (Option<&CStr>, u32) = match decision {
+            Decision::None => return,
+            Decision::Down { from, mean_mw, .. } if from >= power_cap::rung(now.boot, now.wanted) => (
+                Some(c"gp100_pwr_cap: over the power limit, the core clock is held lower, in steps of 12.656 MHz"),
+                mean_mw,
+            ),
+            Decision::Down { mean_mw, .. } | Decision::Up { mean_mw, .. } => (None, mean_mw),
+            Decision::Released { mean_mw } => (
+                Some(c"gp100_pwr_cap: under the power limit again, the core clock is free, in steps of 12.656 MHz"),
+                mean_mw,
+            ),
+            Decision::Floor { mean_mw, .. } => (
+                Some(c"gp100_pwr_cap: over the power limit at the clock of the VBIOS, which is the lowest, in steps of 12.656 MHz"),
+                mean_mw,
+            ),
+            Decision::Lost { .. } => (
+                Some(c"gp100_pwr_cap: the board power does not read, the core clock is held, in steps of 12.656 MHz"),
+                0,
+            ),
+        };
+        // SAFETY: the token of the adapter the caller holds; the rest are numbers.
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_PWR_CAP_NDIV, u32::from(top));
+            nv_rs_bringup_note(pci, NOTE_PWR_CAP_MW, mean_mw);
+        }
+        if let Some(what) = what {
+            log(pci, what, i32::from(top));
+        }
+    }
+
     /// The one line of a start that worked.
     pub(super) fn log_running(&self, pci: *mut c_void) {
         let ContextSizes { main, zcull, pm } = self.sizes;

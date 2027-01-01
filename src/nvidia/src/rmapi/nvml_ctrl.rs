@@ -6711,8 +6711,8 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
 }
 
 /// Tesla P100 PCIe 16 GB (`GP100`, 10de:15f8) board envelope: min 125 W, default and max
-/// 250 W, as stock 580.178.04 reports on that board [O]. Stored and reported only: nothing
-/// under this driver enforces a power limit on GP100.
+/// 250 W, as stock 580.178.04 reports on that board [O]. Stored and reported; only
+/// `gp100_pwr_cap=1` enforces a limit on GP100, by lowering the open-loop clock (SD-NNNN).
 pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: 125_000,
     default_mw: 250_000,

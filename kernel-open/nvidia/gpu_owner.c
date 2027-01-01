@@ -351,6 +351,10 @@ static unsigned int gp100_gpc_ndiv;
 module_param(gp100_gpc_ndiv, uint, 0400);
 MODULE_PARM_DESC(gp100_gpc_ndiv, "Tesla P100 with gp100_signed_gr=1: the core clock as a multiple of 12.65625 MHz. The highest is 80 = 1012.5 MHz, which needs no other voltage than the one the VBIOS sets, and the card goes back to the VBIOS's 405 MHz from 80 C until it is at 70 C. 0 = leave the clock alone, stock divergence SD-5484 (default: 0)");
 u32 nv_rs_gp100_gpc_ndiv(void) { return gp100_gpc_ndiv; }
+static bool gp100_pwr_cap;
+module_param(gp100_pwr_cap, bool, 0400);
+MODULE_PARM_DESC(gp100_pwr_cap, "Tesla P100 with gp100_signed_gr=1 and gp100_gpc_ndiv: read the board power while NVIDIA's PMU firmware runs (only when its I2C port is quiet) and keep the power limit of nvidia-smi -pl by lowering the raised core clock, at most down to the VBIOS's 405 MHz, stock divergence SD-NNNN (default: 0, the power is not read and the limit is only reported)");
+bool nv_rs_gp100_pwr_cap(void) { return gp100_pwr_cap; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
 static bool nv_rs_going_down(void)

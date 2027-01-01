@@ -54,6 +54,7 @@ unsafe extern "C" {
     fn nv_rs_force_pcie_gen() -> u32;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
+    fn nv_rs_gp100_pwr_cap() -> bool;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_hbm_clock_arch_log(
         arch_id: u32,
@@ -3411,6 +3412,9 @@ impl PascalFlushPage {
 /// The CPU may not write the sensor's I2C port.
 #[cfg(not(nv_rs_edu_guest))]
 const INA3221_PORT_LOCKED: u8 = 9;
+/// With NVIDIA's firmware on the PMU (`gp100_signed_gr`), the port was not quiet before the poll:
+/// nothing was written, the poll is tried again at the next tick (stock divergence SD-NNNN).
+const INA3221_PORT_BUSY: u8 = 10;
 
 #[cfg(not(nv_rs_edu_guest))]
 enum LegacyIna3221Poll {
@@ -3433,6 +3437,7 @@ fn poll_legacy_ina3221(
     cfg: nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
     pascal: bool,
     probe_override: bool,
+    shared: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
         ina3221_read_board_power_fxp8_8, pascal_port_locked, port_reg, I2cError, OFF_OVERRIDE,
@@ -3453,6 +3458,20 @@ fn poll_legacy_ina3221(
             override_rb: mask as u8,
             retryable: false,
         };
+    }
+    // NVIDIA's firmware on the PMU may use the bus: read only while nobody has, on two looks 20 us
+    // apart, and write nothing before (stock divergence SD-NNNN).
+    if shared {
+        use nv_rs_core::gpu::gp100_power_sensor::watch;
+        // SAFETY: a busy wait of 20 us.
+        let quiet = watch(&mut regs, cfg.port, 2, 8, || unsafe { nv_rs_os_busy_us(20) });
+        if !quiet.is_ok_and(|seen| seen.quiet()) {
+            return LegacyIna3221Poll::Unavailable {
+                code: INA3221_PORT_BUSY,
+                override_rb: 0,
+                retryable: true,
+            };
+        }
     }
     match ina3221_read_board_power_fxp8_8(
         &mut regs,
@@ -3540,7 +3559,8 @@ fn board_power(
 /// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
 ///
 /// With `signed_gr` NVIDIA's firmware runs on the PMU and may use the same I2C bus, so the CPU
-/// leaves the port alone (stock divergence SD-262).
+/// leaves the port alone (stock divergence SD-262), unless `gp100_pwr_cap=1`: then every poll
+/// first watches the port and reads only when it is quiet (stock divergence SD-NNNN).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
@@ -3551,8 +3571,10 @@ fn poll_cpu_board_power(
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     first: bool,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
-    let cfg = (*sensor).filter(|_| signed_gr.is_none())?;
-    let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
+    let shared = signed_gr.is_some();
+    // SAFETY: reads a module parameter.
+    let cfg = (*sensor).filter(|_| !shared || unsafe { nv_rs_gp100_pwr_cap() })?;
+    let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first, shared) {
         LegacyIna3221Poll::Identified(reading) => {
             (board_power(lease, &cfg, &reading, topology), first.then_some(0))
         }
@@ -3734,6 +3756,20 @@ fn poll_and_publish_board_power(
     // SAFETY: the lease keeps its PCI handle live for the call.
     unsafe { crate::rmapi_node::update_live_telemetry(pci, 0, None, power, None, first) };
     Some(power.map(|p| p.mw))
+}
+
+/// One 200 ms sample of the board power cap of a Tesla P100 (`gp100_pwr_cap`): the reading of this
+/// tick, the limit `nvidia-smi -pl` set and the board's default (stock divergence SD-NNNN).
+#[cfg(not(nv_rs_edu_guest))]
+fn gp100_power_sample(gpu_id: u32, reading_mw: Option<u32>) -> nv_rs_core::gpu::gp100_open_loop_cap::Sample {
+    // `gp100_signed_gr` starts only a Tesla P100 PCIe 16 GB.
+    const P100: ([u32; 3], u32) = ([0x130, 0, 0], 0x15f8_10de);
+    nv_rs_core::gpu::gp100_open_loop_cap::Sample {
+        now_ns: crate::clock::LinuxClock.monotonic_ns(),
+        reading_mw,
+        limit_mw: crate::rmapi_node::gpu_power_limit_mw(gpu_id),
+        default_mw: crate::rmapi_node::gpu_default_power_limit_mw(gpu_id, P100.0, P100.1),
+    }
 }
 
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
@@ -4753,7 +4789,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
-                                if let Some(_power_mw) = poll_and_publish_board_power(
+                                let polled = poll_and_publish_board_power(
                                     lease,
                                     profile.id,
                                     signed.as_ref().and_then(|slot| slot.as_ref().running()),
@@ -4762,7 +4798,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     power_topology.as_ref(),
                                     ba_power.as_mut().map(BaPowerMeter::get_mut),
                                     false,
-                                ) {
+                                );
+                                if let Some(_power_mw) = polled {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         // Integrate board energy from worker power readings
@@ -4781,6 +4818,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if let Some(signed_gr) =
                                     signed.as_mut().and_then(|slot| slot.get().running_mut())
                                 {
+                                    if nv_rs_gp100_pwr_cap() {
+                                        signed_gr.cap_power(pci, gp100_power_sample(energy_gpu_id, polled.flatten()));
+                                    }
                                     crate::gp100_signed_gr::check_in_use(lease, signed_gr);
                                 }
                             }
@@ -7889,6 +7929,45 @@ mod pm_verify_tests {
             assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
             assert_eq!(clock_words(), VBIOS_CLOCKS);
             assert!(log_lines().contains(BACK));
+        });
+    }
+
+    /// `gp100_pwr_cap`: over the limit the check lowers the raised core clock a rung at a time and
+    /// never below the VBIOS's; clearing the limit raises it again at once; the release puts the
+    /// VBIOS's words back (stock divergence SD-NNNN).
+    #[test]
+    fn a_p100_power_limit_lowers_the_raised_core_clock_and_clearing_it_raises_it_again() {
+        use crate::gp100_signed_gr::tests::{clock_ndiv, log_lines};
+        use nv_rs_core::gpu::gp100_open_loop_cap::Sample;
+        with_raised_clocks(|lease, mut gr| {
+            let pci = lease.pci_token();
+            let mut now_ns = 0;
+            let mut run = |gr: &mut crate::gp100_signed_gr::SignedGr, seconds: u64, limit_mw, mw| {
+                for _ in 0..seconds * 5 {
+                    let reading_mw = Some(mw);
+                    let sample = Sample { now_ns, reading_mw, limit_mw, default_mw: 250_000 };
+                    gr.cap_power(pci, sample);
+                    check_in_use(lease, gr);
+                    now_ns += 200_000_000;
+                }
+                clock_ndiv(gr)
+            };
+            // No limit below the default: nothing moves.
+            assert_eq!(run(&mut gr, 10, 250_000, 240_000), Some(80));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            // 200 W over 150 W at every clock: down to the VBIOS's, and no lower.
+            assert_eq!(run(&mut gr, 30, 150_000, 200_000).map(|n| n < 80), Some(true));
+            assert_eq!(run(&mut gr, 120, 150_000, 200_000), Some(32));
+            let lines = log_lines();
+            assert!(lines.contains("gp100_pwr_cap: over the power limit, the core clock is held lower"));
+            assert!(lines.contains("gp100_pwr_cap: over the power limit at the clock of the VBIOS"));
+            assert!(!lines.contains("gp100_clock: a clock is not as expected"));
+            // `nvidia-smi -pl` back to the default.
+            assert_eq!(run(&mut gr, 2, 250_000, 200_000), Some(80));
+            assert!(log_lines().contains("gp100_pwr_cap: under the power limit again"));
+            assert_eq!(clock_words(), RAISED_CLOCKS);
+            assert_eq!(super::retire_signed_gr(lease, Some(gr)), Ok(()));
+            assert_eq!(clock_words(), VBIOS_CLOCKS);
         });
     }
 
