@@ -3,6 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -214,6 +215,17 @@ def run_c(name, text):
         subprocess.run([binary], check=True, timeout=5)
 
 
+class SystemWqFlushGuardTests(unittest.TestCase):
+    """Guards against direct system-queue flushes that trigger Linux 7.3 __warn_flushing_systemwide_wq."""
+
+    def test_no_direct_system_wq_flush(self) -> None:
+        rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
+        drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
+        for rel, text in (("kernel-open/nvidia/rmapi_node.c", rmapi), ("kernel-open/nvidia-drm/nvidia_rs_drm.c", drm)):
+            for forbidden in ("flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ)", "flush_workqueue(system_wq)"):
+                self.assertNotIn(forbidden, text, f"{rel} still calls {forbidden}")
+
+
 if __name__ == "__main__":
     rmapi = (ROOT / "kernel-open/nvidia/rmapi_node.c").read_text()
     reclaim = re.search(r"static DECLARE_DELAYED_WORK\(nv_rs_uvm_backing_reclaim_work,.*?\n#endif", rmapi, re.S)
@@ -229,8 +241,4 @@ if __name__ == "__main__":
     )))
     nonstall = re.search(r"#define NV_RS_FAST_NONSTALL_MAX .*?\nu32 nv_rs_rmapi_nonstall_fast_take_unposted\(u32 gpu_id, u32 mask\)\n\{.*?\n\}", rmapi, re.S)
     run_c("rmapi-fast-nonstall", "\n".join((NONSTALL_FIXTURE, nonstall.group(), NONSTALL_CHECKS)))
-    drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text()
-    for rel, text in (("kernel-open/nvidia/rmapi_node.c", rmapi), ("kernel-open/nvidia-drm/nvidia_rs_drm.c", drm)):
-        for forbidden in ("flush_workqueue(NV_RS_SYSTEM_PERCPU_WQ)", "flush_workqueue(system_wq)"):
-            assert forbidden not in text, f"{rel} still calls {forbidden}"
-    print("DMA recovery, unconfirmed final drain, reclaim shutdown and the events posted by the hard interrupt passed")
+    unittest.main()
