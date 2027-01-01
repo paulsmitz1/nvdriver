@@ -688,6 +688,40 @@ Existing entries keep their original numbers.
 
 ## Clocks and P0 Restore
 
+### SD-5140: the clocks of a GP100 are moved without the PMU, at the voltage of the VBIOS
+
+- **Stock:** 580.178.04 moves the clocks with requests to the PMU, and the voltage with them. On a Tesla P100 PCIe 16 GB
+  under load the four multipliers were 105, 101, 103 and 94 (core, L2 cache, crossbar, system; one step is 12.65625
+  MHz, so the core ran at 1328.9 MHz) and both voltage regulators stood at 825 mV, on a second card at 806.25 mV [O].
+- **nvdriver:** `gp100_open_loop` writes the multipliers of the four `SW_FREQ_REQ` registers from the CPU. The core
+  clock goes up to 80 (1012.5 MHz) four steps at a time; the others follow at 97, 99 and 90 % and never go below the
+  VBIOS's multiplier. They rise before the core clock and fall after it. Each request is read before and after it is
+  written, and an unexpected word ends the move. The requests are also read when there is no move to make. A move that
+  broke off is finished downwards. From 80 °C, or without a temperature, the clocks go back to the VBIOS's until the
+  chip is at 70 °C, also when that move broke off. When a step of that way back breaks off after the core clock has
+  fallen, `settle()` puts the core clock and then every other request of this driver back to the VBIOS's words at once,
+  as `stop()` does, and returns the error, so a follower that is refused or cannot be read does not hold the others up.
+  While the card is hot, a restore that broke off is retried request by request, also while a follower is refused.
+  A request that holds a word of something else is not written: a fresh move that meets one records the request, and no
+  later move, finish, check or restore writes on the request until it holds the VBIOS's word again. Outside that way
+  back, the clocks the refused move had already moved keep their words. A restore that finds the VBIOS's word already in
+  the refused request writes nothing and lifts the refusal at once. A move that goes on over the request writes it, and
+  the refusal is lifted only once that write lands and reads back, so a failed write or readback keeps the ownership of
+  the accepted word for the next attempt. The core request is the one exception to a move going on over a cleared refusal:
+  when the refused core request holds its VBIOS word again, `settle()` and `stop()` put every clock back to the VBIOS's
+  first, because the VBIOS's word can be far below the ends of the move that broke off and finishing that move would
+  write its end over the VBIOS's in one write. No voltage regulator is written. A card whose four requests are not the
+  known words of the VBIOS is left alone. No runtime path calls it yet.
+- **Why:** no clock request to this card's PMU firmware is known to be safe, and at the VBIOS's 405 MHz a P100 is about
+  three times slower than it can be. The limit is a clock at which stock needs no more voltage than the VBIOS sets: in 97
+  points that the stock driver asked of the PMU of two P100s (#2277) the voltage leaves its lowest value only above
+  multiplier 85.
+- **Stock's likely reason:** Guess: a closed loop can use the lowest voltage for each clock, and all of the card's power.
+- **Suspect it when:** once a runtime path calls it, results are wrong or the graphics engine reports faults on a P100
+  that computes correctly at the VBIOS's clocks, or a P100 is slower than with the stock driver.
+- **Code:** `src/nvidia/src/gpu/gp100_open_loop.rs`, comment `stock divergence SD-5140`.
+- **Status:** open.
+
 ### SD-281: the clock-domain info of GV100 and Tesla P4/P40 names no voltage/frequency points
 
 - **Stock:** `0x20809029` gives two indices per clock domain into a list of voltage/frequency points. `_nv019506rm` sets
