@@ -262,6 +262,8 @@ static int signed_gr_active_polls;
 static int signed_gr_handoff_polls;
 static int signed_gr_handoff_done_calls;
 static bool signed_gr_live;
+/* The session becomes live when the last handoff poll completes. */
+static bool signed_gr_live_at_handoff_end;
 static int runtime_stop_calls;
 static int handoff_polls_at_stop;
 static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
@@ -282,6 +284,8 @@ static bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *pci)
     if (signed_gr_handoff_polls > 0) {
         signed_gr_handoff_polls--;
         handoff = signed_gr_handoff_polls > 0;
+        if (!handoff && signed_gr_live_at_handoff_end)
+            signed_gr_live = true;
     }
     return active || handoff;
 }
@@ -388,6 +392,7 @@ static void reset_counters(void)
     signed_gr_handoff_polls = 0;
     signed_gr_handoff_done_calls = 0;
     signed_gr_live = false;
+    signed_gr_live_at_handoff_end = false;
     runtime_stop_calls = 0;
     handoff_polls_at_stop = -1;
     aer_hook_owner = NULL;
@@ -578,11 +583,13 @@ int main(void)
     /* 7f. A signed start that passed its last firmware check can still reach
      *     runtime readiness after the bounded stop timed out. The live signed
      *     session belongs to the parked worker, so quiesce retires it before
-     *     returning; after retirement the cancel is clear. */
+     *     returning; after retirement the cancel is clear. The session becomes
+     *     live only when the last handoff poll completes, so quiesce must read
+     *     readiness after its wait. */
     reset_counters();
     owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
     signed_gr_handoff_polls = 3;
-    signed_gr_live = true;
+    signed_gr_live_at_handoff_end = true;
     nv_rs_gpu_owner_quiesce_signed_gr(&owner);
     assert(signed_gr_cancel_calls == 1);
     assert(signed_gr_handoff_polls == 0);
