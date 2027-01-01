@@ -2112,7 +2112,11 @@ pub fn fb_c0e1_get_ecc_counts(
     // hardware geometry; the geometry is already the clamped authority here.
     let parts = geo.partition_count.min(16);
     let subp = geo.subpartition_count.min(2);
-    let slices = if parts == 0 { 0 } else { geo.ltc_slice_count.min(2) };
+    let slices = if parts == 0 {
+        0
+    } else {
+        geo.ltc_slice_count.min(2)
+    };
     zero_slice(&mut params[0x10..0x410]);
     if geo.dram_ecc_enabled && subp > 0 {
         let mut p = 0usize;
