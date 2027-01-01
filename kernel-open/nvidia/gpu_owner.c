@@ -2839,13 +2839,15 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
         nv_rs_pci_publish_signed_gr_cancel(owner->pci);
         while (!mutex_trylock(&owner->runtime_lock)) {
-            if (time_after_eq(jiffies, deadline)) {
+            unsigned long now = jiffies;
+
+            if (time_after_eq(now, deadline)) {
                 dev_warn(nv_rs_pci_device(owner->pci),
                          "nvidia_rs: bounded runtime stop timed out after %ums waiting for runtime_lock\n",
                          timeout_ms);
                 return false;
             }
-            msleep((deadline - jiffies) < 10UL ? (unsigned int)(deadline - jiffies) : 10U);
+            msleep(min_t(unsigned int, jiffies_to_msecs(deadline - now), 10U));
         }
     }
     stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,

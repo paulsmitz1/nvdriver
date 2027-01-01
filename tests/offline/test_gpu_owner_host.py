@@ -385,6 +385,10 @@ MOCK_JIFFIES_H = """\
 unsigned long mock_jiffies(void);
 #define jiffies (mock_jiffies())
 static inline unsigned long msecs_to_jiffies(const unsigned int m) { return m; }
+static inline unsigned int jiffies_to_msecs(const unsigned long j) { return (unsigned int)j; }
+#ifndef min_t
+#define min_t(type, x, y) ((type)(x) < (type)(y) ? (type)(x) : (type)(y))
+#endif
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
 #endif
@@ -807,6 +811,14 @@ static struct {
     int signed_gr_active_polls;
     int signed_gr_handoff_polls;
     int signed_gr_handoff_done_calls;
+
+    /* Scripted jiffies for the calling thread only (bounded-stop sleep probe). */
+    const unsigned long *jiffies_script;
+    unsigned int jiffies_script_len;
+    unsigned int jiffies_script_pos;
+    pthread_t jiffies_script_thread;
+    unsigned int msleep_calls;
+    unsigned int msleep_max_ms;
 } M;
 
 static void reset_mock(void)
@@ -876,6 +888,12 @@ static void reset_mock(void)
 /* Time / completion / kthread / kernel primitive implementations */
 unsigned long mock_jiffies(void) {
     struct timespec ts;
+    if (M.jiffies_script && pthread_equal(pthread_self(), M.jiffies_script_thread)) {
+        unsigned int pos = M.jiffies_script_pos;
+        if (pos + 1 < M.jiffies_script_len)
+            M.jiffies_script_pos = pos + 1;
+        return M.jiffies_script[pos];
+    }
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (unsigned long)ts.tv_sec * 1000UL + (unsigned long)(ts.tv_nsec / 1000000L);
 }
@@ -902,7 +920,15 @@ void mock_abs_deadline(struct timespec *ts, unsigned long ms) {
     }
 }
 
-void msleep(unsigned int msecs) { usleep((useconds_t)msecs * 1000u); }
+void msleep(unsigned int msecs) {
+    if (M.jiffies_script && pthread_equal(pthread_self(), M.jiffies_script_thread)) {
+        M.msleep_calls++;
+        if (msecs > M.msleep_max_ms)
+            M.msleep_max_ms = msecs;
+        return;
+    }
+    usleep((useconds_t)msecs * 1000u);
+}
 
 void init_completion(struct completion *x) {
     if (!x->inited) {
@@ -1571,6 +1597,24 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
             /* The start caller owns runtime_lock while it waits for first open. */
             assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 0));
             assert(M.signed_gr_cancel && M.signed_gr_publish_cancel_calls > 0);
+            /* While it waits for runtime_lock, a bounded stop sleeps at most
+             * 10 ms per poll and computes that sleep from one clock read: reads
+             * of 99 then 101 against a deadline of 100 must not wrap into a
+             * ~49-day msleep. */
+            {
+                static const unsigned long script[] = { 0, 95, 99, 101, 1000 };
+
+                M.jiffies_script_thread = pthread_self();
+                M.jiffies_script_len = sizeof(script) / sizeof(script[0]);
+                M.jiffies_script_pos = 0;
+                M.msleep_calls = 0;
+                M.msleep_max_ms = 0;
+                M.jiffies_script = script;
+                assert(!nv_rs_gpu_owner_runtime_stop_bounded(M.worker_state_owner, 100));
+                M.jiffies_script = NULL;
+                assert(M.msleep_calls == 2 && M.msleep_max_ms == 5);
+                assert(M.signed_gr_cancel);
+            }
             assert(mock_hwmon_state() == MOCK_HWMON_STAGED);
         }
     }
@@ -2037,6 +2081,7 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.registered_misc->fops->open(&inode, &filp) == 0);
     assert(M.registered_misc->fops->release(&inode, &filp) == 0);
     M.first_open_cancel_blocks = false;
+
 
     /* Lock operation rejects atomic/interrupt context with -EWOULDBLOCK */
     M.in_atomic_flag = true;

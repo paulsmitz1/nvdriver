@@ -120,6 +120,7 @@ static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define time_before(a, b) ((a) < (b))
 #define time_after_eq(a, b) ((a) >= (b))
 #define msecs_to_jiffies(ms) (ms)
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 #define msleep(ms) assert(false)
 #define wake_up(q) wake_runtime(q)
 #define reinit_completion(p) (*(p) = 0)
