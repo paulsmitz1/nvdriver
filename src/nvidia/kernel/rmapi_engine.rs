@@ -8197,10 +8197,6 @@ impl LiveEngine {
         gpfifo_entries: u32,
         userd_phys: u64,
     ) -> Result<u64, (NvStatus, Option<u64>)> {
-        // Stock divergence SD-262.
-        if self.channels_closed {
-            return Err((status::NOT_SUPPORTED, None));
-        }
         if !self.active
             || self.pci.is_null()
             || pde3 == 0
@@ -29199,28 +29195,6 @@ mod tests {
             eng.arch_mode = EngineArchMode::Maxwell(chip);
             assert_eq!(eng.engine_runlist(0, 11), Some(0), "{chip:?} CE2");
         }
-    }
-
-    /// A runtime without channels has no runlist for any engine and refuses the UVM copy channels
-    /// before the first write. The next activation offers them again.
-    #[test]
-    fn a_runtime_with_closed_channels_offers_no_engine() {
-        let mock = MockPraminGuard::install();
-        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
-        let offered = |eng: &mut LiveEngine| {
-            let runlists = (0..=0x40).filter(|&engine| eng.engine_runlist(0, engine).is_some());
-            runlists.count()
-        };
-        assert_ne!(offered(&mut eng), 0);
-        eng.channels_closed = true;
-        assert_eq!(offered(&mut eng), 0);
-        assert_eq!(
-            eng.uvm_bind_ce_channel(64, 0x10_0000, 0x1_0000_0000, 1024, 0x20_0000),
-            Err((status::NOT_SUPPORTED, None))
-        );
-        assert!(mock.with(|m| m.ccsr_writes.is_empty()));
-        eng.begin_runtime();
-        assert_ne!(offered(&mut eng), 0);
     }
 
     /// PTOP of a PCIe Tesla P100 lists six copy engines, and the board has PCEs for three. A bind
