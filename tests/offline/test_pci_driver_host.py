@@ -1172,11 +1172,13 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_worker_stop_bounded_calls = 0;
     mock_worker_stop_bounded_seq = 0;
     mock_quiesce_signed_gr_calls = 0;
+    mock_quiesce_signed_gr_last_owner = NULL;
     mock_quiesce_signed_gr_seq = 0;
     mock_clear_master_calls = 0;
     mock_clear_master_seq = 0;
     mock_registered_driver->shutdown(&pdev);
     assert(mock_worker_stop_bounded_calls == 1 && mock_quiesce_signed_gr_calls == 1);
+    assert(mock_quiesce_signed_gr_last_owner == &mock_owner);
     assert(!pdev.bus_master && mock_clear_master_calls == 1);
     assert(mock_worker_stop_bounded_seq < mock_quiesce_signed_gr_seq);
     assert(mock_quiesce_signed_gr_seq < mock_clear_master_seq);
