@@ -491,7 +491,8 @@ fn a_descent_never_raises_a_follower_that_sits_at_its_boot_word() {
     let mut card = Card::new();
     let mut clocks = OpenLoop::find(&mut card).unwrap();
     // The core clock is raised and the followers are at their VBIOS words.
-    card.words.insert(GPC, (GPC_BOOT & !NDIV) | (u32::from(MAX_NDIV) << 4));
+    card.words
+        .insert(GPC, (GPC_BOOT & !NDIV) | (u32::from(MAX_NDIV) << 4));
     clocks.held[0] = card.words[&GPC];
     card.writes.clear();
     clocks.stop(&mut card, nap).unwrap();
@@ -598,7 +599,10 @@ fn a_retry_after_ignored_restore_writes_never_raises_a_clock() {
     assert!(!card.writes.is_empty());
     for &(request, word) in &card.writes {
         let index = REQUESTS.iter().position(|&r| r == request).unwrap();
-        assert!(ndiv(word) <= seen[index], "{request:#x} raised to {word:#x}");
+        assert!(
+            ndiv(word) <= seen[index],
+            "{request:#x} raised to {word:#x}"
+        );
         seen[index] = ndiv(word);
     }
 }
