@@ -1906,7 +1906,30 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
-    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; drain_pending_works(); return true; }
+    bool flush_delayed_work(struct delayed_work *dwork) {
+        if (dwork) {
+            bool was_pending = false;
+            for (int i = 0; i < g_pending_dwork_count; i++) {
+                if (g_pending_dworks[i] == dwork) {
+                    for (int j = i + 1; j < g_pending_dwork_count; j++)
+                        g_pending_dworks[j - 1] = g_pending_dworks[j];
+                    g_pending_dwork_count--;
+                    was_pending = true;
+                    break;
+                }
+            }
+            if (was_pending) {
+                if (M.last_delayed_work == dwork)
+                    M.last_delayed_work = g_pending_dwork_count > 0
+                        ? g_pending_dworks[g_pending_dwork_count - 1]
+                        : NULL;
+                if (dwork->work.func)
+                    dwork->work.func(&dwork->work);
+            }
+        }
+        drain_pending_works();
+        return true;
+    }
     void flush_workqueue(struct workqueue_struct *wq) { (void)wq; drain_pending_works(); }
 
     /* ---- Chrdev / Class / Device / PCI / DMA / Miscdev / Procfs / Shrinker ---- */

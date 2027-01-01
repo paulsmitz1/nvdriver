@@ -1724,7 +1724,18 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     bool cancel_delayed_work_sync(struct delayed_work *dwork) { return cancel_delayed_work(dwork); }
     bool flush_work(struct work_struct *work) { (void)work; drain_pending_works(); return true; }
-    bool flush_delayed_work(struct delayed_work *dwork) { (void)dwork; drain_pending_works(); return true; }
+    bool flush_delayed_work(struct delayed_work *dwork) {
+        if (dwork && pending_dwork_remove(dwork)) {
+            if (M.last_delayed_work == dwork)
+                M.last_delayed_work = g_pending_dwork_count > 0
+                    ? g_pending_dworks[g_pending_dwork_count - 1]
+                    : NULL;
+            if (dwork->work.func)
+                dwork->work.func(&dwork->work);
+        }
+        drain_pending_works();
+        return true;
+    }
 
     size_t copy_from_user(void *to, const void __user *from, size_t n) { memcpy(to, from, n); return 0; }
     size_t copy_to_user(void __user *to, const void *from, size_t n) { memcpy(to, from, n); return 0; }
