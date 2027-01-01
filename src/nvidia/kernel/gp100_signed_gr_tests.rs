@@ -91,7 +91,7 @@ pub(super) fn running(firmware: Firmware) -> SignedGr {
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
-        clocks: Clocks::default(),
+        clocks: None,
     }
 }
 
@@ -126,18 +126,20 @@ pub(crate) fn with_open_loop<T>(test: impl FnOnce() -> T) -> T {
 /// What [`start`] does with the clocks once the engine runs: they are looked for on `guard`.
 /// Whether a controller was found.
 pub(crate) fn find_clocks(gr: &mut SignedGr, guard: &mut LockedGpuRegisters) -> bool {
-    gr.clocks = Clocks::find(guard);
-    gr.clocks.clock.is_some()
+    gr.clocks = Clocks::find(guard).on_heap();
+    gr.clocks.as_ref().is_some_and(|clocks| clocks.as_ref().clock.is_some())
 }
 
 /// The core multiplier the controller of `gr` has moved to, `None` without a controller.
 pub(crate) fn clock_ndiv(gr: &SignedGr) -> Option<u16> {
-    gr.clocks.clock.as_ref().map(OpenLoop::ndiv)
+    gr.clocks.as_ref().and_then(|clocks| clocks.as_ref().clock.as_ref().map(OpenLoop::ndiv))
 }
 
 /// One tick of the controller of `gr`, with the voltage check's verdict `trusted`.
 pub(crate) fn tick_clocks(gr: &mut SignedGr, guard: &mut LockedGpuRegisters, trusted: bool) {
-    gr.clocks.tick(guard, trusted);
+    if let Some(clocks) = gr.clocks.as_mut() {
+        clocks.get().tick(guard, trusted);
+    }
 }
 
 /// The log lines of this module since the last call.

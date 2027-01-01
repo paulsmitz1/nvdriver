@@ -5023,16 +5023,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             // stock divergence SD-5253: publish the saved golden GR context to LiveEngine.
                             #[cfg(not(nv_rs_edu_guest))]
                             if let Some(handoff) = session.golden_gr_handoff() {
-                                // SAFETY: `_api` (ApiGuard above) holds the RM API lock across this
-                                // activation, and `pci` is kept live by `lease`.
-                                let installed = unsafe {
-                                    crate::rmapi_node::install_legacy_golden_gr(pci, &handoff)
-                                };
+                                // `_api` (ApiGuard above) holds the RM API lock across this
+                                // activation, and `pci` is kept live by `lease` (the enclosing
+                                // `unsafe` block's contract).
+                                let installed =
+                                    crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
                                 if !installed {
-                                    // SAFETY: `pci` is kept live by `lease`.
-                                    unsafe {
-                                        nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1)
-                                    };
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1);
                                 }
                             }
                             Some(session)
@@ -5052,8 +5049,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
             #[cfg(not(nv_rs_edu_guest))]
             if park_err.is_none() && profile.id == ChipId::Gp104 {
                 match lease.lock_register_io() {
