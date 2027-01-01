@@ -202,6 +202,11 @@ impl OpenLoop {
         self.wanted
     }
 
+    /// The chip was hot, or without a temperature, and has not been cool since.
+    pub fn hot(&self) -> bool {
+        self.hot
+    }
+
     /// The multiplier of the core clock as the VBIOS left it.
     pub fn boot_ndiv(&self) -> u16 {
         ndiv(self.boot[0])

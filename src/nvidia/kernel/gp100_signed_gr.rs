@@ -1064,12 +1064,17 @@ fn settle_clocks<H: Host>(pci: *mut c_void, host: &mut H, slot: &mut Clocks) {
         Ok(()) if clocks.ndiv() == before => {}
         Ok(()) => {
             host.note(NOTE_CLOCK, u32::from(clocks.ndiv()));
-            let what = if clocks.ndiv() > before {
-                c"gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz"
+            // A step of the power cap between the two (SD-NNNN) has its own line and notes.
+            let what = if clocks.ndiv() == clocks.wanted() {
+                Some(c"gp100_clock: raised at the voltage of the VBIOS, the core clock in steps of 12.656 MHz")
+            } else if clocks.ndiv() < before && clocks.hot() {
+                Some(c"gp100_clock: lowered, the chip is hot or its temperature does not read, the core clock in steps of 12.656 MHz")
             } else {
-                c"gp100_clock: lowered, the chip is hot or its temperature does not read, the core clock in steps of 12.656 MHz"
+                None
             };
-            log(pci, what, i32::from(clocks.ndiv()));
+            if let Some(what) = what {
+                log(pci, what, i32::from(clocks.ndiv()));
+            }
         }
         Err(error) => {
             slot.report(pci, host, error);
