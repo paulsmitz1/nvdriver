@@ -4588,6 +4588,31 @@ fn unload_gm107_netlist_fecs(
     )
 }
 
+/// The empty ECC sample of [`poll_and_publish_legacy_fbpa_ecc`], out of line: a second
+/// `FbpaEccSnapshot` in that frame took it over 1024 bytes once #5002 added the LTC counts
+/// (integration/all).
+///
+/// # Safety
+/// `pci` is an active registered PCI token for this runtime.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn publish_empty_legacy_fbpa_ecc(pci: *mut core::ffi::c_void) {
+    let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+    // SAFETY: the caller's contract.
+    unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+}
+
+/// The GP100 LTC half of the sample, out of line for the same reason.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn poll_gp100_ltc_into(
+    regs: &mut LockedGpuRegisters,
+    partition_mask: u16,
+    ecc: &mut nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
+) {
+    ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(regs, partition_mask, 0x3);
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 unsafe fn poll_and_publish_legacy_fbpa_ecc(
@@ -4598,19 +4623,14 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
 ) {
     // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
     let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
-        let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
-        // SAFETY: `pci` is an active registered PCI token for this runtime.
-        unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+        // SAFETY: as below.
+        unsafe { publish_empty_legacy_fbpa_ecc(pci) };
         return;
     };
     let mut ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
     if poll_ltc {
         // GP100 LTC has two slices per active partition; other Pascal/GV100 never poll LTC.
-        ecc.ltc = nv_rs_core::gpu::gp100_ltc_ecc::poll_gp100_ltc_ecc(
-            &mut regs,
-            partition_mask,
-            0x3,
-        );
+        poll_gp100_ltc_into(&mut regs, partition_mask, &mut ecc);
     }
     drop(regs);
     // SAFETY: `pci` is an active registered PCI token for this runtime.
@@ -5292,16 +5312,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         Ok(session) => {
                             // stock divergence SD-5253: publish the saved golden GR context to LiveEngine.
                             #[cfg(not(nv_rs_edu_guest))]
-                            if let Some(handoff) = session.golden_gr_handoff() {
-                                // `_api` (ApiGuard above) holds the RM API lock across this
-                                // activation, and `pci` is kept live by `lease` (the enclosing
-                                // `unsafe` block's contract).
-                                let installed =
-                                    crate::rmapi_node::install_legacy_golden_gr(pci, &handoff);
-                                if !installed {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1);
-                                }
-                            }
+                            install_gp104_golden_gr(pci, &session);
                             Some(session)
                         }
                         Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
@@ -5321,43 +5332,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             #[cfg(not(nv_rs_edu_guest))]
             if park_err.is_none() && profile.id == ChipId::Gp104 {
-                match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        if !g.reserve_gp104_mc_baseline_slot() {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, 0x0300_0000 | 5);
-                            park_err = Some(-5);
-                        } else {
-                            match enable_gp104_mc_engines_with_io(&mut McRegisters(&mut g)) {
-                                Ok(pair) => {
-                                    nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD, pair.1);
-                                    if pair.0 == pair.1 && lease.gp104_mc_baseline().is_none() {
-                                        g.release_unused_gp104_mc_baseline_slot();
-                                    } else {
-                                        g.record_gp104_mc_baseline(pair.0, pair.1);
-                                    }
-                                }
-                                Err(err) => {
-                                    if let Some((saved_pmc, loaded_pmc)) = err.pending_restore {
-                                        g.record_gp104_mc_baseline(saved_pmc, loaded_pmc);
-                                    } else if lease.gp104_mc_baseline().is_none() {
-                                        g.release_unused_gp104_mc_baseline_slot();
-                                    }
-                                    let tag = if err.rollback_failed { 0x0100_0000 } else { 0 };
-                                    nv_rs_bringup_note(
-                                        pci,
-                                        NOTE_LEGACY_MC_LOAD_FAIL,
-                                        tag | ((-err.errno) as u32),
-                                    );
-                                    park_err = Some(err.errno);
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32);
-                        park_err = Some(err);
-                    }
-                }
+                park_err = gp104_mc_load(pci, lease);
             }
             // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` and
             // `mc_load::load` finish; arming earlier causes repeated `NOTE_IRQ_STORM(-5)` retries
@@ -5814,6 +5789,78 @@ impl SignedState {
 /// The signed state lives on the heap, so the start function's stack frame keeps its size.
 #[cfg(not(nv_rs_edu_guest))]
 type SignedSlot = crate::ga10x_gsp::Heap<SignedState>;
+
+/// GP104 `OBJMC` `StateLoad` after the PMU I2C start (#5271), out of line so its frame stays
+/// off `boot_maxwell_pascal_pre_gsp_inner`'s (integration/all: that frame was over 1024 bytes).
+/// Returns the error to park with, `None` on success.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gp104_mc_load(pci: *mut core::ffi::c_void, lease: &GpuLease) -> Option<i32> {
+    // SAFETY: the runtime start holds `lease`, and no register guard is held here.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if !g.reserve_gp104_mc_baseline_slot() {
+                // SAFETY: `pci` is kept live by `lease`.
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, 0x0300_0000 | 5) };
+                return Some(-5);
+            }
+            {
+                match enable_gp104_mc_engines_with_io(&mut McRegisters(&mut g)) {
+                    Ok(pair) => {
+                        // SAFETY: `pci` is kept live by `lease`.
+                        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD, pair.1) };
+                        if pair.0 == pair.1 && lease.gp104_mc_baseline().is_none() {
+                            g.release_unused_gp104_mc_baseline_slot();
+                        } else {
+                            g.record_gp104_mc_baseline(pair.0, pair.1);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some((saved_pmc, loaded_pmc)) = err.pending_restore {
+                            g.record_gp104_mc_baseline(saved_pmc, loaded_pmc);
+                        } else if lease.gp104_mc_baseline().is_none() {
+                            g.release_unused_gp104_mc_baseline_slot();
+                        }
+                        let tag = if err.rollback_failed { 0x0100_0000 } else { 0 };
+                        // SAFETY: `pci` is kept live by `lease`.
+                        unsafe {
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, tag | ((-err.errno) as u32))
+                        };
+                        return Some(err.errno);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            // SAFETY: `pci` is kept live by `lease`.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32) };
+            return Some(err);
+        }
+    }
+    None
+}
+
+/// stock divergence SD-5253: publishes the golden GR context that the GP104 PMU I2C start saved
+/// to the `LiveEngine`. Out of line so the handoff (15 words) stays off
+/// `boot_maxwell_pascal_pre_gsp_inner`'s frame (integration/all: over 1024 bytes).
+///
+/// # Safety
+/// The RM API lock is held (the activation's `ApiGuard`) and no other lock; `pci` is live.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn install_gp104_golden_gr(
+    pci: *mut core::ffi::c_void,
+    session: &crate::gp104_pmu_i2c::Session,
+) {
+    if let Some(handoff) = session.golden_gr_handoff() {
+        // SAFETY: the caller's contract.
+        let installed = unsafe { crate::rmapi_node::install_legacy_golden_gr(pci, &handoff) };
+        if !installed {
+            // SAFETY: `pci` is live (the caller's contract).
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GOLDEN_GR_REJECT, 1) };
+        }
+    }
+}
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
