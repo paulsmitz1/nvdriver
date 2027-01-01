@@ -5548,8 +5548,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 0
             };
             #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
-            #[cfg(not(nv_rs_edu_guest))]
             if park_err.is_none() && profile.id == ChipId::Gp104 {
                 match lease.lock_register_io() {
                     Ok(mut g) => {
