@@ -7904,6 +7904,26 @@ pub fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `0x20800147` on a GP100 with the copy-engine state of `gpu` (#5249). Out of line: inline, its
+/// two `CeMapping`s took the subdevice control dispatcher over the 1024-byte kernel frame once
+/// the PRs of integration/all were joined.
+#[inline(never)]
+fn gp100_engine_partnerlist_control(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let Some(stage) = gpu.class_stage() else {
+        return status::NOT_SUPPORTED;
+    };
+    let mapping = match gpu.ce {
+        CeState::Loaded(mapping) => mapping,
+        CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
+            Some(mapping) => mapping,
+            None => return status::NOT_SUPPORTED,
+        },
+        CeState::NotLoaded => return status::NOT_SUPPORTED,
+        CeState::Invalidated => return status::INVALID_STATE,
+    };
+    gp100_engine_partnerlist(gpu.arch(), stage, gpu.active_nvlink_mask, &mapping, params)
+}
+
 /// Engine descriptor of the FIFO classes in the class database (`ENG_FIFO`).
 const GP100_ENGINE_FIFO: u32 = 0xf3e1_5500;
 
@@ -21721,30 +21741,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // Stock divergence SD-5249: other engines and active NVLink are refused. P100-SXM2
             // with active links is unmodelled and refused.
             ctrl_ext3::CMD_GPU_0147 if gpu.is_gp100() => {
-                let Some(stage) = gpu.class_stage() else {
-                    return status::NOT_SUPPORTED;
-                };
-                match gpu.ce {
-                    CeState::Loaded(mapping) => gp100_engine_partnerlist(
-                        gpu.arch(),
-                        stage,
-                        gpu.active_nvlink_mask,
-                        &mapping,
-                        params,
-                    ),
-                    CeState::Unknown => match CeMapping::default_for_arch(gpu.arch()) {
-                        Some(mapping) => gp100_engine_partnerlist(
-                            gpu.arch(),
-                            stage,
-                            gpu.active_nvlink_mask,
-                            &mapping,
-                            params,
-                        ),
-                        None => status::NOT_SUPPORTED,
-                    },
-                    CeState::NotLoaded => status::NOT_SUPPORTED,
-                    CeState::Invalidated => status::INVALID_STATE,
-                }
+                gp100_engine_partnerlist_control(gpu, params)
             }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
