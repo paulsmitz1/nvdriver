@@ -16357,6 +16357,30 @@ fn power_limit_slot_stays_owned_until_post_join_release() {
     nv_rs_rmapi_gpu_release_power_slot(other_gpu);
 }
 
+/// The cap the 5 Hz governor of a Tesla V100 PCIe 16 GB (10de:1db4, 250 W) works to, with the
+/// `NV_XVE_ID` word the worker reads at 0x88000: 250 W with or without the VBIOS envelope, never
+/// the 300 W of an SXM2 board, and back to 250 W once a `-pl` request is gone with the GPU.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn v100_pcie_governor_cap_is_250_w_and_a_user_limit_ends_with_the_gpu() {
+    const GV100: [u32; 3] = [0x140, 0, 0];
+    const XVE_ID: u32 = 0x1db4_10de;
+    let gpu = 0xec00_1db4u32;
+    let cap = || (gpu_power_limit_mw(gpu), gpu_reported_power_cap_mw(gpu, GV100, XVE_ID));
+    assert_eq!(gpu_default_power_limit_mw(gpu, GV100, XVE_ID), 250_000);
+    assert_eq!(cap(), (0, 250_000));
+    set_gpu_vbios_power_limits(gpu, 100_000, 250_000, 250_000);
+    assert_eq!(cap(), (0, 250_000));
+    set_gpu_power_limit_request_mw(gpu, 200_000);
+    assert_eq!(cap(), (200_000, 200_000));
+    // A VBIOS read that fails later keeps the request inside the fallback envelope.
+    clear_gpu_vbios_power_limits(gpu, GV100, XVE_ID);
+    assert_eq!(cap(), (200_000, 200_000));
+    nv_rs_rmapi_gpu_release_power_slot(gpu);
+    assert!(power_limit_slot(gpu, false).is_none());
+    assert_eq!(cap(), (0, 250_000));
+}
+
 /// Effective power cap in mW to publish in telemetry updates: nonzero user `-pl` override
 /// when set, otherwise the captured VBIOS `PWR_POLICY` default or board fallback default.
 /// Preserves `limit_mw == 0` as the no-override sentinel.

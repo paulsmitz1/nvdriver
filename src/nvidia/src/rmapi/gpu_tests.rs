@@ -17718,6 +17718,58 @@ fn power_limit_is_taken_only_where_a_governor_runs() {
     assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0, 300_000, 0));
 }
 
+/// Tesla V100 PCIe 16 GB (10de:1db4), a 250 W board: stock 580.178.04 reports min 100 W, default,
+/// max and enforced 250 W, and answers 0x1f to `nvidia-smi -pl` outside that range [O]
+/// (`tests/offline/fixtures/power_provenance.md`, TGP row 2). Without a VBIOS read the driver keeps
+/// that envelope, never the 150 / 300 / 300 W of the SXM2 boards, and a reset goes back to 250 W.
+#[test]
+fn v100_pcie_16gb_power_limits_are_100_to_250_w() {
+    let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    let ask = |sub: &mut Gp100Subdevice, client: u8, mw: u32| {
+        let mut request = std::vec![1, client, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        request[4..8].copy_from_slice(&mw.to_le_bytes());
+        let status = sub.control(set, &mut request);
+        let facts = sub.facts();
+        (status, facts.power_limit_mw, facts.power_limit_request_mw)
+    };
+    let in_force = |sub: &mut Gp100Subdevice| {
+        let mut out = std::vec![1u8, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let cmd = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT;
+        assert_eq!(sub.control(cmd, &mut out), 0);
+        word(&out, 4)
+    };
+    let policy = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+        assert_ne!(info[0x28], 0xff);
+        let at = 0x60 + usize::from(info[0x28]) * 0xe4;
+        (word(&info, at), word(&info, at + 4), word(&info, at + 8))
+    };
+
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
+    assert_eq!(
+        v100.facts().pwr_limits(),
+        crate::rmapi::nvml_ctrl::GV100_PCIE_PWR_LIMITS
+    );
+    assert_eq!(v100.facts().power_limit_mw, 250_000);
+    assert_eq!(policy(&mut v100), (100_000, 250_000, 250_000));
+    assert_eq!(in_force(&mut v100), 250_000);
+
+    v100.facts().gv100_gr_static_info_loaded = true;
+    // `nvidia-smi -pl 300` and anything above 250 W or below 100 W: refused, limit unchanged.
+    for mw in [300_000, 250_001, 99_999] {
+        assert_eq!(ask(&mut v100, 0xfe, mw), (0x1f, 250_000, 0), "{mw} mW");
+    }
+    assert_eq!(ask(&mut v100, 0xfe, 200_000), (0, 200_000, 200_000));
+    assert_eq!(in_force(&mut v100), 200_000);
+    assert_eq!(ask(&mut v100, 0xfe, 300_000), (0x1f, 200_000, 200_000));
+    assert_eq!(ask(&mut v100, 0xfe, 100_000), (0, 100_000, 100_000));
+    assert_eq!(ask(&mut v100, 0xfe, 250_000), (0, 250_000, 250_000));
+    // Reset (another client, 0xffffffff): back to the 250 W default, no request kept.
+    assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0, 250_000, 0));
+    assert_eq!(in_force(&mut v100), 250_000);
+}
+
 /// A board whose VBIOS names no power limit: the replies of stock 580.178.04, run offline with
 /// two Fermi VBIOS images: one has no power policy table, one has a version 0x10 table [E].
 #[test]
