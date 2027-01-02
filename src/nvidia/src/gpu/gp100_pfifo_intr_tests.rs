@@ -221,6 +221,36 @@ fn enable_pfifo_interrupts_leaves_nothing_behind_on_an_error() {
     );
 }
 
+/// A write that fails in the rollback too leaves the record: the caller keeps the saved words
+/// until a later restoration succeeds, instead of losing the original state.
+#[test]
+fn enable_pfifo_interrupts_reports_a_failed_rollback() {
+    /// Every write to `blocked` fails, so the rollback of a failed enable write fails too.
+    struct Blocked(FifoMock, u32);
+    impl RegisterIo for Blocked {
+        fn read32(&mut self, a: u32) -> Result<u32, NvStatus> {
+            self.0.read32(a)
+        }
+        fn write32(&mut self, a: u32, v: u32) -> Result<(), NvStatus> {
+            if a == self.1 {
+                return Err(NvStatus(0x40));
+            }
+            self.0.write32(a, v)
+        }
+    }
+    let mut saved = PfifoInterrupts::EMPTY;
+    let mut m = Blocked(FifoMock(HashMap::from([(PFIFO_CFG0, 1)])), 0x4014c);
+    // The enable write to 0x4014c fails and the rollback's write to the same word fails too.
+    assert_eq!(
+        enable_pfifo_interrupts(&mut m, &mut saved),
+        PfifoSources::Partly
+    );
+    // The saved words still hold the values read before any write.
+    assert_eq!(saved.pbdmas, 1);
+    assert_eq!(saved.pbdma[0], [0, 0, 0]);
+    assert_eq!(saved.intr_en, 0);
+}
+
 #[test]
 fn the_mmu_fault_interrupt_comes_on_again_when_no_fault_is_pending() {
     for (pending, en, result, after) in [

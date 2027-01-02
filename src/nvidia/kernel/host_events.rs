@@ -81,6 +81,13 @@ pub(crate) struct Chip {
     fifo: bool,
 }
 
+impl Chip {
+    /// Whether the module parameter turns the events of this chip on.
+    pub(crate) fn events_on(&self) -> bool {
+        (self.enabled)()
+    }
+}
+
 static GP100: Chip = Chip {
     // SAFETY: reads a module parameter.
     enabled: || unsafe { nv_rs_gp100_events() } & 1 != 0,
@@ -424,6 +431,9 @@ impl HostEvents {
             return Some(false);
         }
         let (mut got, mut stuck) = (0u32, 0u32);
+        // The PMC bits of the sources acknowledged in this pass: GR and a copy engine can share a
+        // bit, and an event of one must not quarantine the bit because the other had none.
+        let mut acked = 0u32;
         let mut fifo = (0, 0);
         let gr_bit = self.gr_bit.load(Ordering::Relaxed);
         if gr_bit < 32 && p & (1 << gr_bit) != 0 {
@@ -432,6 +442,7 @@ impl HostEvents {
             if ack != 0 && !is_pri_fault_word(s) {
                 wr(pci, 0x40_0120, ack);
                 got |= 1;
+                acked |= 1 << self.gr_bit;
             } else {
                 stuck |= 1 << gr_bit;
             }
@@ -446,6 +457,7 @@ impl HostEvents {
             if !is_pri_fault_word(s) && s & 2 != 0 {
                 wr(pci, r, 2);
                 got |= 1 << (1 + i);
+                acked |= 1 << b;
             } else {
                 stuck |= 1 << b;
             }
@@ -468,6 +480,8 @@ impl HostEvents {
                 fifo = (s, after);
             }
         }
+        // A bit whose sources were all empty stays quarantined; one with an acknowledged source does not.
+        stuck &= !acked;
         // A write that fails masks nothing: the bits stay ours, and the next interrupt tries again.
         if stuck != 0 && wr_rc(pci, PMC_INTR_EN_CLEAR_NONSTALL, stuck) == 0 {
             self.mask.fetch_and(!stuck, Ordering::AcqRel);
@@ -519,7 +533,9 @@ impl HostEvents {
         );
     }
 
-    fn unmask_hw(&self, owner_arm: bool) -> i32 {
+    /// `stall_armed`: the chained stall source was enabled by this arm, so an ordinary arm with no
+    /// healthy non-stall source still turns delivery on (and resumes a pending event) instead of failing.
+    fn unmask_hw(&self, owner_arm: bool, stall_armed: bool) -> i32 {
         let rc = {
             // The ordinary arm runs with no lock held: take the exclusion the top half holds
             // (`owner->top_lock`) across the mask snapshot and the enable write, so a quarantine
@@ -537,7 +553,7 @@ impl HostEvents {
             if owner_arm {
                 self.fifo_left.store(0, Ordering::Relaxed);
             }
-            if m == 0 && owner_arm {
+            if m == 0 && owner_arm && !stall_armed {
                 return ENODEV;
             }
             self.on.store(true, Ordering::Release);
@@ -655,14 +671,26 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx()),
             None => 0,
         };
+        // Without a healthy stall source nothing was enabled and nothing has failed: the non-stall
+        // sources alone decide, and with none of those the arm fails.
+        let no_stall = rc == crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL;
+        if no_stall {
+            rc = -5;
+        }
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
-        // After a failed stall unmask nothing is enabled: the adapter then masks or disarms the owner, and does not
-        // always call `mask` again. A masked PFIFO stays in `stuck` for the next arm.
+        let stall_armed = rc == 0 && e.inner().is_some();
+        // After a failed stall unmask nothing is enabled (#5015): the adapter then masks or disarms the owner, and
+        // does not always call `mask` again. A masked PFIFO stays in `stuck` for the next arm. Without a healthy
+        // stall source nothing has failed, and the non-stall sources alone decide (#5142).
         if rc == 0
-            && (!owner_arm || e.inner().is_none() || e.mask.load(Ordering::Acquire) != 0 || retry_pfifo)
+            || (no_stall
+                && (e.mask.load(Ordering::Acquire) != 0 || retry_pfifo || (owner_arm && e.inner().is_none())))
         {
-            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            rc = e.unmask_hw(owner_arm);
+            // Arm healthy non-stall sources or publish delivery after a successful stall-only arm: with
+            // every non-stall source quarantined (mask 0) nothing is enabled, but `on` is published and an
+            // event left pending is scheduled. Only a successful stall arm or no healthy stall source gets
+            // here, so the non-stall result is the arm's result.
+            rc = e.unmask_hw(owner_arm, stall_armed);
         }
         rc
     }

@@ -54,6 +54,20 @@ const PGRAPH_WARP_REPORT_1528: u32 = 0x04c5_eb76;
 const PGRAPH_SUBCHANNEL_CLASS: u32 = 0x0040_4200;
 const PGRAPH_INTR_SW_METHOD: u32 = 0x0000_0010;
 const PGRAPH_INTR_EXCEPTION: u32 = 0x0020_0000;
+/// `NV_PGRAPH_INTR_FECS_ERROR`: the summary bit of the FECS host interrupts. It stays set while
+/// [`FECS_HOST_INT_STATUS`] is non-zero, so acknowledging it alone does not clear it.
+const PGRAPH_INTR_FECS_ERROR: u32 = 0x0008_0000;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_STATUS`. Stock 580.178.04 `_nv032475rm` (Graphics slot +0x1e0 on
+/// GP100 and GV100) reads it and clears its bits through [`FECS_HOST_INT_CLEAR`]
+/// (see `pascal_cilp.rs`); nvgpu `gk20a_gr_handle_fecs_error` does the same for every bit.
+const FECS_HOST_INT_STATUS: u32 = 0x0040_9c18;
+/// `NV_PGRAPH_PRI_FECS_HOST_INT_CLEAR`, write one to clear.
+const FECS_HOST_INT_CLEAR: u32 = 0x0040_9c20;
+/// `CTXSW_INTR1`, "CILP save done": the only FECS host bit that is not an error.
+const FECS_HOST_INT_CTXSW_INTR1: u32 = 1 << 1;
+/// `NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(6)`: the FECS ucode's error code for `CTXSW_INTR0`
+/// (nvgpu `gk20a_gr_handle_fecs_error`).
+const FECS_CTXSW_MAILBOX6: u32 = 0x0040_9818;
 const PGRAPH_EX_FE: u32 = 1 << 0;
 const PGRAPH_EX_MEMFMT: u32 = 1 << 1;
 const PGRAPH_EX_PD: u32 = 1 << 2;
@@ -210,6 +224,16 @@ const TPC_EX_MPC: u32 = 1 << 4;
 /// The TPC units (`TPC + 0x508`) that `_nv032471rm` treats the same: PE (bit 2) and MPC (4).
 /// TEX (0) and bit 3, which it reports on Maxwell and Pascal only, are stock divergence SD-5265.
 const TPC_EX_UNITS: u32 = TPC_EX_PE | TPC_EX_MPC;
+/// TEX (bit 0) and L1C (bit 3) of `TPC + 0x508`, which only Maxwell and Pascal raise. Their error registers are
+/// reset on those chips, but their errors are not reported (stock divergence SD-5265).
+const TPC_EX_TEX_L1C: u32 = (1 << 0) | (1 << 3);
+/// `TPC + 0x2c4` selects the TEX pipe whose `TPC + 0x224` the next access reaches: 1 and 2 are the two pipes
+/// (`_nv032540rm`; nvgpu's GM20B names: `tex_m_routing`, `sel_pipe0`, `sel_pipe1`).
+const TEX_ROUTING: u32 = 0x2c4;
+const TEX_PIPES: [u32; 2] = [1, 2];
+/// The error registers of TEX (`TPC + 0x224`, one for each pipe) and of L1C (`TPC + 0x48c`, `_nv032522rm`).
+const TEX_HWW_ESR: u32 = 0x224;
+const L1C_HWW_ESR: u32 = 0x48c;
 const PMC_BOOT_0: u32 = 0;
 const PMC_BOOT_42: u32 = 0x0a00;
 const PPWR_FALCON_IRQSTAT: u32 = 0x0010_a008;
@@ -358,6 +382,9 @@ pub struct PgraphExceptionSummary {
     /// The first register that could not be read, 0 if there is none: an error in it is not in this
     /// summary.
     pub unread: u32,
+    /// The TPCs whose TEX and L1C error registers the sweep reset (Maxwell and Pascal):
+    /// `(gpc << 28) | (tpc << 24)` of the first one, and their number in the low byte. 0 if none.
+    pub tex_l1c_reset: u32,
 }
 
 /// Updates `(detail, valid, fatal)` with a candidate TPC detail without using `0`
@@ -620,6 +647,23 @@ fn clear_sm_regs(
     Ok(())
 }
 
+/// Resets the TEX error register of both pipes and the L1C error register of the TPC at `base` on a Maxwell or
+/// Pascal, as stock's `_nv032540rm` and `_nv032522rm` do: the word as read with bit 30 set. One that can't be read
+/// gets the start-up value with bit 30. The pipe selection gets its old value back, or 0 if it can't be read.
+/// Their errors are not reported (stock divergence SD-5265): an MMU fault of a TEX client, which sets TEX here,
+/// has its own Xid 31.
+fn reset_tex_l1c(io: &mut impl RegisterIo, base: u32) -> Result<(), NvStatus> {
+    let routing = read_word(io, base + TEX_ROUTING).unwrap_or(0);
+    for pipe in TEX_PIPES {
+        io.write32(base + TEX_ROUTING, pipe)?;
+        let esr = read_word(io, base + TEX_HWW_ESR).unwrap_or(HWW_ENABLE);
+        io.write32(base + TEX_HWW_ESR, esr | PGRAPH_HWW_RESET_BIT30)?;
+    }
+    io.write32(base + TEX_ROUTING, routing)?;
+    let esr = read_word(io, base + L1C_HWW_ESR).unwrap_or(HWW_ENABLE);
+    io.write32(base + L1C_HWW_ESR, esr | PGRAPH_HWW_RESET_BIT30)
+}
+
 const fn tpc_base(gpc: u32, tpc: u32) -> u32 {
     0x0050_4000 + gpc * 0x8000 + tpc * 0x800
 }
@@ -801,6 +845,8 @@ pub fn clear_pgraph_exceptions_capturing(
     // The units with an error: of each GPC, and the TPCs (bit `gpc * 8 + tpc`) with one of PE and MPC.
     let mut units = [0u32; 6];
     let (mut pe, mut mpc) = (0u64, 0u64);
+    // The TPCs of a Maxwell or Pascal with a TEX or L1C error.
+    let mut tex = 0u64;
     // The TPCs whose SM registers were looked at.
     let mut read = 0u64;
     if (raised & PGRAPH_EX_GPC) != 0 {
@@ -839,6 +885,11 @@ pub fn clear_pgraph_exceptions_capturing(
                     lost.note(base + 0x508, status);
                 }
                 let tpc_ex = tpc_word.unwrap_or(0);
+                // A TEX or L1C error left there keeps the exception up: the PGRAPH interrupt comes again at once
+                // until the storm breaker turns it off, and the engine takes no new work.
+                if gp10x && chip_known && (tpc_ex & TPC_EX_TEX_L1C) != 0 {
+                    tex |= place;
+                }
                 // Without the chip the MPC ESR is not written, so its error is left like that of an SM:
                 // each pass would report it again, for the context of its own time.
                 let units = if chip_known {
@@ -1072,7 +1123,9 @@ pub fn clear_pgraph_exceptions_capturing(
             let (pe, mpc) = (tpcs_of(pe), tpcs_of(mpc));
             let unread = all && (lost.gpcs >> gpc) & 1 != 0;
             let unread_tpcs = if all { tpcs_of(lost.tpcs) } else { 0 };
-            if raised == 0 && !unread && (pe | mpc | unread_tpcs) == 0 {
+            // Maxwell and Pascal: also behind an unread word of a TPC, each of which has TEX and L1C.
+            let tex = tpcs_of(tex) | if gp10x && chip_known { unread_tpcs } else { 0 };
+            if raised == 0 && !unread && (pe | mpc | tex | unread_tpcs) == 0 {
                 continue;
             }
             // The TPCs of each PPC: 0 if the GPC does not have it or if that is not known.
@@ -1095,10 +1148,20 @@ pub fn clear_pgraph_exceptions_capturing(
                     reset_hww(io, out, place, esr, tpcs != 0).map_err(failed)?;
                 }
             }
-            for tpc in (0..7).filter(|tpc| ((pe | mpc | unread_tpcs) >> tpc) & 1 != 0) {
+            for tpc in (0..7).filter(|tpc| ((pe | mpc | tex | unread_tpcs) >> tpc) & 1 != 0) {
                 let bit = 1 << tpc;
                 let place = || HwwUnit::Gpc((gpc << 28) | (tpc << 24));
                 let base = tpc_base(gpc, tpc);
+                if tex & bit != 0 {
+                    reset_tex_l1c(io, base).map_err(failed)?;
+                    let count = (out.tex_l1c_reset & 0xff).saturating_add(1).min(0xff);
+                    let first = if out.tex_l1c_reset == 0 {
+                        (gpc << 28) | (tpc << 24)
+                    } else {
+                        out.tex_l1c_reset & !0xff
+                    };
+                    out.tex_l1c_reset = first | count;
+                }
                 if (pe | unread_tpcs) & bit != 0 {
                     let exists = (pe | has) & bit != 0;
                     reset_hww(io, out, place(), (base + 0x84, HWW_ENABLE), exists)
@@ -1546,6 +1609,10 @@ pub struct ServiceOutcome {
     pub pgraph_exception_detail_fatal: bool,
     pub pgraph_warp_esr: u32,
     pub pgraph_sm_global_esr: u32,
+    /// [`PgraphExceptionSummary::tex_l1c_reset`] of the first pass that reset a TEX or L1C error register, as
+    /// `(gpc << 12) | (tpc << 8) | count`. A `u16`, so that the outcome stays within the size that its zeroing
+    /// needs no `memset` in the kernel object.
+    pub pgraph_tex_l1c_reset: u16,
     pub hub_intr_serviced: u32,
     pub non_replayable_mmu_fault: Option<NonReplayableMmuFault>,
     pub hub_paused_for_capacity: bool,
@@ -1569,6 +1636,10 @@ pub struct ServiceOutcome {
     /// waits. The caller requests the capacity-gated poll, which queues the record and turns the
     /// enable on again. The other PFIFO sources stay armed.
     pub pascal_mmu_paused: bool,
+    /// The FECS host interrupt bits ([`FECS_HOST_INT_STATUS`]) this pass cleared.
+    pub fecs_host_status: u32,
+    /// [`FECS_CTXSW_MAILBOX6`] read with the first FECS host interrupt of this pass.
+    pub fecs_mailbox6: u32,
 }
 
 impl ServiceOutcome {
@@ -1604,6 +1675,7 @@ impl ServiceOutcome {
             || self.non_replayable_mmu_fault.is_some()
             || self.fatal_xid != 0
             || self.stuck_mask != 0
+            || self.fecs_host_status != 0
     }
 }
 
@@ -2475,6 +2547,33 @@ impl StormGuardedServicer {
         Ok(())
     }
 
+    /// Clears the FECS host interrupt behind `PGRAPH_INTR_FECS_ERROR`, as stock's `_nv032475rm`
+    /// and nvgpu's `gk20a_gr_handle_fecs_error` do: read [`FECS_HOST_INT_STATUS`], keep it and
+    /// the ucode's error code (mailbox 6) for the log, write the bits to [`FECS_HOST_INT_CLEAR`].
+    /// Without this the summary bit comes back after its acknowledge and the storm breaker turns
+    /// PGRAPH off. Any bit but `CTXSW_INTR1` is an error of the context switch: the pass is
+    /// marked incomplete. An unreadable status clears nothing. The bits are logged, not reported
+    /// (stock divergence SD-5265d).
+    fn service_fecs_host_intr(
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<bool, NvStatus> {
+        let status = io.read32(FECS_HOST_INT_STATUS)?;
+        if status == 0 {
+            return Ok(true);
+        }
+        if is_pri_fault_word(status) {
+            return Ok(false);
+        }
+        if outcome.fecs_host_status == 0 {
+            let mailbox6 = io.read32(FECS_CTXSW_MAILBOX6)?;
+            outcome.fecs_mailbox6 = mailbox6;
+        }
+        outcome.fecs_host_status |= status;
+        io.write32(FECS_HOST_INT_CLEAR, status)?;
+        Ok(status & !FECS_HOST_INT_CTXSW_INTR1 == 0)
+    }
+
     /// Drains pending `PGRAPH_INTR` bits using at most `*budget` passes. Returns
     /// `Ok((drained, deferred, last_real_ex))` where `drained` is `true` when `PGRAPH_INTR`
     /// read `0` before exhausting budget, `deferred` is `true` when draining stopped BEFORE
@@ -2598,6 +2697,11 @@ impl StormGuardedServicer {
                 if summary.exception != 0 {
                     last_serviced_real_exception = true;
                 }
+                if outcome.pgraph_tex_l1c_reset == 0 {
+                    let reset = summary.tex_l1c_reset;
+                    outcome.pgraph_tex_l1c_reset =
+                        (((reset >> 16) & 0xff00) | (reset & 0xff)) as u16;
+                }
                 if let Some(xid) = summary.fatal_xid_code() {
                     if outcome.fatal_xid == 0 {
                         outcome.fatal_xid = xid;
@@ -2610,6 +2714,10 @@ impl StormGuardedServicer {
                     sink.record(summary, xid);
                 }
                 clear_res.map_err(PgraphClearPhaseError::status)?;
+            }
+            if (gr_intr & PGRAPH_INTR_FECS_ERROR) != 0 {
+                self.pgraph_fifo_restore_pending = true;
+                incomplete |= !Self::service_fecs_host_intr(io, outcome)?;
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
@@ -3420,6 +3528,11 @@ mod tests {
                 PFIFO_INTR_0 | PFIFO_INTR_RUNLIST | PGRAPH_INTR | MMU_FAULT_STATUS => {
                     let cur = self.get(offset);
                     self.regs.insert(offset, cur & !value);
+                    // The FECS summary bit follows the FECS host status, as on the chip.
+                    if offset == PGRAPH_INTR && self.get(FECS_HOST_INT_STATUS) != 0 {
+                        let cur = self.get(PGRAPH_INTR);
+                        self.set(PGRAPH_INTR, cur | PGRAPH_INTR_FECS_ERROR);
+                    }
                     if offset == PGRAPH_INTR
                         && value == PGRAPH_INTR_SW_METHOD
                         && let Some((intr, addr)) = self.after_sw.pop_front()
@@ -3436,12 +3549,80 @@ mod tests {
                     let cur = self.get(PMC_INTR_EN_0);
                     self.regs.insert(PMC_INTR_EN_0, cur & !value);
                 }
+                FECS_HOST_INT_CLEAR => {
+                    let cur = self.get(FECS_HOST_INT_STATUS);
+                    if !is_pri_fault_word(cur) {
+                        self.regs.insert(FECS_HOST_INT_STATUS, cur & !value);
+                    }
+                    self.regs.insert(offset, value);
+                }
                 _ => {
                     self.regs.insert(offset, value);
                 }
             }
             Ok(())
         }
+    }
+
+    /// A FECS host interrupt at the first context (Tesla P4, p4-fecs-start-9cd1ec702 run 2:
+    /// `PGRAPH_INTR = 0x80000`, then the storm breaker turned PGRAPH off). The service clears it
+    /// at `FECS_HOST_INT_STATUS`, so PGRAPH stays on and the status and mailbox 6 are reported.
+    #[test]
+    fn fecs_host_interrupt_is_cleared_at_its_source() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0x0002_0000);
+        gpu.set(FECS_CTXSW_MAILBOX6, 0x0000_1234);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.rearmed_mask, PMC_BIT_PGRAPH);
+        assert_eq!(out.pgraph_serviced, PGRAPH_INTR_FECS_ERROR);
+        assert_eq!(
+            (out.fecs_host_status, out.fecs_mailbox6),
+            (0x0002_0000, 0x1234)
+        );
+        assert!(out.pgraph_incomplete);
+        assert!(out.should_note_irq_serviced(true));
+        assert_eq!(gpu.get(FECS_HOST_INT_CLEAR), 0x0002_0000);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+        assert_eq!(gpu.get(PMC_INTR_EN_0), PMC_BIT_PGRAPH);
+    }
+
+    /// `CTXSW_INTR1` (CILP save done) is cleared the same way and is not an error.
+    #[test]
+    fn fecs_ctxsw_intr1_alone_is_not_an_error() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, FECS_HOST_INT_CTXSW_INTR1);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.stuck_mask, 0);
+        assert_eq!(out.fecs_host_status, FECS_HOST_INT_CTXSW_INTR1);
+        assert!(!out.pgraph_incomplete);
+        assert_eq!(gpu.get(FECS_HOST_INT_STATUS), 0);
+        assert_eq!(gpu.get(PGRAPH_INTR), 0);
+    }
+
+    /// An unreadable FECS host status is not written back: the bit stays and the storm breaker
+    /// still turns PGRAPH off, as before.
+    #[test]
+    fn unreadable_fecs_host_status_clears_nothing() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_FECS_ERROR);
+        gpu.set(FECS_HOST_INT_STATUS, 0xbadf_1201);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        assert!(svc.top_half(&mut gpu).unwrap());
+        let out = svc.thread_service(&mut gpu).unwrap();
+        assert_eq!(out.fecs_host_status, 0);
+        assert!(!gpu.regs.contains_key(&FECS_HOST_INT_CLEAR));
+        assert_eq!(out.stuck_mask, PMC_BIT_PGRAPH);
     }
 
     #[test]
@@ -4075,14 +4256,19 @@ mod tests {
                     .any(|&(warp, global)| {
                         summary.unread == TPC3 + warp && gpu.regs.get(&(TPC3 + global)) == Some(&4)
                     });
+                // Only the last attempt resets TEX and L1C behind an unread TPC word.
+                let same = PgraphExceptionSummary {
+                    tex_l1c_reset: first.tex_l1c_reset,
+                    ..summary
+                };
                 let expected = PgraphExceptionSummary {
                     sm_global_esr: 0,
                     sm_global_esr_fatal: 0,
                     gpc_detail_fatal: false,
-                    ..summary
+                    ..same
                 };
                 if summary.unread != FECS_CURRENT_CTX {
-                    assert_eq!(first, if held { expected } else { summary });
+                    assert_eq!(first, if held { expected } else { same });
                 }
                 (once, summary, first_gpu)
             };
