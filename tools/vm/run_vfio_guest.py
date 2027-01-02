@@ -2892,6 +2892,70 @@ RUST_UNLOAD_ERRORS = (
 )
 
 
+RUST_UNLOAD_WAIT_S = 60
+
+_RUST_UNLOAD_TEMPLATE = r"""
+# A process the workload left behind keeps nvidia_rs in use, and busybox rmmod (O_NONBLOCK) then fails
+# with EAGAIN although the driver is fine: a CUDA job killed by `timeout` whose context is still being torn
+# down, or a background sampler. Kill what still has a driver node open or mapped, wait for it to go,
+# unbind, and give the module up to @WAIT@ s to drop its last reference. Each wait is marked; a count that
+# stays up is a real leak: the run fails with the count and the holders printed.
+NV_RS_PROC=${NV_RS_PROC:-/proc}
+NV_RS_DRV=${NV_RS_DRV:-/sys/bus/pci/drivers/nvidia_rs}
+nv_rs_holders() {
+    for p in "$NV_RS_PROC"/[0-9]*; do
+        pid=${p##*/}
+        [ "$pid" = 1 ] || [ "$pid" = "$$" ] && continue
+        held=
+        for f in "$p"/fd/*; do
+            case "$(readlink "$f" 2>/dev/null)" in /dev/nvidia*) held=1; break ;; esac
+        done
+        [ -z "$held" ] && grep -q ' /dev/nvidia' "$p/maps" 2>/dev/null && held=1
+        [ -n "$held" ] && echo "$pid"
+    done
+}
+nv_rs_refcnt() { awk '$1=="nvidia_rs"{print $3}' "$NV_RS_PROC/modules" 2>/dev/null; }
+nv_rs_left=$(nv_rs_holders)
+for pid in $nv_rs_left; do
+    mark "NV_RS_VFIO_UNLOAD_KILL pid=$pid comm=$(cat "$NV_RS_PROC/$pid/comm" 2>/dev/null)"
+    kill -9 "$pid" 2>/dev/null
+done
+nv_rs_w=0
+while [ -n "$nv_rs_left" ] && [ -n "$(nv_rs_holders)" ] && [ "$nv_rs_w" -lt @WAIT@ ]; do
+    sleep 1; nv_rs_w=$((nv_rs_w + 1))
+done
+for bdf in $GPU_BDF_LIST; do
+    echo "$bdf" > "$NV_RS_DRV/unbind" 2>/dev/null || true
+done
+nv_rs_r=0
+while [ -n "$(nv_rs_refcnt)" ] && [ "$(nv_rs_refcnt)" != 0 ] && [ "$nv_rs_r" -lt @WAIT@ ]; do
+    sleep 1; nv_rs_r=$((nv_rs_r + 1))
+done
+if [ "$nv_rs_w" != 0 ] || [ "$nv_rs_r" != 0 ]; then
+    mark "NV_RS_VFIO_UNLOAD_WAITED holders_s=$nv_rs_w refcnt_s=$nv_rs_r refcnt=$(nv_rs_refcnt)"
+fi
+if [ -n "$(nv_rs_refcnt)" ] && [ "$(nv_rs_refcnt)" != 0 ]; then
+    mark "NV_RS_VFIO_UNLOAD_BUSY refcnt=$(nv_rs_refcnt) after @WAIT@ s"
+    for pid in $(nv_rs_holders); do
+        mark "NV_RS_VFIO_UNLOAD_HOLDER pid=$pid comm=$(cat "$NV_RS_PROC/$pid/comm" 2>/dev/null) state=$(awk '/^State/{print $2}' "$NV_RS_PROC/$pid/status" 2>/dev/null)"
+    done
+fi
+# The helper refuses to go while it holds a retained PCI claim: that is no clean unload.
+if rmmod nvidia_rs && rmmod @HELPER@; then
+    mark "NV_RS_VFIO_RMMOD_OK"
+else
+    mark "NV_RS_VFIO_RMMOD_FAIL"
+fi
+"""
+
+
+def rust_unload_block(helper_stem: str, wait_s: int = RUST_UNLOAD_WAIT_S) -> str:
+    """The guest init's nvidia_rs unload: kill leftover holders, unbind, wait for the module count, rmmod."""
+    if not re.fullmatch(r"[A-Za-z0-9_]+", helper_stem) or wait_s < 1:
+        raise ValueError(f"bad unload parameters {helper_stem!r} {wait_s!r}")
+    return _RUST_UNLOAD_TEMPLATE.replace("@WAIT@", str(int(wait_s))).replace("@HELPER@", helper_stem)
+
+
 def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     """Checks whether the guest driver unloaded cleanly across GV100, Maxwell/Pascal, and GSP-RM."""
     if any(tok in serial_log for tok in ("BUG:", "Oops:", "Kernel panic")):
@@ -3136,17 +3200,7 @@ echo live > /tmp/sys_module/nvidia/initstate
 echo live > /tmp/sys_module/nvidia_uvm/initstate
 mount --bind /tmp/sys_module /sys/module
 """
-        unload_block = f"""
-for bdf in $GPU_BDF_LIST; do
-    echo "$bdf" > /sys/bus/pci/drivers/nvidia_rs/unbind 2>/dev/null || true
-done
-# The helper refuses to go while it holds a retained PCI claim: that is no clean unload.
-if rmmod nvidia_rs && rmmod {Path(RUST_HELPER_KO).stem}; then
-    mark "NV_RS_VFIO_RMMOD_OK"
-else
-    mark "NV_RS_VFIO_RMMOD_FAIL"
-fi
-"""
+        unload_block = rust_unload_block(Path(RUST_HELPER_KO).stem)
 
     init_script = f"""#!/bin/busybox sh
 /bin/busybox --install -s /bin
