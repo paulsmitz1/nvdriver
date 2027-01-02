@@ -2897,12 +2897,15 @@ Existing entries keep their original numbers.
   the PTEs get that IOVA plus the offset. One mapping per accessing GPU and window. Since the IOVA sits in the
   accessing GPU's page tables, it is unmapped only when nothing there can use it: when the accessing GPU ends with its
   DMA confirmed stopped, and at module unload. An accessing GPU that ends without that confirmation keeps its
-  mappings for good, like its other DMA mappings (`dma_leaked`). A removed owner only retires its windows: no new
+  mappings, and a reference on its device, until a later removal-path retry sees its DMA drain succeed
+  (`nv_rs_pci_drain_removed_dma`); then they are unmapped, as for its other `dma_leaked` DMA mappings. If the drain
+  never succeeds, they stay mapped, also across module unload. A removed owner only retires its windows: no new
   address comes from them, and each mapping stays until its accessing GPU ends. A window is keyed by the owner's probe
   (`Ga10xGpu::probe`), so an owner removed and probed again gets new mappings beside its retired ones even when its
   device handle, GPU ID and BAR are the same. Either way the IOMMU never gives a
   freed IOVA to another mapping that a stale peer PTE would then reach. A refused mapping is remembered and not retried
-  until the accessing GPU ends. A GPU not behind a translating IOMMU keeps the physical address. The caps (0x127
+  until the accessing GPU ends or the owner is removed; a later probe of the owner is tried again. A GPU not behind a
+  translating IOMMU keeps the physical address. The caps (0x127
   `0x47`, 0x12b matrix), `NV50_P2P` and nvdriver's UVM report P2P for such a pair before any mapping is tried. Stock
   UVM on nvdriver's UVM interface (`nv_rs_uvm_iface_get_p2p_caps`) does not: its peer setup and external PTEs take the
   mailbox and peer-ID route, which such a pair does not have, so it gets no PCIe link there. Without the bit nothing
@@ -2921,7 +2924,10 @@ Existing entries keep their original numbers.
   `src/nvidia/kernel/gsp_route.rs` (`pcie_peer_bar1`), `src/nvidia/src/rmapi/system.rs` (`pcie_p2p_remap_pair`),
   `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_map_peer_mmio`), `src/nvidia/kernel/ga10x.rs` (`end_with_restore`,
   `mark_suspend_teardown_skipped`, `end_all`).
-- **Status:** open; opt-in, not yet run on hardware.
+- **Status:** open; opt-in. Two RTX 3090s (GA102) behind a translating AMD-Vi IOMMU passed CUDA P2P, VMM P2P and
+  two-GPU UVM tests on the PR's first heads (through 2f13c01c5; 4d94b2410 changed only the `ga10x_gsp=0` answer).
+  The later mapping-lifetime changes (retire on owner removal, retain until a confirmed DMA stop, the owner-probe
+  key) have not yet been run on a two-GPU machine whose IOMMU translates.
 
 ### SD-4994: PCIe AtomicOp requester is enabled during PCI open rather than gated on a peer-atomics request
 
