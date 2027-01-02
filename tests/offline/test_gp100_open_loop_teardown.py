@@ -81,7 +81,8 @@ class OpenLoopTeardownTest(unittest.TestCase):
 
     def test_the_release_puts_the_clocks_back_before_the_pmu_stops(self) -> None:
         source = SIGNED_GR.read_text()
-        retire = rust_function(source, "retire")
+        # #5484 moved the body of `retire` into `retire_with` (shared with `retire_after_failure`).
+        retire = rust_function(source, "retire_with")
         self.assertLess(retire.index("lower_clocks(pci, guard, clocks)"), retire.index("release(pci, guard"))
         self.assertIn(".and(clocks)", retire)
         # The 200 ms check of the worker is the periodic hook: it follows the load (SD-5510), and
