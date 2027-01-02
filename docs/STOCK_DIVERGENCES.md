@@ -1483,6 +1483,16 @@ Existing entries keep their original numbers.
   up to `bar1_identity_bytes`), 2 MiB where aligned, the same route as a GA10x pair (`pcie_peer_bar1`). Memory outside
   the window keeps the peer aperture and the mailbox. The default `0` is stock. The UVM bridge path
   (`uvm_interface_ffi.rs`) always uses the peer aperture. The parameter is read once at load and changes no register.
+  Safety conditions on top (after the 1 Jan 2027 23:21 C4130 hang, below): the route is taken only for two GPUs that
+  were proven at probe to sit below the same PCIe switch upstream port on bare metal, with ACS on both downstream ports
+  not redirecting or blocking P2P (`RR`, `CR`, `EC` clear) and BAR1's bus address equal to its CPU address
+  (`nv_rs_rmapi_bar1_p2p_switch_local`, bit 4 of the probe facts). Such TLPs are routed by the switch alone and never
+  reach the root complex or the IOMMU. Under a hypervisor (x86 CPUID hypervisor bit; any non-x86 kernel, which cannot
+  tell) the option is refused with a `v100_bar1_p2p=1 refused` line. Every PTE range that points into a peer's BAR1 is
+  listed in its page tree; before that peer is removed, shut down, reset (`reset_prepare`), suspended or hit by AER,
+  `nv_rs_uvm_peer_bar1_ending` blocks new routes into it, clears those PTEs and invalidates the mapping GPU's TLB with
+  `MEMBAR_SYS`, so no access through them is in flight when the peer's BAR stops decoding. The PTEs also have to land
+  inside the owner's probed BAR1 aperture.
 - **Why:** two V100-PCIE-16GB in a VFIO guest on a c4130 (both behind one PLX 8796 switch with ACS on, so peer traffic
   goes up to the Broadwell-EP root port and back) copied at 3.5-4.9 GB/s peer to peer, against 11.7 GB/s D2H on the
   same link. The BAR1 route takes the mailbox out of that path, so a run with and without it tells whether the mailbox
@@ -1496,7 +1506,15 @@ Existing entries keep their original numbers.
 - **Code:** `src/nvidia/src/rmapi/system.rs` (`GpuTable::v100_bar1_p2p_pair`), `src/nvidia/kernel/gsp_route.rs`
   (`pcie_peer_bar1`), `src/nvidia/kernel/rmapi_node.rs` (`v100_bar1_p2p_pair`, `nv_rs_rmapi_set_v100_bar1_p2p`),
   `kernel-open/nvidia/rmapi_node.c` (`v100_bar1_p2p`), comment `stock divergence SD-5488`.
-- **Status:** open, opt-in. Host tests cover the pair selection. Not yet measured on GV100 hardware.
+- **Incident:** 1 Jan 2027 23:21:36, C4130 (four V100-PCIE behind a PLX 8796 with ACS cleared at runtime, Broadwell-EP
+  root port `8086:6f04`): the host hung with PCIe bus fatal errors on the V100 buses within a second of the first
+  BAR1-route access (`cuda-vmm-p2p-parity`, after `cuda-p2p-cyclic-read-stress`, which uses the mailbox, had passed)
+  in a VFIO guest on 05:00.0 + 06:00.0 with `v100_bar1_p2p=1`. In the guest the PTEs held guest-physical BAR addresses
+  behind an emulated switch, so the guest's P2P policy saw one switch and no Intel root port, while the real TLPs
+  (including non-posted peer reads, which the mailbox never sends) went to the host root complex. The same guest with
+  `v100_bar1_p2p=0` passed the same steps minutes earlier. Analysis: `hw-results/crash-2321-analysis.md`.
+- **Status:** open, opt-in. Host tests cover the pair selection, the switch proof, the aperture check and the revoke.
+  Not yet measured on GV100 hardware: bare metal only, staged plan in the analysis.
 
 ### SD-108: GA10x page tables of a client VA space are freed only when the operation itself shows them empty
 - **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) keeps the state of every entry of each page-table instance in

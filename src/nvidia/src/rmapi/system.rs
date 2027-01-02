@@ -73,6 +73,15 @@ pub struct GpuTable {
     translating_iommu: [bool; MAX_GPUS],
     /// Probe-time root port for each GPU, indexed by slot.
     root_ports: [PciePort; MAX_GPUS],
+    /// The PCIe switch upstream port (segment and requester id) that keeps this GPU's peer traffic inside the
+    /// switch, recorded at probe only when the driver proved it (`nv_rs_rmapi_bar1_p2p_switch_local`): bare metal
+    /// (no hypervisor), the port above the GPU is a switch downstream port whose ACS does not redirect P2P requests
+    /// or completions, and the BAR bus address is the CPU address. `None`: not proven, so the opt-in
+    /// `v100_bar1_p2p` keeps the P2P mailbox for this GPU (stock divergence SD-5488).
+    bar1_p2p_switch: [Option<u32>; MAX_GPUS],
+    /// Peer BAR1 routes into this GPU are being torn down or are off until the GPU is added again
+    /// (`nv_rs_uvm_peer_bar1_ending`, removal, shutdown, reset): no new one is made.
+    bar1_route_blocked: [bool; MAX_GPUS],
     /// Per-GPU flag set when PCIe AtomicOp requester/completer and intervening switch routing
     /// (without egress block) are enabled for this device.
     atomic_requester: [bool; MAX_GPUS],
@@ -130,6 +139,8 @@ impl GpuTable {
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
             root_ports: [PciePort::ABSENT; MAX_GPUS],
+            bar1_p2p_switch: [None; MAX_GPUS],
+            bar1_route_blocked: [false; MAX_GPUS],
             atomic_requester: [false; MAX_GPUS],
             atomic_root_route: [false; MAX_GPUS],
             board_ids: [0; MAX_GPUS],
@@ -170,6 +181,8 @@ impl GpuTable {
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
         self.root_ports[slot] = PciePort::ABSENT;
+        self.bar1_p2p_switch[slot] = None;
+        self.bar1_route_blocked[slot] = false;
         self.atomic_requester[slot] = false;
         self.atomic_root_route[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
@@ -209,6 +222,8 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.bar1_p2p_switch[slot] = None;
+        self.bar1_route_blocked[slot] = false;
         self.atomic_requester[slot] = false;
         self.atomic_root_route[slot] = false;
         self.instance_gens[slot] = 0;
@@ -285,6 +300,29 @@ impl GpuTable {
             self.translating_iommu[slot] = flag;
         }
     }
+    /// Records the switch upstream port that proves `gpu_id`'s BAR1 peer route stays inside one PCIe switch
+    /// (`None`: not proven), see [`Self::v100_bar1_p2p_pair`].
+    pub fn set_bar1_p2p_switch(&mut self, gpu_id: u32, switch: Option<u32>) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.bar1_p2p_switch[slot] = switch;
+        }
+    }
+    /// Blocks (or allows again) new peer BAR1 routes into `gpu_id`. Set before the peers' BAR1 PTEs into the GPU are
+    /// revoked at removal, shutdown and reset; a GPU added again starts unblocked.
+    pub fn set_bar1_route_blocked(&mut self, gpu_id: u32, blocked: bool) {
+        if let Some(slot) = self.slot_of_gpu(gpu_id) {
+            self.bar1_route_blocked[slot] = blocked;
+        }
+    }
+    /// The BAR1 aperture of `gpu_id` as probed: `(bus address, length)`.
+    pub fn bar1_window(&self, gpu_id: u32) -> Option<(u64, u64)> {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .map(|gpu| (gpu.card.fb_address, gpu.card.fb_size))
+            .filter(|&(addr, len)| addr != 0 && len != 0)
+    }
     pub fn set_pcie_root_port(&mut self, gpu_id: u32, port: PciePort) {
         if let Some(slot) = self.slot_of_gpu(gpu_id) {
             self.root_ports[slot] = port;
@@ -347,8 +385,15 @@ impl GpuTable {
 
     /// Whether the opt-in `v100_bar1_p2p` routes peer video memory between `gpu_a` and `gpu_b` through
     /// the owner's BAR1 window instead of the P2P mailbox (stock divergence SD-5488): the option is
-    /// on, both GPUs are GV100, PCIe P2P is allowed for the pair and neither has an active NVLink to the
-    /// other (NVLink peers keep the peer aperture).
+    /// on, both GPUs are GV100, PCIe P2P is allowed for the pair, neither has an active NVLink to the
+    /// other (NVLink peers keep the peer aperture), the route is proven to stay inside one PCIe switch
+    /// ([`Self::bar1_p2p_switch_local_pair`]) and neither GPU is being torn down.
+    ///
+    /// The switch proof is what the mailbox does not need: a BAR1 route sends non-posted peer reads, the
+    /// mailbox only posted writes. A read that leaves the switch crosses the root complex (Broadwell-EP
+    /// root ports are on stock's cross-root P2P erratum list) and, in a VFIO guest, carries a guest-physical
+    /// address that the host switch decodes against host-physical windows. The 1 Jan 2027 23:21 C4130 hang
+    /// (PCIe fatal errors on the V100 switch) came from the first BAR1-route access in such a guest.
     pub fn v100_bar1_p2p_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         let is_gv100 = |gpu_id: u32| {
             self.slot_of_gpu(gpu_id)
@@ -362,6 +407,28 @@ impl GpuTable {
             && self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
             && SystemView::nvlink_link_mask(self, gpu_a, gpu_b) == 0
             && SystemView::nvlink_link_mask(self, gpu_b, gpu_a) == 0
+            && self.bar1_p2p_switch_local_pair(gpu_a, gpu_b)
+            && !self.bar1_route_blocked_any(gpu_a, gpu_b)
+    }
+
+    /// Both GPUs were proven at probe to sit below the same PCIe switch upstream port with ACS not
+    /// redirecting P2P on their downstream ports, on bare metal: a peer TLP is routed by the switch and
+    /// never reaches the root complex or the IOMMU, so the owner's BAR1 bus address is where it lands.
+    pub fn bar1_p2p_switch_local_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let Some((a, b)) = self.slot_of_gpu(gpu_a).zip(self.slot_of_gpu(gpu_b)) else {
+            return false;
+        };
+        match (self.bar1_p2p_switch[a], self.bar1_p2p_switch[b]) {
+            (Some(sa), Some(sb)) => sa == sb,
+            _ => false,
+        }
+    }
+
+    fn bar1_route_blocked_any(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        [gpu_a, gpu_b].into_iter().any(|gpu_id| {
+            self.slot_of_gpu(gpu_id)
+                .is_none_or(|slot| self.bar1_route_blocked[slot])
+        })
     }
 
     /// Whether PCIe P2P hardware atomics (`force_p2p=0x211`) are opted in and permitted
@@ -1849,6 +1916,13 @@ mod tests {
         assert!(!table.v100_bar1_p2p_pair(B, A));
 
         table.props.v100_bar1_p2p = true;
+        // On, but no GPU has a proven switch-local route yet (a VFIO guest, a root port, ACS redirect):
+        // the mailbox stays.
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        const SWITCH: u32 = 0x0000_0200;
+        for gpu_id in [A, B, C, D] {
+            table.set_bar1_p2p_switch(gpu_id, Some(SWITCH));
+        }
         assert!(table.v100_bar1_p2p_pair(A, B));
         assert!(table.v100_bar1_p2p_pair(B, A));
         assert!(!table.v100_bar1_p2p_pair(A, A));
@@ -1870,6 +1944,67 @@ mod tests {
         assert!(!table.v100_bar1_p2p_pair(A, B));
         table.set_translating_iommu(B, false);
         assert!(table.v100_bar1_p2p_pair(A, B));
+    }
+
+    /// SD-5488 safety: the BAR1 route needs both GPUs proven below the same switch, and a GPU that is
+    /// being torn down (blocked) or removed takes no new route; a GPU added again at the same address
+    /// starts with no proof and unblocked.
+    #[test]
+    fn v100_bar1_p2p_needs_one_proven_switch_and_no_blocked_end() {
+        const A: u32 = 0x0400;
+        const B: u32 = 0x0500;
+        let mut table = GpuTable::new();
+        for (minor, bus) in [(0u32, 0x04u8), (1, 0x05)] {
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0x1214_10de, 0xa1)),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        table.props.v100_bar1_p2p = true;
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        // Only one end proven.
+        table.set_bar1_p2p_switch(A, Some(0x0200));
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        assert!(!table.v100_bar1_p2p_pair(B, A));
+        // Two different switches: the TLP would cross the root complex.
+        table.set_bar1_p2p_switch(B, Some(0x0300));
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.set_bar1_p2p_switch(B, Some(0x0200));
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        assert!(table.bar1_p2p_switch_local_pair(B, A));
+        // Either end blocked (being torn down) refuses both directions.
+        table.set_bar1_route_blocked(B, true);
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        assert!(!table.v100_bar1_p2p_pair(B, A));
+        table.set_bar1_route_blocked(B, false);
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        table.set_bar1_route_blocked(B, true);
+        // Removed and added again: no proof carried over, not blocked.
+        assert_eq!(table.remove(B), Ok(()));
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        let gpu = Gpu {
+            card: card(0x05, 1),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0x1214_10de, 0xa1)),
+            opens: 0,
+        };
+        assert!(table.add(gpu).is_ok());
+        assert!(!table.v100_bar1_p2p_pair(A, B));
+        table.set_bar1_p2p_switch(B, Some(0x0200));
+        assert!(table.v100_bar1_p2p_pair(A, B));
+        // The BAR1 window is the probed aperture.
+        assert_eq!(
+            table.bar1_window(A),
+            Some((0x3870_0000_0000, 0x8_0000_0000))
+        );
+        assert_eq!(table.bar1_window(0x9900), None);
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.

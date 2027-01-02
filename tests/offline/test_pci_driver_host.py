@@ -254,6 +254,8 @@ struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
+    void (*reset_prepare)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
 };
 
 struct pci_driver {
@@ -654,6 +656,10 @@ static struct nv_rs_gpu_owner *mock_worker_stop_bounded_last_owner = NULL;
 static unsigned int mock_worker_stop_bounded_last_ms = 0;
 static int mock_worker_stop_bounded_seq = 0;
 static bool mock_wait_diag_ok = true;
+/* SD-5488: peer BAR1 routes into a GPU are revoked before it stops (nv_rs_uvm_peer_bar1_revoke). */
+static int mock_peer_bar1_calls = 0;
+static int mock_peer_bar1_last_mode = -1;
+static int mock_peer_bar1_seq = 0;
 
 int nv_rs_gpu_owner_queue_init(void) { return mock_queue_init_ret; }
 void nv_rs_gpu_owner_queue_destroy(void) { mock_queue_destroy_calls++; }
@@ -690,6 +696,13 @@ void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *o, bool ok) { (voi
 bool nv_rs_gpu_owner_aer_drain_ok(struct nv_rs_gpu_owner *o) { (void)o; return true; }
 bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *o) { (void)o; return false; }
 void nv_rs_rmapi_block_pm_bar1_admission(u32 gpu_id) { (void)gpu_id; }
+void nv_rs_uvm_peer_bar1_revoke(u32 gpu_id, int mode)
+{
+    (void)gpu_id;
+    mock_peer_bar1_calls++;
+    mock_peer_bar1_last_mode = mode;
+    mock_peer_bar1_seq = ++mock_event_seq;
+}
 void nv_rs_rmapi_restore_bar1_suspend(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_schedule_revoke_lost(u32 gpu_id) { (void)gpu_id; }
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume) { (void)gpu_id; (void)verified_pm_resume; }
@@ -1140,7 +1153,12 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_worker_stop_bounded_seq = 0;
     mock_clear_master_calls = 0;
     mock_clear_master_seq = 0;
+    mock_peer_bar1_calls = 0;
+    mock_peer_bar1_seq = 0;
     mock_registered_driver->shutdown(&pdev);
+    /* SD-5488: other GPUs' BAR1 routes into this one are blocked and drained before the worker stops. */
+    assert(mock_peer_bar1_calls == 1 && mock_peer_bar1_last_mode == NV_RS_PEER_BAR1_BLOCK);
+    assert(mock_peer_bar1_seq < mock_worker_stop_bounded_seq);
     assert(mock_modeset_unreg_calls == 1);
     assert(mock_worker_stop_bounded_calls == 1 &&
            mock_worker_stop_bounded_last_owner == &mock_owner &&

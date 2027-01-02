@@ -440,6 +440,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
+    /* Stock divergence SD-5488 safety: other GPUs' v100_bar1_p2p routes into this GPU's BAR1 are blocked, cleared
+     * and drained (MEMBAR_SYS) before anything below stops the GPU or releases its BAR. */
+    nv_rs_uvm_peer_bar1_revoke(nv_rs_pdev_gpu_id(pdev), NV_RS_PEER_BAR1_BLOCK);
 /* stock divergence SD-5223: non-GPL PM/SR-IOV/FLR fallbacks. */
 #if defined(CONFIG_PM) && (!defined(KBUILD_MODNAME) || defined(NV_RS_GPL_PM_RUNTIME))
     if (nv_rs_rtd3_active()) {
@@ -740,6 +743,8 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
     int stop_err, clean_err;
 
+    /* SD-5488 safety: peer BAR1 routes into the GPU go before it stops; a process maps them again after resume. */
+    nv_rs_uvm_peer_bar1_revoke(gpu_id, NV_RS_PEER_BAR1_REVOKE);
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     nv_rs_modeset_clear_disp_instmem(gpu_id);
@@ -1835,6 +1840,8 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     if (owner) {
+        /* SD-5488 safety: no peer BAR1 route into this GPU is in flight when its bus master and BAR go. */
+        nv_rs_uvm_peer_bar1_revoke(nv_rs_pdev_gpu_id(pdev), NV_RS_PEER_BAR1_BLOCK);
         /* shutdown does not wait for modeset opens: stock nv_pci_shutdown calls nv_pci_remove_helper with
          * block_if_gpu_in_use = false (615.71.09 nv-pci.c:2739, 2985) */
         (void)nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
@@ -1895,6 +1902,9 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     bool diagnostic_quarantined = true;
 
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    /* SD-5488 safety: stop other GPUs' BAR1 peer routes into this one first, if the locks are free now. */
+    if (gpu_id)
+        nv_rs_uvm_peer_bar1_revoke(gpu_id, NV_RS_PEER_BAR1_TRY_BLOCK);
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it.
@@ -2193,6 +2203,8 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     if (owner) {
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
 
+        nv_rs_uvm_peer_bar1_revoke(gpu_id, NV_RS_PEER_BAR1_UNBLOCK);
+
         /* A bridge recovery vote may still reach this callback after this
          * function disconnected. Leave its worker join to removal. */
         if (nv_rs_aer_access_closed(owner) ||
@@ -2219,10 +2231,26 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 
+/* A function reset (FLR, sysfs reset) of a bound GPU: stock divergence SD-5488 safety. Other GPUs' BAR1 peer routes
+ * into it are blocked, cleared and drained before the reset stops its BAR from decoding, and allowed again after. */
+static void nv_rs_reset_prepare(struct pci_dev *pdev)
+{
+    if (pci_get_drvdata(pdev))
+        nv_rs_uvm_peer_bar1_revoke(nv_rs_pdev_gpu_id(pdev), NV_RS_PEER_BAR1_BLOCK);
+}
+
+static void nv_rs_reset_done(struct pci_dev *pdev)
+{
+    if (pci_get_drvdata(pdev))
+        nv_rs_uvm_peer_bar1_revoke(nv_rs_pdev_gpu_id(pdev), NV_RS_PEER_BAR1_UNBLOCK);
+}
+
 static const struct pci_error_handlers nv_rs_err_handlers = {
     .error_detected = nv_rs_aer_error_detected,
     .slot_reset     = nv_rs_aer_slot_reset,
     .resume         = nv_rs_aer_resume,
+    .reset_prepare  = nv_rs_reset_prepare,
+    .reset_done     = nv_rs_reset_done,
 };
 
 static const struct pci_device_id nv_rs_ids[] = {

@@ -703,6 +703,12 @@ MOCK_HEADERS: dict[str, str] = {
             int hmm_kept_release_calls;
             int vid_area_lost_calls;
             int lost_trees_stopped_calls;
+            /* SD-5488 peer BAR1 revoke (nv_rs_uvm_peer_bar1_ending) */
+            int peer_bar1_ending_calls;
+            u32 peer_bar1_last_gpu;
+            u32 peer_bar1_last_mode;
+            bool peer_bar1_locks_held;
+            u64 peer_bar1_ret;
 
             /* Procfs mocks */
             bool proc_tree_exists_ret;
@@ -1889,6 +1895,14 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.retire_gpu_page_trees_calls++;
     }
     void nv_rs_uvm_vid_area_lost(u32 gpu_id) { (void)gpu_id; M.vid_area_lost_calls++; }
+    u64 nv_rs_uvm_peer_bar1_ending(u32 gpu_id, u32 mode)
+    {
+        M.peer_bar1_ending_calls++;
+        M.peer_bar1_last_gpu = gpu_id;
+        M.peer_bar1_last_mode = mode;
+        M.peer_bar1_locks_held = M.rmapi_node_locked == 1 && M.active_mutex_locks == 1;
+        return M.peer_bar1_ret;
+    }
     void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { (void)gpu_id; M.lost_trees_stopped_calls++; }
     bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id) { return gpu_id == 1; }
     bool nv_rs_uvm_drain_deferred_frees(void)
@@ -3434,6 +3448,34 @@ TEST_HARNESS_C = textwrap.dedent(
         M.msleep_jiffies_step = 600;
         nv_rs_uvm_vid_area_ending(1);
         assert(M.vid_area_lost_calls == 1);
+
+        /* SD-5488: the peer BAR1 revoke runs under the RM API node lock, then the UVM lock, and maps each C mode to
+         * the Rust one; the AER form only tries the locks and skips the revoke when either is held. */
+        {
+            bool order_before = M.lock_order_violation;
+            M.peer_bar1_ret = 3ULL | (1ULL << 32);
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_BLOCK);
+            assert(M.peer_bar1_ending_calls == 1 && M.peer_bar1_last_gpu == 0x0600 && M.peer_bar1_last_mode == 1);
+            assert(M.peer_bar1_locks_held && M.rmapi_node_locked == 0);
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_REVOKE);
+            assert(M.peer_bar1_ending_calls == 2 && M.peer_bar1_last_mode == 0);
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_UNBLOCK);
+            assert(M.peer_bar1_ending_calls == 3 && M.peer_bar1_last_mode == 2);
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_TRY_BLOCK);
+            assert(M.peer_bar1_ending_calls == 4 && M.peer_bar1_last_mode == 1 && M.peer_bar1_locks_held);
+            M.fail_rmapi_trylock = true;
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_TRY_BLOCK);
+            assert(M.peer_bar1_ending_calls == 4 && M.rmapi_node_locked == 0);
+            M.fail_rmapi_trylock = false;
+            M.fail_uvm_trylock_once = true;
+            nv_rs_uvm_peer_bar1_revoke(0x0600, NV_RS_PEER_BAR1_TRY_BLOCK);
+            assert(M.peer_bar1_ending_calls == 4 && M.rmapi_node_locked == 0 && M.active_mutex_locks == 0);
+            /* gpu id 0 is no GPU */
+            nv_rs_uvm_peer_bar1_revoke(0, NV_RS_PEER_BAR1_BLOCK);
+            assert(M.peer_bar1_ending_calls == 4);
+            assert(M.lock_order_violation == order_before);
+            M.peer_bar1_ret = 0;
+        }
         assert(M.hmm_pfn_get_calls == 2); /* page held because TLB inv failed */
         assert(M.hmm_pfn_put_calls == 1);
         M.msleep_jiffies_step = 0;

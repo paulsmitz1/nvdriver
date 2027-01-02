@@ -17468,7 +17468,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .reserved = (desc->primary & 0x1)
             | (nv_rs_dev_has_translating_iommu(desc->dev) ? 0x2 : 0)
             | (desc->atomic_ops_enabled ? 0x4 : 0)
-            | (desc->atomic_ops_root_route ? 0x8 : 0),
+            | (desc->atomic_ops_root_route ? 0x8 : 0)
+            | (desc->bar1_p2p_switch_local ? 0x10 : 0),
         .vendor = desc->vendor, .device = desc->device, .irq = desc->irq,
         .bar0 = desc->bar0, .bar0_size = desc->bar0_size,
         .bar1 = desc->bar1, .bar1_size = desc->bar1_size,
@@ -17762,6 +17763,67 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled)
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
 }
 
+/* Whether this kernel runs under a hypervisor (the x86 CPUID hypervisor bit). Elsewhere it cannot tell, and says so:
+ * the v100_bar1_p2p proof below then fails closed. */
+static bool nv_rs_rmapi_in_guest(void)
+{
+#if defined(CONFIG_X86)
+    return boot_cpu_has(X86_FEATURE_HYPERVISOR);
+#elif defined(NV_RS_HOST_TEST_HYPERVISOR)
+    /* tests/offline/test_rmapi_node_host.py stands in for the CPUID bit */
+    return NV_RS_HOST_TEST_HYPERVISOR();
+#else
+    return true;
+#endif
+}
+
+/* Stock divergence SD-5488 safety: NULL when the GPU's peer traffic is proven to stay inside one PCIe switch, so a
+ * BAR1 peer route (v100_bar1_p2p) sends its TLPs to the peer's BAR bus address through the switch alone, never
+ * through the root complex or the IOMMU; otherwise the reason it is not. The mailbox needs none of this: it sends
+ * posted writes only, where a BAR1 route also sends non-posted reads. */
+static const char *nv_rs_rmapi_bar1_p2p_unproven(struct pci_dev *pdev)
+{
+    struct pci_dev *down = pci_upstream_bridge(pdev);
+    struct pci_dev *up = down ? pci_upstream_bridge(down) : NULL;
+    int bar = nv_rs_pci_bar_index(pdev, 1);
+    int acs;
+    u16 ctrl = 0;
+
+    if (nv_rs_rmapi_in_guest())
+        return "running under a hypervisor (or no bare-metal check on this architecture)";
+    if (!down || !pci_is_pcie(down) || pci_pcie_type(down) != PCI_EXP_TYPE_DOWNSTREAM)
+        return "the port above the GPU is not a PCIe switch downstream port";
+    if (!up || !pci_is_pcie(up) || pci_pcie_type(up) != PCI_EXP_TYPE_UPSTREAM)
+        return "no PCIe switch upstream port above its downstream port";
+    acs = pci_find_ext_capability(down, PCI_EXT_CAP_ID_ACS);
+    if (acs) {
+        pci_read_config_word(down, acs + PCI_ACS_CTRL, &ctrl);
+        if (ctrl & (PCI_ACS_RR | PCI_ACS_CR | PCI_ACS_EC))
+            return "ACS on its switch downstream port redirects or blocks peer requests to the root complex";
+    }
+    if (pci_bus_address(pdev, bar) != (pci_bus_addr_t)pci_resource_start(pdev, bar))
+        return "its BAR1 bus address is not its CPU address";
+    return NULL;
+}
+
+/* Bit 4 of nv_rs_rmapi_gpu.reserved, and one dmesg line per GV100 when v100_bar1_p2p is on. */
+static bool nv_rs_rmapi_bar1_p2p_switch_local(struct pci_dev *pdev, u32 boot0)
+{
+    const char *why = nv_rs_rmapi_bar1_p2p_unproven(pdev);
+
+    if (!nv_rs_v100_bar1_p2p || ((boot0 >> 20) & 0x1ffU) != 0x140U)
+        return why == NULL;
+    if (why)
+        dev_warn(&pdev->dev,
+                 "nvidia_rs: v100_bar1_p2p: no BAR1 peer route for this GPU: %s; its peer memory keeps the P2P mailbox (stock divergence SD-5488)\n",
+                 why);
+    else
+        dev_info(&pdev->dev,
+                 "nvidia_rs: v100_bar1_p2p: BAR1 peer route allowed with GPUs below switch %s (ACS does not redirect P2P on %s)\n",
+                 pci_name(pci_upstream_bridge(pci_upstream_bridge(pdev))), pci_name(pci_upstream_bridge(pdev)));
+    return why == NULL;
+}
+
 static struct nv_rs_pcie_port nv_rs_rmapi_pcie_port(struct pci_dev *port)
 {
     if (!port)
@@ -17802,6 +17864,7 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
         .primary = nv_rs_rmapi_primary_device(pdev),
         .atomic_ops_enabled = atomic_ops_enabled,
         .atomic_ops_root_route = atomic_ops_root_route,
+        .bar1_p2p_switch_local = nv_rs_rmapi_bar1_p2p_switch_local(pdev, boot0),
         .ports = {
             nv_rs_rmapi_pcie_port(port),
             nv_rs_rmapi_pcie_port(port ? pci_upstream_bridge(port) : NULL),
@@ -19304,10 +19367,19 @@ int nv_rs_rmapi_node_init(void)
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, nv_rs_force_p2p);
         nv_rs_rmapi_set_v100_cilp(state, nv_rs_v100_cilp());
-        nv_rs_rmapi_set_v100_bar1_p2p(state, nv_rs_v100_bar1_p2p);
-        if (nv_rs_v100_bar1_p2p)
-            pr_info("nvidia_rs: v100_bar1_p2p=%u: GV100 PCIe peer memory maps through the owner's BAR1 window, not the P2P mailbox (stock divergence)\n",
+        if (nv_rs_v100_bar1_p2p && nv_rs_rmapi_in_guest()) {
+            /* SD-5488 safety (the 1 Jan 2027 23:21 C4130 hang): in a VM the peer's BAR address is guest-physical
+             * and the host's PCIe path (ACS, root port, IOMMU) is invisible, so nothing proves a BAR1 peer access
+             * lands on the peer. The mailbox sends posted writes only and keeps working. */
+            pr_warn("nvidia_rs: v100_bar1_p2p=%u refused: running under a hypervisor, where a peer BAR1 address is guest-physical and the host PCIe path is not visible; GV100 peer memory keeps the stock P2P mailbox (stock divergence SD-5488)\n",
                     nv_rs_v100_bar1_p2p);
+            nv_rs_rmapi_set_v100_bar1_p2p(state, 0);
+        } else {
+            nv_rs_rmapi_set_v100_bar1_p2p(state, nv_rs_v100_bar1_p2p);
+            if (nv_rs_v100_bar1_p2p)
+                pr_info("nvidia_rs: v100_bar1_p2p=%u: GV100 PCIe peer memory maps through the owner's BAR1 window, not the P2P mailbox, for pairs proven to stay inside one PCIe switch (stock divergence SD-5488)\n",
+                        nv_rs_v100_bar1_p2p);
+        }
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",
                     gsp_abi);

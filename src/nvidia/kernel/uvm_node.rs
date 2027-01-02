@@ -544,6 +544,9 @@ struct SysmemPageTree {
     /// The GPU was confirmed stopped after that ([`nv_rs_uvm_lost_trees_stopped`]): nothing walks the tables any more,
     /// and no range waits for the tree.
     stopped: bool,
+    /// The VA ranges whose PTEs point into a peer GPU's BAR1 ([`map_peer_bar1`]), so that they can be revoked before
+    /// that peer's BAR1 goes away ([`nv_rs_uvm_peer_bar1_ending`], stock divergence SD-5488).
+    bar1_peers: PeerBar1Ranges,
     dev: *mut c_void,
     root_phys: u64,
     /// Every table of the tree, the root first. A table stays until [`Self::destroy`], so a
@@ -641,6 +644,7 @@ impl SysmemPageTree {
             vid_lost: false,
             stopped: false,
             vid_loss: 0,
+            bar1_peers: PeerBar1Ranges::new(),
             dev: ptr::null_mut(),
             root_phys: 0,
             pages: KernelVec::new(),
@@ -1342,6 +1346,7 @@ impl SysmemPageTree {
             }
         }
         self.kept_channel_tokens.clear_and_free();
+        self.bar1_peers.clear();
         let dev = self.dev;
         #[cfg(not(nv_rs_edu_guest))]
         if self.active && crate::gsp_route::route_trace() {
@@ -3440,6 +3445,22 @@ impl SysmemPageTree {
         tlb: SplitTlb,
         best_effort: bool,
     ) -> bool {
+        let cleared = self.unmap_range_with_inner(base, length, tlb, best_effort);
+        // A range whose clears all landed no longer reaches a peer's BAR1; one that did not stays listed, so the peer's
+        // teardown clears it again.
+        if cleared {
+            self.bar1_peers.forget(base, length);
+        }
+        cleared
+    }
+
+    fn unmap_range_with_inner(
+        &mut self,
+        base: u64,
+        length: u64,
+        tlb: SplitTlb,
+        best_effort: bool,
+    ) -> bool {
         // Best effort reports the clears of this range only: a boundary not split here is split, or reported, by
         // `unmap_page_4k_in`, and an older split's restore that failed again stays in `pending_big_restore`, which
         // keeps the tree quarantined by itself until it lands.
@@ -5199,6 +5220,194 @@ fn map_peer_bar1(
     Ok(())
 }
 
+/// A VA range of a page tree whose PTEs point into the BAR1 of the GPU `owner` ([`map_peer_bar1`]). Kept in
+/// 4 KiB pages so an entry fits in two registers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PeerBar1Range {
+    base: u64,
+    pages: u32,
+    owner: u32,
+}
+
+impl PeerBar1Range {
+    fn end(self) -> u64 {
+        self.base.saturating_add(u64::from(self.pages) * PAGE_4K)
+    }
+}
+
+/// The BAR1 peer ranges of one page tree (stock divergence SD-5488 safety). The P2P mailbox needs no such list: its
+/// PTEs use a peer id, whose refcount keeps the pair's mailbox. A BAR1 route holds nothing on the owner, so before
+/// the owner's BAR1 goes (removal, shutdown, reset, suspend) [`nv_rs_uvm_peer_bar1_ending`] clears these PTEs and
+/// waits for the accesses in flight through them (a `MEMBAR_SYS` invalidate). A range may be listed wider than it
+/// is mapped (a split with no memory for the second half keeps the whole range): clearing an empty PTE again is
+/// harmless, missing a live one is not.
+struct PeerBar1Ranges {
+    ranges: KernelVec<PeerBar1Range>,
+}
+
+impl PeerBar1Ranges {
+    const fn new() -> Self {
+        Self {
+            ranges: KernelVec::new(),
+        }
+    }
+
+    /// Makes room for `count` more ranges, so the `add`s of one map cannot fail.
+    fn reserve(&mut self, count: usize) -> bool {
+        self.ranges.reserve(count)
+    }
+
+    /// Lists `[base, base + len)` as reaching `owner`'s BAR1. `false`: no memory (the caller reserved first).
+    fn add(&mut self, base: u64, len: u64, owner: u32) -> bool {
+        let pages = len.div_ceil(PAGE_4K);
+        if pages == 0 {
+            return true;
+        }
+        let Ok(pages) = u32::try_from(pages) else {
+            return false;
+        };
+        if let Some(last) = self.ranges.as_mut_slice().last_mut()
+            && last.owner == owner
+            && last.end() == base
+            && let Some(sum) = last.pages.checked_add(pages)
+        {
+            last.pages = sum;
+            return true;
+        }
+        self.ranges.push(PeerBar1Range { base, pages, owner }).is_some()
+    }
+
+    /// `[base, base + len)` was unmapped: drops or trims the ranges in it.
+    fn forget(&mut self, base: u64, len: u64) {
+        let end = base.saturating_add(len);
+        let mut i = 0;
+        while i < self.ranges.len() {
+            let r = self.ranges.as_slice()[i];
+            if r.end() <= base || r.base >= end {
+                i += 1;
+                continue;
+            }
+            let left = (r.base < base).then(|| PeerBar1Range {
+                base: r.base,
+                pages: ((base - r.base) / PAGE_4K) as u32,
+                owner: r.owner,
+            });
+            let right = (r.end() > end).then(|| PeerBar1Range {
+                base: end,
+                pages: ((r.end() - end).div_ceil(PAGE_4K)) as u32,
+                owner: r.owner,
+            });
+            match (left, right) {
+                (None, None) => {
+                    self.remove_at(i);
+                    continue;
+                }
+                (Some(keep), None) | (None, Some(keep)) => self.ranges.as_mut_slice()[i] = keep,
+                (Some(l), Some(r)) => {
+                    // No memory for the second half: keep the whole range listed (revoked wider, never narrower).
+                    if self.ranges.push(r).is_some() {
+                        self.ranges.as_mut_slice()[i] = l;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn remove_at(&mut self, i: usize) {
+        if let Some(last) = self.ranges.pop()
+            && i < self.ranges.len()
+        {
+            self.ranges.as_mut_slice()[i] = last;
+        }
+    }
+
+    fn reaches(&self, owner: u32) -> bool {
+        self.ranges.iter().any(|r| r.owner == owner)
+    }
+
+    /// Takes one range into `owner`'s BAR1 off the list.
+    fn take(&mut self, owner: u32) -> Option<PeerBar1Range> {
+        let i = self.ranges.iter().position(|r| r.owner == owner)?;
+        let r = self.ranges.as_slice()[i];
+        self.remove_at(i);
+        Some(r)
+    }
+
+    fn clear(&mut self) {
+        self.ranges.clear_and_free();
+    }
+
+    #[cfg(test)]
+    fn listed(&self) -> Vec<PeerBar1Range> {
+        self.ranges.iter().copied().collect()
+    }
+}
+
+/// Clears every PTE of another GPU's tree that points into `owner`'s BAR1 and invalidates that tree's TLB with
+/// `MEMBAR_SYS`, so no access through them is in flight when `owner`'s BAR1 goes. Returns the ranges cleared and
+/// the trees whose clear or invalidate did not confirm (those stop taking mappings, as after any refused clear).
+fn revoke_peer_bar1(trees: &mut [SysmemPageTree], owner: u32) -> (u32, u32) {
+    let (mut ranges, mut unconfirmed) = (0u32, 0u32);
+    for tree in trees.iter_mut() {
+        // A tree that lost its video memory writes no table any more (its GPU ended); its own GPU's teardown
+        // stops it.
+        if !tree.active || tree.gpu_id == owner || tree.vid_lost || !tree.bar1_peers.reaches(owner) {
+            continue;
+        }
+        let mut confirmed = true;
+        while let Some(r) = tree.bar1_peers.take(owner) {
+            ranges = ranges.saturating_add(1);
+            if !tree.unmap_range_with_inner(r.base, r.end() - r.base, SplitTlb::Locked, true) {
+                tree.note_refused_clear();
+                confirmed = false;
+            }
+        }
+        if tree.flush_tlb_or_latch().is_err() {
+            confirmed = false;
+        }
+        if !confirmed {
+            unconfirmed = unconfirmed.saturating_add(1);
+        }
+    }
+    (ranges, unconfirmed)
+}
+
+/// `mode` for [`nv_rs_uvm_peer_bar1_ending`] (0 revokes only, at suspend): block new BAR1 routes into the GPU,
+/// then revoke (removal, shutdown, reset, AER).
+const PEER_BAR1_BLOCK_AND_REVOKE: u32 = 1;
+/// Allow BAR1 routes into the GPU again (reset done).
+const PEER_BAR1_UNBLOCK: u32 = 2;
+
+/// Stock divergence SD-5488 safety: before `owner_gpu_id`'s BAR1 goes, stop and drain every other GPU's BAR1
+/// route into it ([`revoke_peer_bar1`]). Returns the ranges cleared in the low 32 bits and the trees that did not
+/// confirm in the high 32 bits.
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` and then `nv_rs_uvm_lock` (`nv_rs_uvm_peer_bar1_revoke`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_peer_bar1_ending(owner_gpu_id: u32, mode: u32) -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    match mode {
+        // SAFETY: the caller holds the RM API node lock.
+        PEER_BAR1_BLOCK_AND_REVOKE => unsafe { rmapi_node::set_bar1_route_blocked(owner_gpu_id, true) },
+        PEER_BAR1_UNBLOCK => {
+            // SAFETY: as above.
+            unsafe { rmapi_node::set_bar1_route_blocked(owner_gpu_id, false) };
+            return 0;
+        }
+        _ => {}
+    }
+    #[cfg(nv_rs_edu_guest)]
+    if mode == PEER_BAR1_UNBLOCK {
+        return 0;
+    }
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone the trees change.
+    let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+    let (ranges, unconfirmed) = revoke_peer_bar1(trees.as_mut_slice(), owner_gpu_id);
+    u64::from(ranges) | (u64::from(unconfirmed) << 32)
+}
+
 /// Maps all 4 KiB pages of the 3 global GR circular buffers into `tree`.
 /// On failure, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
@@ -6383,6 +6592,24 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::INVALID_ARGUMENT);
             }
             let mut peer_id: Option<u8> = None;
+            // SD-5488: every BAR1 peer segment is listed in the tree for its revoke. With no room for all of this
+            // call's segments, the whole call takes the peer aperture (the P2P mailbox) instead.
+            #[allow(unused_mut)]
+            let mut bar1_segments = 0usize;
+            #[cfg(not(nv_rs_edu_guest))]
+            if is_peer_vram {
+                // SAFETY: the map ioctl holds `nv_rs_rmapi_node_lock`, as for the walks below.
+                let _ = unsafe {
+                    rmapi_node::visit_video_range(memory.client, memory.object, offset, length, |_, seg_phys, seg_len| {
+                        if crate::gsp_route::pcie_peer_bar1(tree.gpu_id, mem_gpu_id, seg_phys, seg_len).is_some() {
+                            bar1_segments = bar1_segments.saturating_add(1);
+                        }
+                        Ok(())
+                    })
+                };
+            }
+            #[cfg_attr(nv_rs_edu_guest, allow(unused_variables))]
+            let bar1_allowed = bar1_segments == 0 || tree.bar1_peers.reserve(bar1_segments);
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
             // leave an earlier BAR1/P2P prefix mapped on this GPU. The tables left in the windows of all segments go
@@ -6403,13 +6630,14 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::pcie_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            )
-                            .is_some()
+                            if bar1_allowed
+                                && crate::gsp_route::pcie_peer_bar1(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                                .is_some()
                             {
                                 return Ok(());
                             }
@@ -6446,21 +6674,31 @@ impl Backend for KernelUvmBackend {
                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
                         // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
-                        if is_peer_vram {
+                        if is_peer_vram && bar1_allowed {
                             if let Some(bus) = crate::gsp_route::pcie_peer_bar1(
                                 tree.gpu_id,
                                 mem_gpu_id,
                                 seg_phys,
                                 seg_len,
                             ) {
-                                match map_peer_bar1(
+                                let res = map_peer_bar1(
                                     tree,
                                     base + cur,
                                     bus,
                                     seg_len,
                                     bar1_peer_prot,
                                     kind,
-                                ) {
+                                );
+                                // Listed before anything else can fail: a prefix whose rollback does not land must
+                                // still be revoked before the owner's BAR1 goes. Room was checked above.
+                                let written = match res {
+                                    Ok(()) => seg_len,
+                                    Err((prefix, _)) => prefix,
+                                };
+                                if written != 0 {
+                                    let _ = tree.bar1_peers.add(base + cur, written, mem_gpu_id);
+                                }
+                                match res {
                                     Ok(()) => {
                                         mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                         return Ok(());
@@ -15923,6 +16161,121 @@ mod tests {
         assert!(tree.is_quarantined());
 
         tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    /// SD-5488 safety: the BAR1 peer list coalesces a map's segments, drops and trims what an unmap clears, splits a
+    /// range unmapped in its middle, and takes one owner's ranges without touching another's.
+    #[test]
+    fn peer_bar1_ranges_follow_maps_and_unmaps() {
+        let mut list = PeerBar1Ranges::new();
+        let r = |base: u64, len: u64, owner: u32| PeerBar1Range {
+            base,
+            pages: (len / PAGE_4K) as u32,
+            owner,
+        };
+        assert!(list.reserve(4));
+        assert!(list.add(0x20_0000, PAGE_2M, 0x500));
+        // The next segment of the same map joins it; another owner or a gap starts a new range.
+        assert!(list.add(0x40_0000, PAGE_2M, 0x500));
+        assert!(list.add(0x60_0000, PAGE_2M, 0x600));
+        assert!(list.add(0x100_0000, PAGE_4K, 0x500));
+        assert_eq!(
+            list.listed(),
+            vec![r(0x20_0000, 2 * PAGE_2M, 0x500), r(0x60_0000, PAGE_2M, 0x600), r(0x100_0000, PAGE_4K, 0x500)]
+        );
+        // An unmap of the middle splits; of an end trims; of the whole drops.
+        list.forget(0x30_0000, PAGE_4K);
+        assert!(list.listed().contains(&r(0x20_0000, 0x10_0000, 0x500)));
+        assert!(list.listed().contains(&r(0x30_1000, 0x2f_f000, 0x500)));
+        list.forget(0x60_0000, PAGE_2M);
+        assert!(!list.reaches(0x600));
+        list.forget(0x100_0000, PAGE_4K);
+        assert!(list.reaches(0x500));
+        // Unrelated unmaps change nothing.
+        let before = list.listed();
+        list.forget(0x1000_0000, PAGE_2M);
+        assert_eq!(list.listed(), before);
+        let mut taken = Vec::new();
+        while let Some(range) = list.take(0x500) {
+            taken.push(range);
+        }
+        assert_eq!(taken.len(), 2);
+        assert!(!list.reaches(0x500));
+        assert!(list.listed().is_empty());
+        list.clear();
+    }
+
+    /// SD-5488 safety, the 23:21 C4130 case: before the owner's BAR1 goes, every PTE of the other GPU's tree that
+    /// points into it is cleared and that tree is invalidated with MEMBAR_SYS (so no access through it is still in
+    /// flight); a tree of the owner itself, and a tree with no route into it, are left alone.
+    #[test]
+    fn peer_bar1_revoke_clears_the_routes_and_waits_with_membar_sys() {
+        const OWNER: u32 = 0x0600;
+        const MAPPER: u32 = 0x0500;
+        let _tlb = TlbInvalidateGuard::completes();
+        let mut pools = SemaphorePoolTable::new();
+        let mut trees: Vec<SysmemPageTree> = (0..3).map(|_| SysmemPageTree::new()).collect();
+        for (tree, gpu_id) in trees.iter_mut().zip([MAPPER, OWNER, MAPPER]) {
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = gpu_id;
+            assert_eq!(tree.alloc_page(0), Some(0));
+        }
+        // Tree 0 maps the owner's BAR1 (listed as map_external lists it); tree 2 maps it too but its range was
+        // already unmapped; tree 1 is the owner's own.
+        for i in [0usize, 2] {
+            assert_eq!(
+                map_peer_bar1(&mut trees[i], 0, 0x328_0000_0000, PAGE_4K, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH),
+                Ok(())
+            );
+            assert!(trees[i].bar1_peers.reserve(1));
+            assert!(trees[i].bar1_peers.add(0, PAGE_4K, OWNER));
+        }
+        assert!(trees[2].unmap_range(0, PAGE_4K));
+        assert!(!trees[2].bar1_peers.reaches(OWNER));
+        assert_ne!(read_pte(&trees[0], 0), 0);
+
+        TLB_MEMBARS.take();
+        assert_eq!(revoke_peer_bar1(&mut trees, OWNER), (1, 0));
+        assert_eq!(read_pte(&trees[0], 0), 0);
+        assert!(!trees[0].bar1_peers.reaches(OWNER));
+        // One invalidate, for tree 0 only, and it waits for accesses in flight.
+        assert_eq!(TLB_MEMBARS.take(), vec![InvalidateMembar::Sys]);
+        // Nothing left: a second revoke does nothing.
+        assert_eq!(revoke_peer_bar1(&mut trees, OWNER), (0, 0));
+        assert!(TLB_MEMBARS.take().is_empty());
+
+        for tree in trees.iter_mut() {
+            tree.destroy(&mut pools);
+        }
+        pools.pools.clear_and_free();
+    }
+
+    /// A revoke whose invalidate does not complete is reported and latched, so the tree takes no mapping until a
+    /// later invalidate lands.
+    #[test]
+    fn peer_bar1_revoke_reports_an_unconfirmed_invalidate() {
+        const OWNER: u32 = 0x0600;
+        let mut pools = SemaphorePoolTable::new();
+        let mut trees = vec![SysmemPageTree::new()];
+        trees[0].active = true;
+        trees[0].owner = 1;
+        trees[0].gpu_id = 0x0500;
+        assert_eq!(trees[0].alloc_page(0), Some(0));
+        assert_eq!(
+            map_peer_bar1(&mut trees[0], 0, 0x328_0000_0000, PAGE_4K, Protection::ReadWrite, mmu_v2::PTE_KIND_PITCH),
+            Ok(())
+        );
+        assert!(trees[0].bar1_peers.reserve(1));
+        assert!(trees[0].bar1_peers.add(0, PAGE_4K, OWNER));
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            assert_eq!(revoke_peer_bar1(&mut trees, OWNER), (1, 1));
+        }
+        assert_eq!(read_pte(&trees[0], 0), 0);
+        assert!(trees[0].tlb_rollback_pending);
+        trees[0].destroy(&mut pools);
         pools.pools.clear_and_free();
     }
 

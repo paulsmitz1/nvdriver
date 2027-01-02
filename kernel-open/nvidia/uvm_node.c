@@ -105,6 +105,7 @@ extern void nv_rs_uvm_file_release(void *file);
 extern void nv_rs_uvm_node_cleanup(void);
 extern void nv_rs_uvm_retire_gpu_page_trees(struct device *dev);
 extern void nv_rs_uvm_vid_area_lost(u32 gpu_id);
+extern u64 nv_rs_uvm_peer_bar1_ending(u32 owner_gpu_id, u32 mode);
 extern void nv_rs_uvm_lost_trees_stopped(u32 gpu_id);
 extern bool nv_rs_uvm_gpu_has_va_space(u32 gpu_id);
 extern bool nv_rs_uvm_drain_deferred_frees(void);
@@ -1094,6 +1095,49 @@ void nv_rs_uvm_vid_area_ending(u32 gpu_id)
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_vid_area_lost(gpu_id);
     mutex_unlock(&nv_rs_uvm_lock);
+}
+
+/* Stock divergence SD-5488 safety (uvm_node.rs nv_rs_uvm_peer_bar1_ending): before gpu_id's BAR1 goes (removal,
+ * shutdown, reset, suspend, AER), other GPUs' page-table entries that point into it through the opt-in v100_bar1_p2p
+ * route are cleared and their TLBs invalidated with MEMBAR_SYS, so no peer access is in flight when the BAR stops
+ * decoding. The P2P mailbox path holds a peer id instead and is not listed. Lock order as nv_rs_uvm_vid_area_ending:
+ * the RM API node lock, then the UVM lock. NV_RS_PEER_BAR1_TRY_BLOCK (AER) only tries both locks: a holder may be
+ * stuck on the failing GPU; the revoke then happens at removal. */
+void nv_rs_uvm_peer_bar1_revoke(u32 gpu_id, int mode)
+{
+    u32 rust_mode = mode == NV_RS_PEER_BAR1_REVOKE ? 0U : mode == NV_RS_PEER_BAR1_UNBLOCK ? 2U : 1U;
+    u64 res;
+    u32 ranges, unconfirmed;
+
+    if (!gpu_id)
+        return;
+    if (mode == NV_RS_PEER_BAR1_TRY_BLOCK) {
+        if (!nv_rs_rmapi_node_trylock()) {
+            pr_warn("nvidia_rs: v100_bar1_p2p: gpu 0x%08x: RM API lock busy during AER; peer BAR1 routes into it are revoked at removal (SD-5488)\n",
+                    gpu_id);
+            return;
+        }
+        if (!mutex_trylock(&nv_rs_uvm_lock)) {
+            nv_rs_rmapi_node_unlock();
+            pr_warn("nvidia_rs: v100_bar1_p2p: gpu 0x%08x: UVM lock busy during AER; peer BAR1 routes into it are revoked at removal (SD-5488)\n",
+                    gpu_id);
+            return;
+        }
+    } else {
+        nv_rs_rmapi_node_lock();
+        mutex_lock(&nv_rs_uvm_lock);
+    }
+    res = nv_rs_uvm_peer_bar1_ending(gpu_id, rust_mode);
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+    ranges = (u32)res;
+    unconfirmed = (u32)(res >> 32);
+    if (unconfirmed)
+        pr_warn("nvidia_rs: v100_bar1_p2p: gpu 0x%08x: revoked %u peer BAR1 range(s) into it, %u VA space(s) did not confirm the invalidate and stop taking mappings (SD-5488)\n",
+                gpu_id, ranges, unconfirmed);
+    else if (ranges)
+        pr_info("nvidia_rs: v100_bar1_p2p: gpu 0x%08x: revoked %u peer BAR1 range(s) into it and waited for accesses in flight before its BAR1 goes (SD-5488)\n",
+                gpu_id, ranges);
 }
 
 bool nv_rs_uvm_gpu_in_use(u32 gpu_id)

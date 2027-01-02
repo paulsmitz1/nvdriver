@@ -64,6 +64,10 @@ struct nv_rs_rmapi_gpu_desc {
     /* True iff atomic_ops_enabled and the root port advertises PCI_EXP_DEVCAP2_ATOMIC_ROUTE
      * for cross-root-port peer-to-peer AtomicOp routing (bit 3 of reserved). */
     bool atomic_ops_root_route;
+    /* Stock divergence SD-5488 safety (bit 4 of reserved): bare metal, the port above the GPU is a PCIe switch
+     * downstream port whose ACS does not redirect P2P, and BAR1's bus address is its CPU address, so a BAR1 peer
+     * route to a GPU below the same switch upstream port (ports[1]) never leaves the switch. */
+    bool bar1_p2p_switch_local;
     /* The port above the GPU and the port above that one. */
     struct nv_rs_pcie_port ports[2];
     struct nv_rs_pcie_port root_port;

@@ -638,6 +638,9 @@ static int nv_rs_dmabuf_quiesce_pdev_bounded(struct pci_dev *p, unsigned long d,
 static int nv_rs_dmabuf_commit_pdev_suspend_bounded(struct pci_dev *p, unsigned long d) { (void)p; (void)d; return 0; }
 static void nv_rs_dmabuf_restore_aer_pdev(struct pci_dev *p) { (void)p; restore_calls++; }
 static void nv_rs_rmapi_block_pm_bar1_admission(u32 id) { (void)id; }
+enum { NV_RS_PEER_BAR1_REVOKE, NV_RS_PEER_BAR1_BLOCK, NV_RS_PEER_BAR1_UNBLOCK, NV_RS_PEER_BAR1_TRY_BLOCK };
+static int peer_bar1_revokes;
+static void nv_rs_uvm_peer_bar1_revoke(u32 id, int mode) { (void)id; (void)mode; peer_bar1_revokes++; }
 static bool nv_rs_rmapi_runtime_retirement_pending(u32 id, bool allow_defer) { (void)id; (void)allow_defer; return retirement_pending; }
 static void nv_rs_rmapi_schedule_revoke_lost(u32 id) { (void)id; revoke_lost_calls++; }
 static unsigned long bar1_deadline;

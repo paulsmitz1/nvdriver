@@ -10,6 +10,14 @@ void nv_rs_uvm_node_exit(void);
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev);
 void nv_rs_uvm_retire_pci_dma(struct device *dev);
 void nv_rs_uvm_vid_area_ending(unsigned int gpu_id);
+/* Stock divergence SD-5488 safety: stop and drain other GPUs' BAR1 peer routes into gpu_id before its BAR1 goes. */
+enum {
+    NV_RS_PEER_BAR1_REVOKE = 0,       /* suspend: revoke, new routes stay allowed */
+    NV_RS_PEER_BAR1_BLOCK = 1,        /* removal, shutdown, reset: block new routes, then revoke */
+    NV_RS_PEER_BAR1_UNBLOCK = 2,      /* reset done: allow new routes again */
+    NV_RS_PEER_BAR1_TRY_BLOCK = 3,    /* AER: as BLOCK, but only if both locks are free */
+};
+void nv_rs_uvm_peer_bar1_revoke(u32 gpu_id, int mode);
 /* Whether a program has a GPU VA space on the GPU. */
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id);
 void nv_rs_uvm_schedule_deferred_drain(void);

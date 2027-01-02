@@ -2936,6 +2936,37 @@ pub(crate) unsafe fn v100_bar1_p2p_pair(_local: u32, _owner: u32) -> bool {
     false
 }
 
+/// The probed BAR1 aperture of `gpu_id`, `(bus address, length)`: a BAR1 peer route must land inside it.
+///
+/// # Safety
+/// As [`v100_bar1_p2p_pair`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn bar1_window(gpu_id: u32) -> Option<(u64, u64)> {
+    // SAFETY: `RMAPI_NODE_PTR` is checked for null; a non-null value is the registered node.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return None;
+        }
+        (&*ptr).gpus.bar1_window(gpu_id)
+    }
+}
+
+/// Blocks (or allows again) new peer BAR1 routes into `gpu_id` (`GpuTable::set_bar1_route_blocked`).
+///
+/// # Safety
+/// The caller holds `nv_rs_rmapi_node_lock` (`nv_rs_uvm_peer_bar1_ending`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn set_bar1_route_blocked(gpu_id: u32, blocked: bool) {
+    // SAFETY: as above; the node lock serializes writers of the GPU table.
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if !ptr.is_null() {
+            (&mut *ptr).gpus.set_bar1_route_blocked(gpu_id, blocked);
+        }
+    }
+}
+
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
 /// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
 #[cfg(not(nv_rs_edu_guest))]
@@ -17280,6 +17311,9 @@ pub struct RmapiGpu {
     /// Bit 1: the device sits behind a translating IOMMU (non-identity domain).
     /// Bit 2: the PCIe AtomicOp requester/completer & switch path are enabled (`nv_rs_pci_atomic_ops_enabled`).
     /// Bit 3: the root port also advertises `PCI_EXP_DEVCAP2_ATOMIC_ROUTE` (`nv_rs_pci_atomic_ops_root_route`).
+    /// Bit 4: peer traffic to and from the GPU is proven to stay inside the switch whose upstream port is
+    /// `ports[1]` (`nv_rs_rmapi_bar1_p2p_switch_local`: bare metal, switch downstream port above the GPU,
+    /// ACS not redirecting P2P); the opt-in `v100_bar1_p2p` needs it (stock divergence SD-5488).
     pub reserved: u8,
     pub vendor: u16,
     pub device: u16,
@@ -18414,6 +18448,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                     .set_atomic_requester(gpu_id, (gpu.reserved & 4) != 0);
                 node.gpus
                     .set_atomic_root_route(gpu_id, (gpu.reserved & 8) != 0);
+                node.gpus.set_bar1_p2p_switch(
+                    gpu_id,
+                    ((gpu.reserved & 0x10) != 0 && gpu.ports[1].vendor != 0).then_some(gpu.ports[1].bdf),
+                );
                 let multi_gpu_board = nv_rs_core::rmapi::gpu::is_multi_gpu_board(
                     u32::from(gpu.device) << 16 | u32::from(gpu.vendor),
                     u32::from(gpu.subsystem) << 16 | u32::from(gpu.subsystem_vendor),

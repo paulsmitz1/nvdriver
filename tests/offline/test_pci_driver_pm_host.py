@@ -353,6 +353,8 @@ struct pci_error_handlers {
     pci_ers_result_t (*error_detected)(struct pci_dev *dev, pci_channel_state_t state);
     pci_ers_result_t (*slot_reset)(struct pci_dev *dev);
     void (*resume)(struct pci_dev *dev);
+    void (*reset_prepare)(struct pci_dev *dev);
+    void (*reset_done)(struct pci_dev *dev);
 };
 struct pci_driver {
     const char *name;
@@ -1118,6 +1120,7 @@ void nv_rs_modeset_notify_resume(u32 gpu_id) { (void)gpu_id; M.modeset_resume_ca
 bool nv_rs_has_retained(struct device *dev) { (void)dev; return false; }
 unsigned int nv_rs_free_retained(struct device *dev) { (void)dev; return 0; }
 bool nv_rs_uvm_gpu_in_use(unsigned int gpu_id) { (void)gpu_id; return M.uvm_in_use; }
+void nv_rs_uvm_peer_bar1_revoke(u32 gpu_id, int mode) { (void)gpu_id; (void)mode; }
 bool nv_rs_dmabuf_any_live(void) { return M.dmabuf_live; }
 int nv_rs_dmabuf_register_block_pdev(struct pci_dev *pdev) { (void)pdev; return 0; }
 void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev) { (void)pdev; }

@@ -16692,7 +16692,20 @@ pub(crate) fn pcie_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) ->
     if end > crate::rmapi_node::bar1_identity_bytes(owner) {
         return None;
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    // SAFETY: both helpers check `RMAPI_NODE_PTR` for null, as `pcie_p2p_allowed` above.
+    let bus = unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }?.checked_add(vram_off)?;
+    // Stock divergence SD-5488: the PTEs may only point inside the owner's probed BAR1 aperture. An identity
+    // window that reaches past it would send peer TLPs to whatever decodes the next addresses.
+    let (bar1, bar1_len) = unsafe { crate::rmapi_node::bar1_window(owner) }?;
+    bar1_route_in_aperture(bus, len, bar1, bar1_len).then_some(bus)
+}
+
+/// Whether `[bus, bus + len)` lies inside the BAR1 aperture `[bar1, bar1 + bar1_len)`.
+fn bar1_route_in_aperture(bus: u64, len: u64, bar1: u64, bar1_len: u64) -> bool {
+    match (bus.checked_add(len), bar1.checked_add(bar1_len)) {
+        (Some(end), Some(bar1_end)) => len != 0 && bus >= bar1 && end <= bar1_end,
+        _ => false,
+    }
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----
@@ -17840,6 +17853,22 @@ mod tests {
     use super::*;
     use crate::ga10x_gsp::{ENODEV, ETIMEDOUT};
     use nv_rs_core::gpu_nice::{PreemptSyncOutcome, SchedSyncOutcome};
+
+    /// SD-5488: a BAR1 peer route is taken only for a range inside the owner's BAR1 aperture; the 16 GiB
+    /// V100 BAR1 of the C4130's 06:00.0 (0x328_0000_0000) is the example.
+    #[test]
+    fn bar1_route_stays_inside_the_owners_aperture() {
+        const BAR1: u64 = 0x328_0000_0000;
+        const LEN: u64 = 0x4_0000_0000;
+        assert!(bar1_route_in_aperture(BAR1, 0x20_0000, BAR1, LEN));
+        assert!(bar1_route_in_aperture(BAR1 + LEN - 0x1000, 0x1000, BAR1, LEN));
+        // One page past the end, below the start, empty, or wrapping: refused.
+        assert!(!bar1_route_in_aperture(BAR1 + LEN - 0x1000, 0x2000, BAR1, LEN));
+        assert!(!bar1_route_in_aperture(BAR1 - 0x1000, 0x1000, BAR1, LEN));
+        assert!(!bar1_route_in_aperture(BAR1, 0, BAR1, LEN));
+        assert!(!bar1_route_in_aperture(u64::MAX - 0xfff, 0x2000, BAR1, LEN));
+        assert!(!bar1_route_in_aperture(BAR1, 0x1000, u64::MAX - 0xfff, LEN));
+    }
 
     fn add_test_device_tree(gpu: u32, owner: u64, client: u32, dev: u32, sub: u32) {
         for (parent, object, class) in [(0, client, CLASS_ROOT), (client, dev, 0x80), (dev, sub, 0x2080)] {

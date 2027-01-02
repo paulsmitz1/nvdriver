@@ -342,6 +342,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define DEFINE_RATELIMIT_STATE(name, iv, br) struct ratelimit_state name = { (iv), (br) }
         static inline int __ratelimit(struct ratelimit_state *rs) { (void)rs; return 1; }
         #define dev_warn(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define dev_info(dev, fmt, ...)       do { (void)(dev); if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define WARN_ON(cond) ({ int __c = !!(cond); __c; })
         #define WARN_ON_ONCE(cond) WARN_ON(cond)
 
@@ -632,6 +633,8 @@ MOCK_HEADERS: dict[str, str] = {
         #define X86_FEATURE_AVX2 5
         #define X86_FEATURE_CLFLUSH 6
         static inline bool boot_cpu_has(int bit) { (void)bit; return true; }
+        extern bool mock_cpu_hypervisor;
+        static inline bool mock_cpu_hypervisor_bit(void) { return mock_cpu_hypervisor; }
         static inline bool pat_enabled(void) { return true; }
         extern unsigned int tsc_khz;
         static inline unsigned int num_online_cpus(void) { return 4; }
@@ -839,6 +842,9 @@ MOCK_HEADERS: dict[str, str] = {
             bool untrusted;
             struct resource resource[11];
             int refs;
+            u16 acs_pos;
+            u16 acs_ctrl;
+            u64 bus_offset;
         };
         #define CONFIG_PCI 1
         #define dev_is_pci(d) ((d) && (d)->bus == &pci_bus_type)
@@ -847,7 +853,24 @@ MOCK_HEADERS: dict[str, str] = {
         #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
         #define PCI_FUNC(devfn) ((devfn) & 0x07)
         #define PCI_EXP_TYPE_ROOT_PORT 0x4
+        #define PCI_EXP_TYPE_UPSTREAM 0x5
+        #define PCI_EXP_TYPE_DOWNSTREAM 0x6
+        #define PCI_EXT_CAP_ID_ACS 0x0d
+        #define PCI_ACS_CTRL 0x06
+        #define PCI_ACS_SV 0x0001
+        #define PCI_ACS_RR 0x0004
+        #define PCI_ACS_CR 0x0008
+        #define PCI_ACS_EC 0x0020
+        typedef u64 pci_bus_addr_t;
         static inline bool pci_is_pcie(struct pci_dev *dev) { (void)dev; return true; }
+        static inline int pci_pcie_type(struct pci_dev *dev) { return dev->pcie_type; }
+        static inline int pci_find_ext_capability(struct pci_dev *dev, int cap) {
+            return cap == PCI_EXT_CAP_ID_ACS ? dev->acs_pos : 0;
+        }
+        static inline pci_bus_addr_t pci_bus_address(struct pci_dev *p, int bar) {
+            return p->resource[bar].start + p->bus_offset;
+        }
+        static inline const char *pci_name(const struct pci_dev *p) { (void)p; return "0000:00:00.0"; }
         static inline u16 pci_dev_id(struct pci_dev *dev) { return (dev->bus->number << 8) | dev->devfn; }
         static inline u64 pci_get_dsn(struct pci_dev *dev) { (void)dev; return 0ULL; }
         static inline int pci_domain_nr(struct pci_bus *bus) { return bus ? bus->domain_nr : 0; }
@@ -1508,6 +1531,8 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     struct mock_rmapi_state M;
     struct nv_rs_pcie_port last_added_root_port;
+    u8 last_added_reserved;
+    bool mock_cpu_hypervisor;
     struct bus_type pci_bus_type = { .name = "pci" };
     struct cpuinfo_x86 boot_cpu_data = {
         .x86 = 6, .x86_vendor = X86_VENDOR_INTEL, .x86_model = 85, .x86_stepping = 4,
@@ -1987,7 +2012,10 @@ MOCK_SUPPORT_C = textwrap.dedent(
     }
     int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val) { (void)dev; (void)pos; *val = 0; return 0; }
     int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val) { (void)dev; (void)pos; *val = 0; return 0; }
-    int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val) { (void)dev; (void)where; *val = 0; return 0; }
+    int pci_read_config_word(const struct pci_dev *dev, int where, u16 *val) {
+        *val = (dev && dev->acs_pos && where == dev->acs_pos + PCI_ACS_CTRL) ? dev->acs_ctrl : 0;
+        return 0;
+    }
     int pci_read_config_dword(const struct pci_dev *dev, int where, u32 *val) { (void)dev; (void)where; *val = 0; return 0; }
     int dma_set_mask_and_coherent(struct device *dev, u64 mask) {
         if (dev) dev->dma_mask_val = mask;
@@ -2795,6 +2823,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu) {
         (void)node;
         last_added_root_port = gpu->root_port;
+        last_added_reserved = gpu->reserved;
         M.gpu_add_calls++;
         return (int)(M.next_minor++);
     }
@@ -3008,6 +3037,8 @@ TEST_HARNESS_C = textwrap.dedent(
     #include "rmapi_node.h"
 
     extern struct nv_rs_pcie_port last_added_root_port;
+    extern u8 last_added_reserved;
+    extern bool mock_cpu_hypervisor;
 
     extern void nv_rs_gpu_nice_set_drm_master(u32 gpu_id, u32 pid, u64 start_time);
     extern void nv_rs_rmapi_dyn_bar1_ready(u32 gpu_id, u64 static_end);
@@ -3169,6 +3200,65 @@ TEST_HARNESS_C = textwrap.dedent(
         nv_rs_rmapi_node_gpu_remove_by_bdf(7, 0x23, 0);
         nv_rs_rmapi_node_exit();
         mock_rmapi_assert_clean();
+    }
+
+    /* Stock divergence SD-5488 safety: bit 4 of the probe facts (the v100_bar1_p2p switch proof) is set only on
+     * bare metal for a GPU below a switch downstream port whose ACS does not redirect P2P, with a BAR1 bus address
+     * equal to its CPU address. A guest (the 23:21 C4130 case: an emulated switch in a VFIO guest), ACS redirect,
+     * a root port directly above, or a bus offset each clear it. */
+    static void test_probe_bar1_p2p_switch_proof(void)
+    {
+        struct pci_bus host = { .domain_nr = 0, .number = 0x00 };
+        struct pci_dev root = {
+            .bus = &host, .devfn = PCI_DEVFN(2, 0),
+            .vendor = 0x8086, .device = 0x6f04, .pcie_type = PCI_EXP_TYPE_ROOT_PORT,
+        };
+        struct pci_bus up_bus = { .domain_nr = 0, .number = 0x02, .self = &root };
+        struct pci_dev upstream = {
+            .bus = &up_bus, .vendor = 0x10b5, .device = 0x8796, .pcie_type = PCI_EXP_TYPE_UPSTREAM,
+        };
+        struct pci_bus down_bus = { .domain_nr = 0, .number = 0x03, .self = &upstream };
+        struct pci_dev downstream = {
+            .bus = &down_bus, .devfn = PCI_DEVFN(0x10, 0), .vendor = 0x10b5, .device = 0x8796,
+            .pcie_type = PCI_EXP_TYPE_DOWNSTREAM, .acs_pos = 0x150,
+        };
+        struct pci_bus gpu_bus = { .domain_nr = 0, .number = 0x06, .self = &downstream };
+        struct pci_dev gpu = {
+            .dev = { .bus = &pci_bus_type, .refs = 1, .dma_mask_val = DMA_BIT_MASK(47) },
+            .bus = &gpu_bus, .vendor = 0x10de, .device = 0x1db4, .class = 0x030200,
+        };
+        gpu.resource[1].start = 0x32800000000ULL;
+        gpu.resource[1].end = 0x32bffffffffULL;
+        struct {
+            bool hypervisor;
+            u16 acs_ctrl;
+            u8 down_type;
+            u64 bus_offset;
+            bool proven;
+        } cases[] = {
+            { false, 0x0000, PCI_EXP_TYPE_DOWNSTREAM, 0, true },   /* C4130 host, ACS cleared */
+            { false, PCI_ACS_SV, PCI_EXP_TYPE_DOWNSTREAM, 0, true }, /* source validation does not redirect */
+            { true, 0x0000, PCI_EXP_TYPE_DOWNSTREAM, 0, false },   /* same topology inside a VFIO guest */
+            { false, 0x001d, PCI_EXP_TYPE_DOWNSTREAM, 0, false },  /* ACS on (SV RR CR UF): goes to the root */
+            { false, PCI_ACS_EC, PCI_EXP_TYPE_DOWNSTREAM, 0, false },
+            { false, 0x0000, PCI_EXP_TYPE_ROOT_PORT, 0, false },   /* no switch: a root port above the GPU */
+            { false, 0x0000, PCI_EXP_TYPE_DOWNSTREAM, 0x1000, false },
+        };
+        for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            mock_rmapi_reset();
+            assert(nv_rs_rmapi_node_init() == 0);
+            mock_cpu_hypervisor = cases[i].hypervisor;
+            downstream.acs_ctrl = cases[i].acs_ctrl;
+            downstream.pcie_type = cases[i].down_type;
+            gpu.bus_offset = cases[i].bus_offset;
+            last_added_reserved = 0xff;
+            assert(nv_rs_rmapi_node_gpu_add(&gpu, 0x140000a1u) == 0);
+            assert(((last_added_reserved & 0x10) != 0) == cases[i].proven);
+            nv_rs_rmapi_node_gpu_remove_by_bdf(0, 0x06, 0);
+            nv_rs_rmapi_node_exit();
+            mock_rmapi_assert_clean();
+        }
+        mock_cpu_hypervisor = false;
     }
 
     static void test_ctl_gpu_open_events_and_kernel_open(void)
@@ -3645,6 +3735,7 @@ TEST_HARNESS_C = textwrap.dedent(
             test_init_gpu_add_remove_and_telemetry();
         } else if (strcmp(name, "probe_root_port") == 0) {
             test_probe_forwards_root_port();
+            test_probe_bar1_p2p_switch_proof();
         } else if (strcmp(name, "ctl_open_events") == 0) {
             test_ctl_gpu_open_events_and_kernel_open();
         } else if (strcmp(name, "pgraph_rc") == 0) {
@@ -3690,6 +3781,7 @@ class RmapiNodeHostTests(unittest.TestCase):
             "-std=gnu11",
             "-UNDEBUG",
             "-DCONFIG_PROC_FS=1",
+            "-DNV_RS_HOST_TEST_HYPERVISOR=mock_cpu_hypervisor_bit",
             "-Wall",
             "-Wextra",
             "-Werror",
