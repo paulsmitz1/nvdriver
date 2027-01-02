@@ -195,7 +195,9 @@ impl PeerIovaTable {
         self.slots
             .iter()
             .flatten()
-            .find(|map| !map.retired && map.window.owner == owner && map.window.owner_dev == owner_dev)
+            .find(|map| {
+                !map.retired && map.window.owner == owner && map.window.owner_dev == owner_dev
+            })
             .map(|map| map.window.owner_probe)
     }
 
