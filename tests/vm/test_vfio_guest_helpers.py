@@ -125,6 +125,68 @@ class TestVfioGuestHelpers(unittest.TestCase):
         )
         self.assertFalse(vfio.check_clean_unload(gsp_ok + "Oops: 0000 [#1]\n", "rust"))
 
+    def _run_rust_unload(self, *, holder: bool, refcnt_drops_after: int, wait_s: int = 3, rmmod_rc: int = 0):
+        """Runs the generated guest unload under /bin/sh with a fake /proc, a fake driver dir and stub tools."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc, drv, bin_dir = root / "proc", root / "drv", root / "bin"
+            for d in (proc, drv, bin_dir):
+                d.mkdir()
+            count = 0 if refcnt_drops_after == 0 else 1  # 0: nothing holds the module when the unload starts
+            (proc / "modules").write_text(f"nvidia_rs 1234 {count} - Live 0x0\nnvidia_rs_dma_retention 99 1 nvidia_rs, Live 0x0\n")
+            pid = proc / "99999991"  # above any pid_max: the real kill -9 cannot hit a process
+            if holder:
+                (pid / "fd").mkdir(parents=True)
+                (pid / "fd" / "3").symlink_to("/dev/nvidia0")
+                (pid / "comm").write_text("cuda-parity-sui\n")
+            log = root / "log"
+            (bin_dir / "rmmod").write_text(f'#!/bin/sh\necho "rmmod $1" >> {log}\nexit {rmmod_rc}\n')
+            # each sleep is one second of the guest: the killed holder exits, and the count drops after N seconds
+            (bin_dir / "sleep").write_text(
+                "#!/bin/sh\n"
+                f"rm -rf {pid}\n"
+                f"n=$(($(cat {root}/slept 2>/dev/null || echo 0) + 1)); echo $n > {root}/slept\n"
+                f'[ "$n" -ge {refcnt_drops_after} ] && sed -i.bak "s/^nvidia_rs 1234 1 /nvidia_rs 1234 0 /" {proc}/modules\n'
+                "exit 0\n")
+            for tool in ("rmmod", "sleep"):
+                (bin_dir / tool).chmod(0o755)
+            script = ('mark() { echo "$*"; }\nGPU_BDF_LIST="0000:01:00.0 0000:02:00.0"\n'
+                      + vfio.rust_unload_block("nvidia_rs_dma_retention", wait_s))
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "NV_RS_PROC": str(proc), "NV_RS_DRV": str(drv)}
+            res = subprocess.run(["/bin/sh", "-c", script], capture_output=True, text=True, env=env, timeout=60)
+            calls = log.read_text().split("\n") if log.exists() else []
+            unbound = (drv / "unbind").read_text() if (drv / "unbind").exists() else ""
+            return res.stdout, [c for c in calls if c], unbound
+
+    def test_rust_unload_kills_leftover_holders_and_waits_for_the_module_count(self) -> None:
+        out, calls, unbound = self._run_rust_unload(holder=True, refcnt_drops_after=3)
+        self.assertIn("NV_RS_VFIO_UNLOAD_KILL pid=99999991 comm=cuda-parity-sui", out)
+        self.assertRegex(out, r"NV_RS_VFIO_UNLOAD_WAITED holders_s=1 refcnt_s=2 refcnt=0")
+        self.assertNotIn("NV_RS_VFIO_UNLOAD_BUSY", out)
+        self.assertIn("NV_RS_VFIO_RMMOD_OK", out)
+        self.assertEqual(calls, ["rmmod nvidia_rs", "rmmod nvidia_rs_dma_retention"])
+        self.assertEqual(unbound, "0000:02:00.0\n")  # each bdf was written; the file keeps the last
+
+    def test_rust_unload_without_leftovers_marks_nothing_extra(self) -> None:
+        out, calls, _ = self._run_rust_unload(holder=False, refcnt_drops_after=0)
+        self.assertNotIn("NV_RS_VFIO_UNLOAD_", out)
+        self.assertIn("NV_RS_VFIO_RMMOD_OK", out)
+        self.assertEqual(calls, ["rmmod nvidia_rs", "rmmod nvidia_rs_dma_retention"])
+
+    def test_rust_unload_reports_a_count_that_stays_up_and_fails(self) -> None:
+        out, calls, _ = self._run_rust_unload(holder=False, refcnt_drops_after=99, wait_s=2, rmmod_rc=1)
+        self.assertIn("NV_RS_VFIO_UNLOAD_WAITED holders_s=0 refcnt_s=2 refcnt=1", out)
+        self.assertIn("NV_RS_VFIO_UNLOAD_BUSY refcnt=1 after 2 s", out)
+        self.assertIn("NV_RS_VFIO_RMMOD_FAIL", out)
+        self.assertNotIn("NV_RS_VFIO_RMMOD_OK", out)
+        self.assertEqual(calls, ["rmmod nvidia_rs"])
+        self.assertFalse(vfio.check_clean_unload(out, "rust"))
+
+    def test_rust_unload_block_rejects_bad_parameters(self) -> None:
+        for stem, wait in (("x; reboot", 60), ("nvidia_rs_dma_retention", 0)):
+            with self.assertRaises(ValueError):
+                vfio.rust_unload_block(stem, wait)
+
     def test_quarantine_overrides_module_removal(self) -> None:
         # AD102 can report these before the final 120 lines of dmesg.
         init = render_init(self, "rust")
