@@ -228,6 +228,7 @@ static int copy_to_user(int u, u8 *top, int size)
 }
 static void nv_rs_rmapi_lock_acquire(void) { assert(!locked); locked = true; }
 #define mutex_unlock(m) do { assert(locked); locked = false; } while (0)
+static void nv_rs_rmapi_node_unlock(void) { assert(locked); locked = false; }
 static void nv_rs_rmapi_rollback_os_desc(int state, u32 client, u32 handle, u64 id)
 {
     assert(locked && client == 0xc1000001 && handle == 0x5c000071 && id == CREATED);
