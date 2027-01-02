@@ -122,6 +122,7 @@ static inline bool IS_ERR(const void *ptr) {
 
 int scnprintf(char *buf, size_t size, const char *fmt, ...);
 int kstrtouint(const char *s, unsigned int base, unsigned int *res);
+int kstrtobool(const char *s, bool *res);
 #endif
 """
 
@@ -423,7 +424,9 @@ MOCK_MODULEPARAM_H = """\
 #include <linux/types.h>
 
 struct kernel_param;
+#define KERNEL_PARAM_OPS_FL_NOARG 1u
 struct kernel_param_ops {
+    unsigned int flags;
     int (*set)(const char *val, const struct kernel_param *kp);
     int (*get)(char *buffer, const struct kernel_param *kp);
 };
@@ -618,6 +621,13 @@ bool mock_in_atomic(void);
 #endif
 """
 
+MOCK_CTYPE_H = """\
+#ifndef _MOCK_LINUX_CTYPE_H
+#define _MOCK_LINUX_CTYPE_H
+#define isdigit(c) ((unsigned int)((c) - '0') < 10u)
+#endif
+"""
+
 MOCK_EMPTY_H = """\
 #ifndef _MOCK_EMPTY_H
 #define _MOCK_EMPTY_H
@@ -682,6 +692,8 @@ extern const struct kernel_param_ops *mock_cb_ops_gpc_clk_max_map(void);
 extern void *mock_cb_arg_gpc_clk_max_map(void);
 extern const struct kernel_param_ops *mock_cb_ops_laptop_tgp_target_mw(void);
 extern void *mock_cb_arg_laptop_tgp_target_mw(void);
+extern const struct kernel_param_ops *mock_cb_ops_gp100_cold_post(void);
+extern void *mock_cb_arg_gp100_cold_post(void);
 
 struct nv_rs_pci {
     struct device *dev;
@@ -1073,6 +1085,31 @@ int kstrtouint(const char *s, unsigned int base, unsigned int *res) {
         return -EINVAL;
     *res = (unsigned int)v;
     return 0;
+}
+/* lib/kstrtox.c kstrtobool: the first letter decides; 'o' needs one more. */
+int kstrtobool(const char *s, bool *res) {
+    if (!s)
+        return -EINVAL;
+    switch (s[0]) {
+    case 'y': case 'Y': case 't': case 'T': case '1':
+        *res = true;
+        return 0;
+    case 'n': case 'N': case 'f': case 'F': case '0':
+        *res = false;
+        return 0;
+    case 'o': case 'O':
+        if (s[1] == 'n' || s[1] == 'N') {
+            *res = true;
+            return 0;
+        }
+        if (s[1] == 'f' || s[1] == 'F') {
+            *res = false;
+            return 0;
+        }
+        return -EINVAL;
+    default:
+        return -EINVAL;
+    }
 }
 
 int param_set_int(const char *val, const struct kernel_param *kp) {
@@ -1616,6 +1653,28 @@ static void test_gsp_clk_overrides(void)
     q_before = M.queue_dwork_calls;
     nv_rs_gsp_clk_override_schedule_retry();
     assert(M.queue_dwork_calls == q_before);
+}
+
+/* The production gp100_cold_post setter, compiled with the rest of gpu_owner.c. */
+static void test_gp100_cold_post_param(void)
+{
+    struct kernel_param kp;
+    char buf[16];
+
+    kp.ops = mock_cb_ops_gp100_cold_post();
+    kp.arg = mock_cb_arg_gp100_cold_post();
+    assert(kp.ops->flags == KERNEL_PARAM_OPS_FL_NOARG);
+    assert(nv_rs_gp100_cold_post() == 2u);
+    assert(kp.ops->get(buf, &kp) > 0 && strcmp(buf, "2\n") == 0);
+    assert(kp.ops->set("0", &kp) == 0 && nv_rs_gp100_cold_post() == 0u);
+    assert(kp.ops->set("1\n", &kp) == 0 && nv_rs_gp100_cold_post() == 1u);
+    assert(kp.ops->set("2", &kp) == 0 && nv_rs_gp100_cold_post() == 2u);
+    assert(kp.ops->set("3", &kp) == -EINVAL && nv_rs_gp100_cold_post() == 2u);
+    assert(kp.ops->set("20", &kp) == -EINVAL && nv_rs_gp100_cold_post() == 2u);
+    assert(kp.ops->set("off", &kp) == 0 && nv_rs_gp100_cold_post() == 0u);
+    assert(kp.ops->set("maybe", &kp) == -EINVAL && nv_rs_gp100_cold_post() == 0u);
+    assert(kp.ops->set(NULL, &kp) == 0 && nv_rs_gp100_cold_post() == 1u);
+    assert(kp.ops->set("2", &kp) == 0);
 }
 
 static void test_laptop_tgp_overrides(void)
@@ -2165,6 +2224,7 @@ int main(void)
 {
     test_gsp_clk_overrides();
     test_laptop_tgp_overrides();
+    test_gp100_cold_post_param();
     test_metadata_clamps_and_sha256();
     test_owner_lifecycle_and_diag_open();
     test_runtime_kthread_and_requests();
@@ -2207,6 +2267,7 @@ class GpuOwnerHostTests(unittest.TestCase):
                 "interrupt.h": MOCK_INTERRUPT_H,
                 "preempt.h": MOCK_EMPTY_H,
                 "version.h": MOCK_EMPTY_H,
+                "ctype.h": MOCK_CTYPE_H,
             }
             for name, content in linux_headers.items():
                 (linux_dir / name).write_text(content, encoding="utf-8")
