@@ -61,6 +61,12 @@ const NOTE_STAGE_GP104_GR_INIT: u32 = 0x03;
 const NOTE_STAGE_GP104_GR_FALCONS: u32 = 0x04;
 const NOTE_STAGE_GP104_FECS_READY: u32 = 0x05;
 const NOTE_STAGE_GP104_GR_GOLDEN: u32 = 0x06;
+/// Runtime GR reset ([`Session::reset_gr`]): `0x50` PGRAPH reset + GR init failed, `0x51` the
+/// FECS/GPCCS bootstrap through the PMU failed, `0x52` FECS did not come up, `0x53` FECS reports
+/// another context size than the golden image's (detail: the new size); `0x54` done (detail:
+/// the context size). Each failure is followed by a detail note (the step's own code).
+const NOTE_STAGE_GP104_GR_RESET: u32 = 0x50;
+const NOTE_STAGE_GP104_GR_RESET_DONE: u32 = 0x54;
 const FECS_SCTL: u32 = 0x0040_9240;
 const GPCCS_SCTL: u32 = 0x0041_a240;
 const NV_UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
@@ -1594,6 +1600,95 @@ impl Session {
         Ok(())
     }
 
+    /// Resets PGRAPH at runtime and starts FECS/GPCCS again: the GR0 reset that
+    /// `rc_recover_preempt_timeout_pascal` requests when a TSG does not preempt (a killed process
+    /// whose kernel still spins). Without it the grid keeps running after its memory is freed,
+    /// faults (`Xid 31 FAULT_PDE`), and runlist 0 stays pending until a reboot.
+    ///
+    /// It is the GR part of [`Session::start`] without the golden-context creation:
+    /// `NV_PMC_ENABLE` PGRAPH cycle and the netlist's `sw_nonctx` init (which also sets the
+    /// PGRAPH interrupt and exception enables and FIFO access again), the FECS/GPCCS LS bootstrap
+    /// through the running PMU (`ACR_CMD_BOOTSTRAP_FALCON`), FECS start, watchdog and size
+    /// discovery. The golden image in VRAM stays valid, as on GM107 (stock divergence SD-5450); a
+    /// FECS that reports another context size fails the reset. `-95` when this session did not
+    /// boot GR (GP106, or no GR clients in the WPR).
+    ///
+    /// The caller is the runtime worker, answering a reset request from channel teardown or the
+    /// RC worker. Every requester holds the RM node lock while it waits (5 s, 5 s more once this
+    /// worker claimed the request), so no ioctl moves the PRAMIN window meanwhile; the reset's two
+    /// PMU commands take at most about 4 s. Taking the node lock here would deadlock.
+    /// A PMU that is not ready, failed or halted refuses the reset before PGRAPH is touched; a
+    /// reset that fails after the GR init turns FIFO access off.
+    #[inline(never)]
+    pub fn reset_gr(&mut self, lease: &GpuLease, pack: &Pack<'_>) -> Result<(), i32> {
+        let pci = lease.pci_token();
+        let inner = self.inner_mut();
+        if !inner.gr_clients_staged || inner.golden_main_ctx_bytes == 0 {
+            return Err(-95);
+        }
+        // The FECS/GPCCS bootstrap needs the PMU: without a working one, resetting PGRAPH would
+        // turn a hung GR into a dead one.
+        if !inner.transport.is_ready()
+            || inner.transport.has_failed()
+            || inner.transport.is_falcon_halted()
+        {
+            // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, NOTE_STAGE_GP104_GR_RESET);
+                nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x0100_0000);
+            }
+            return Err(-5);
+        }
+        let golden = inner.golden_main_ctx_bytes;
+        let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
+        // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
+        let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
+        let buf = unpack_gp104_netlist(pack, ws)?;
+        let lists = gp104_gr_boot::NetlistInitLists::parse(buf.as_slice()).map_err(|_| -22)?;
+        let mut topo_buf = HeapBuf::alloc(mem::size_of::<gp106_gr_init::Topology>()).ok_or(-12)?;
+        // SAFETY: as in `boot_gr_init`: zeroed, aligned, exclusively owned storage, and `Topology`
+        // holds only integers and arrays of integers.
+        let topo =
+            unsafe { &mut *(topo_buf.as_mut_slice().as_mut_ptr() as *mut gp106_gr_init::Topology) };
+        // SAFETY: called in sleepable runtime-worker context with a valid `GpuLease` and no recursive lock.
+        let mut guard = unsafe { lease.lock_register_io() }?;
+        // The reset's own PGRAPH restore duty is merged into the session's below, so a `Gate` the
+        // start recorded (PGRAPH was gated before the session) is not lost.
+        let mut restore = PgraphRestore::None;
+        let res = run_gr_reset(
+            &mut SessionGrReset {
+                guard: &mut guard,
+                inner: &mut *inner,
+                restore: &mut restore,
+                lists: &lists,
+                topo,
+            },
+            golden,
+        );
+        inner.pgraph_restore = merge_pgraph_restore(inner.pgraph_restore, restore);
+        if let Err((stage, _, _)) = res
+            && stage > NOTE_STAGE_GP104_GR_RESET
+        {
+            // GR init ran but FECS is not up: keep methods away from it (FIFO access off) rather
+            // than let the released runlist land the next channel on it. The stop resets PGRAPH.
+            let _ = Bus(&mut guard).write32(0x40_0500, 0);
+        }
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+        unsafe {
+            match res {
+                Ok(()) => {
+                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, NOTE_STAGE_GP104_GR_RESET_DONE);
+                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, golden);
+                }
+                Err((stage, _, detail)) => {
+                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_STAGE, stage);
+                    nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, detail);
+                }
+            }
+        }
+        res.map_err(|(_, err, _)| err)
+    }
+
     /// Reads the INA3221 through the active LS PMU session.
     #[inline(never)]
     pub fn poll_ina3221(&mut self, lease: &GpuLease, cfg: VbiosIna3221) -> Option<Ina3221Reading> {
@@ -3051,6 +3146,66 @@ fn bootstrap_gr_falcons(guard: &mut LockedGpuRegisters, inner: &mut SessionInner
     Ok(packed)
 }
 
+/// The steps of a runtime GR reset, in the order [`run_gr_reset`] runs them. Each returns its
+/// value or `(errno, detail)`.
+trait GrResetSteps {
+    /// PGRAPH reset through `NV_PMC_ENABLE` and the netlist GR init ([`run_gp104_gr_init`]).
+    fn init_gr(&mut self) -> Result<u32, (i32, u32)>;
+    /// FECS/GPCCS LS bootstrap through the PMU ([`bootstrap_gr_falcons`]).
+    fn bootstrap_falcons(&mut self) -> Result<u32, (i32, u32)>;
+    /// FECS/GPCCS start, watchdog and context-size discovery ([`start_gr_falcons_and_discover`]);
+    /// returns the main context size.
+    fn start_and_discover(&mut self) -> Result<u32, (i32, u32)>;
+}
+
+/// Runs the GR reset steps in order and stops at the first failure: `Err((stage note, errno,
+/// detail))`. A FECS whose main context size differs from `golden_main_ctx_bytes` fails: the
+/// golden image kept in VRAM would not fit it.
+fn run_gr_reset(
+    steps: &mut impl GrResetSteps,
+    golden_main_ctx_bytes: u32,
+) -> Result<(), (u32, i32, u32)> {
+    let stage = NOTE_STAGE_GP104_GR_RESET;
+    steps.init_gr().map_err(|(e, d)| (stage, e, d))?;
+    steps.bootstrap_falcons().map_err(|(e, d)| (stage + 1, e, d))?;
+    let bytes = steps.start_and_discover().map_err(|(e, d)| (stage + 2, e, d))?;
+    if bytes != golden_main_ctx_bytes {
+        return Err((stage + 3, -5, bytes));
+    }
+    Ok(())
+}
+
+/// The session's PGRAPH restore duty after a runtime reset that recorded `reset`: a `Gate`
+/// from the start stays (PGRAPH was gated before the session and the stop must gate it again);
+/// otherwise the reset's own duty, if it left one, replaces the old.
+fn merge_pgraph_restore(session: PgraphRestore, reset: PgraphRestore) -> PgraphRestore {
+    match (session, reset) {
+        (PgraphRestore::Gate, _) => PgraphRestore::Gate,
+        (s, PgraphRestore::None) => s,
+        (_, r) => r,
+    }
+}
+
+struct SessionGrReset<'a, 'l> {
+    guard: &'a mut LockedGpuRegisters,
+    inner: &'a mut SessionInner,
+    restore: &'a mut PgraphRestore,
+    lists: &'a gp104_gr_boot::NetlistInitLists<'l>,
+    topo: &'a mut gp106_gr_init::Topology,
+}
+
+impl GrResetSteps for SessionGrReset<'_, '_> {
+    fn init_gr(&mut self) -> Result<u32, (i32, u32)> {
+        run_gp104_gr_init(&mut Bus(self.guard), self.lists, self.restore, self.topo)
+    }
+    fn bootstrap_falcons(&mut self) -> Result<u32, (i32, u32)> {
+        bootstrap_gr_falcons(self.guard, self.inner)
+    }
+    fn start_and_discover(&mut self) -> Result<u32, (i32, u32)> {
+        start_gr_falcons_and_discover(&mut Bus(self.guard))
+    }
+}
+
 fn quiesce_pgraph_for_stop<R: RegisterIo>(
     io: &mut R,
     pgraph_restore: &mut PgraphRestore,
@@ -3559,6 +3714,67 @@ mod tests {
             );
             assert!(io.writes.is_empty(), "{word:#x}");
         }
+    }
+
+    /// The runtime GR reset (hung-context RC on the Tesla P4): PGRAPH reset and GR init, then the
+    /// FECS/GPCCS bootstrap, then FECS start and discovery, in that order; the first failure stops
+    /// it with its stage, and a FECS with another context size than the golden image fails.
+    #[test]
+    fn a_runtime_gr_reset_runs_init_bootstrap_and_start_in_order_and_keeps_the_golden_size() {
+        extern crate std;
+        use std::vec::Vec;
+        struct Steps {
+            calls: Vec<&'static str>,
+            fail: Option<&'static str>,
+            bytes: u32,
+        }
+        impl Steps {
+            fn step(&mut self, name: &'static str, ok: u32) -> Result<u32, (i32, u32)> {
+                self.calls.push(name);
+                if self.fail == Some(name) { Err((-5, 0x77)) } else { Ok(ok) }
+            }
+        }
+        impl GrResetSteps for Steps {
+            fn init_gr(&mut self) -> Result<u32, (i32, u32)> {
+                self.step("init", 0x0002_0a20)
+            }
+            fn bootstrap_falcons(&mut self) -> Result<u32, (i32, u32)> {
+                self.step("bootstrap", 0x0001_0001)
+            }
+            fn start_and_discover(&mut self) -> Result<u32, (i32, u32)> {
+                let bytes = self.bytes;
+                self.step("start", bytes)
+            }
+        }
+        const GOLDEN: u32 = 0x3_8a00;
+        let steps = |fail, bytes| Steps { calls: Vec::new(), fail, bytes };
+
+        let mut ok = steps(None, GOLDEN);
+        assert_eq!(run_gr_reset(&mut ok, GOLDEN), Ok(()));
+        assert_eq!(ok.calls, ["init", "bootstrap", "start"]);
+
+        for (fail, stage, calls) in [
+            ("init", 0x50, &["init"][..]),
+            ("bootstrap", 0x51, &["init", "bootstrap"][..]),
+            ("start", 0x52, &["init", "bootstrap", "start"][..]),
+        ] {
+            let mut s = steps(Some(fail), GOLDEN);
+            assert_eq!(run_gr_reset(&mut s, GOLDEN), Err((stage, -5, 0x77)), "{fail}");
+            assert_eq!(s.calls, calls, "{fail}");
+        }
+
+        let mut other = steps(None, GOLDEN + 0x100);
+        assert_eq!(run_gr_reset(&mut other, GOLDEN), Err((0x53, -5, GOLDEN + 0x100)));
+
+        // The start's `Gate` duty survives a reset; a reset that leaves no duty keeps the old one.
+        use PgraphRestore::{Enable, Gate, None as Nothing, ResetEnable};
+        for reset in [Nothing, Gate, Enable, ResetEnable] {
+            assert_eq!(merge_pgraph_restore(Gate, reset), Gate, "{reset:?}");
+        }
+        assert_eq!(merge_pgraph_restore(Nothing, Nothing), Nothing);
+        assert_eq!(merge_pgraph_restore(Enable, Nothing), Enable);
+        assert_eq!(merge_pgraph_restore(Nothing, ResetEnable), ResetEnable);
+        assert_eq!(merge_pgraph_restore(Enable, Gate), Gate);
     }
 
     #[test]

@@ -372,14 +372,22 @@ Existing entries keep their original numbers.
   netlist of the start, clears `0x262c` and releases the runlist. This runs only when the group is on the
   graphics engine, and also when nvidia-uvm stops a channel. There it runs too when an MMU fault has stopped the
   engine (`0x262c` bit 0): the preempt is done at once then. GPUs are recovered one after the other.
+  GP104 (Tesla P4): the Pascal preempt-timeout recovery (`rc_recover_preempt_timeout_pascal`) asks the runtime
+  thread for the same GR0 reset, which `gp104_pmu_i2c::Session::reset_gr` does: the `NV_PMC_ENABLE` PGRAPH
+  cycle and `sw_nonctx` init, the FECS/GPCCS LS bootstrap through the running PMU, FECS start and size
+  discovery. The golden image in VRAM is kept (a FECS reporting another context size fails the reset). A PMU that
+  is not ready, failed or halted refuses it before PGRAPH is touched; a reset that fails after the GR init turns
+  PGRAPH FIFO access off. The engine-fault RC (`rc_clear_engine_faults`, stock `_nv033167rm` `grHaltAndReset`)
+  gets the same reset where it used to fall back to the `0x409614` context-switch reset.
 - **Why:** The memory of the group goes away after the wait. A grid that still runs then faults, runlist 0 stays
   blocked in `0x262c`, and every later program on the die fails until a reset of the GPU.
 - **Stock's likely reason:** Unknown, its sequence was not observed.
 - **Suspect it when:** Programs that were killed on several GM107 dies at once take long to go away (about 32 s for
   eight dies, stock about 20 s), or an Xid 31 at address `0x0` comes with a killed program.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`rc_reset_gm107_gr`, `evict_ctx_checked`),
-  `src/nvidia/kernel/adapter_start.rs` (`stock divergence SD-5450`).
-- **Status:** Open.
+  `src/nvidia/kernel/adapter_start.rs` (`stock divergence SD-5450`), `src/nvidia/kernel/gp104_pmu_i2c.rs`
+  (`Session::reset_gr`).
+- **Status:** Open. GP104: not yet run on a card (`p4-cuda-rc` queued).
 
 ### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
 

@@ -4442,6 +4442,22 @@ fn fecs_stopped_note(cpuctl: u32, acr: Option<Result<u32, i32>>) -> Option<(i32,
     })
 }
 
+/// The runtime GR0 reset of a GP104 whose PMU session booted GR ([`crate::gp104_pmu_i2c::Session::reset_gr`]).
+/// `-95` without a session or without its runtime firmware (the reset needs the netlist), as
+/// before for every chip but GM107.
+#[cfg(not(nv_rs_edu_guest))]
+fn gp104_runtime_gr_reset(
+    lease: &crate::gpu::GpuLease,
+    session: Option<&mut crate::gp104_pmu_i2c::Session>,
+    fw: Option<&Result<crate::firmware_pack::LoadedPack, crate::firmware_pack::Error>>,
+) -> Result<(), i32> {
+    let (Some(session), Some(Ok(loaded))) = (session, fw) else {
+        return Err(-95);
+    };
+    let pack = loaded.pack().map_err(|_| -22)?;
+    session.reset_gr(lease, &pack)
+}
+
 /// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).
 #[cfg(not(nv_rs_edu_guest))]
 const fn pascal_cold_post_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> bool {
@@ -5500,11 +5516,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             0 => break,
                             1 => {
                                 // GM107: reset PGRAPH and start its Falcons again from the netlist of
-                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                // the start. GP104: the same through its PMU session
+                                // (`Session::reset_gr`). The golden image in VRAM stays valid. Stock
+                                // divergence SD-5450.
                                 let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
                                     Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
                                         boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
                                     }),
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    None => gp104_runtime_gr_reset(
+                                        lease,
+                                        pmu_i2c.as_mut(),
+                                        gp104_runtime_fw.as_ref(),
+                                    ),
+                                    #[cfg(nv_rs_edu_guest)]
                                     None => Err(-95),
                                 };
                                 nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
