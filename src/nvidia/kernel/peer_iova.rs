@@ -8,8 +8,13 @@ use core::ptr;
 use nv_rs_core::rmapi::peer_iova::{PeerIovaTable, PeerWindow, PeerWindowMapper};
 
 unsafe extern "C" {
+    // The kernel-unit tests give these three stand-ins of their own (tests/kernel-unit/ffi.c): the DMA fixtures already
+    // define `nv_rs_pci_put` and `nv_rs_pci_drain_removed_dma` for real leases, and these tests use plain handles.
+    #[cfg_attr(test, link_name = "nv_rs_test_peer_pci_retain_removed_dma")]
     fn nv_rs_pci_retain_removed_dma(pci: *mut c_void);
+    #[cfg_attr(test, link_name = "nv_rs_test_peer_pci_drain_removed_dma")]
     fn nv_rs_pci_drain_removed_dma(pci: *mut c_void) -> i32;
+    #[cfg_attr(test, link_name = "nv_rs_test_peer_pci_put")]
     fn nv_rs_pci_put(pci: *mut c_void);
     fn nv_rs_pci_map_peer_mmio(local: *mut c_void, owner: *mut c_void, phys: u64, size: u64, dma: *mut u64) -> i32;
     fn nv_rs_pci_unmap_peer_mmio(local: *mut c_void, dma: u64, size: u64);
