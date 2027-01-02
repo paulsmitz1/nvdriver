@@ -53,6 +53,9 @@ unsafe extern "C" {
 const NV_PMC_BOOT_0: u32 = 0;
 const NOTE_PMU_I2C_STAGE: u32 = 0x5049_0001;
 const NOTE_PMU_I2C_DETAIL: u32 = 0x5049_0002;
+/// PMU state when an I2C poll or the stop's PMU unload fails: CPUCTL, MAILBOX0, reset status
+/// (`0x10a3c4`, bit 4 = reset allowed) and [`transport_flags`], in that order (diagnostic only).
+const NOTE_PMU_I2C_PMU_STATE: u32 = 0x5049_0003;
 const NOTE_STAGE_GP104_GR_WPR: u32 = 0x02;
 const NOTE_STAGE_GP104_GR_INIT: u32 = 0x03;
 const NOTE_STAGE_GP104_GR_FALCONS: u32 = 0x04;
@@ -1114,18 +1117,25 @@ fn pmu_is_halted_or_reset(guard: &mut LockedGpuRegisters) -> bool {
     pmu_stop_observation(cpuctl, reset)
 }
 
+/// Resets the PMU Falcon: the engine reset `0x10a3c0` (hold, release) when `0x10a3c4` bit 4
+/// allows it, else a cycle of its `NV_PMC_ENABLE` bit ([`pmu_reset_through_pmc`]); then waits for
+/// the memory scrub.
 fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
     io.read32(pmu_unload::REG_1221FC)?;
     let allowed = io.read32(pmu_unload::ENGINE_RESET_STATUS)?;
-    // Preserve the all-ones fail-closed guard (`u32::MAX >> 4 & 1 == 1`) and
-    // match stock `_nv052194rm` (`0xa1cae2`) / `pmu_unload::engine_reset` (`0x1b`).
-    if allowed == u32::MAX || (allowed >> 4) & 1 == 0 {
+    // Fail closed on an unreadable status (all ones or `0xbad*`), and match stock
+    // `_nv052194rm` (`0xa1cae2`) / `pmu_unload::engine_reset` (`0x1b`).
+    if !legacy_hal::readable_u32(allowed) {
         return Err(pmu_unload::RESET_NOT_ALLOWED);
     }
-    pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
-    pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
-    if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
-        return Err(NvStatus(0xffff));
+    if (allowed >> 4) & 1 == 0 {
+        pmu_reset_through_pmc(io)?;
+    } else {
+        pmu_reset::set_hold(io, true).map_err(|e| e.status)?;
+        pmu_reset::set_hold(io, false).map_err(|e| e.status)?;
+        if io.read32(pmu_unload::ENGINE_RESET)? & 1 != 0 {
+            return Err(NvStatus(0xffff));
+        }
     }
     for _ in 0..10_000 {
         let word = io.read32(pmu_ls_start::DMACTL)?;
@@ -1141,6 +1151,36 @@ fn pmu_reset_hold_release(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         unsafe { nv_rs_os_busy_us(1) };
     }
     Err(NvStatus(0x65))
+}
+
+/// The PMU with its engine reset locked (`0x10a3c4` bit 4 clear): a Tesla P4 whose LS PMU stopped
+/// during CUDA reads `CPUCTL 0x60`, `0x10a3c4 = 0x67` (p4-fecs-start-9cd1ec702 run 2), and the
+/// engine reset is refused. This is the reset of a GM200-style PMU instead, as Nouveau's
+/// `gm200_flcn_disable` does with `reset_pmc` (`gp102_pmu_flcn`) and as `gp100_secure_boot::pmu::reset`
+/// does on the P100, whose signed code is stopped the same way: interface and interrupts off,
+/// its `NV_PMC_ENABLE` bit off, checked, and the register written back as it was. A PMU whose bit
+/// is already off is not ours to turn on: `RESET_NOT_ALLOWED`, as for a locked engine reset (stock
+/// divergence SD-5560).
+fn pmu_reset_through_pmc(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
+    let pmc = io.read32(NV_PMC_ENABLE)?;
+    if !legacy_hal::readable_u32(pmc) || pmc & NV_PMC_ENABLE_PMU_BIT == 0 {
+        return Err(pmu_unload::RESET_NOT_ALLOWED);
+    }
+    let itfen = io.read32(pmu_ls_start::ITFEN)?;
+    if legacy_hal::readable_u32(itfen) {
+        io.write32(pmu_ls_start::ITFEN, itfen & !3)?;
+    }
+    io.write32(pmu_ls_start::IRQMCLR, u32::MAX)?;
+    io.write32(NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PMU_BIT)?;
+    let off = io.read32(NV_PMC_ENABLE);
+    io.write32(NV_PMC_ENABLE, pmc)?;
+    let on = io.read32(NV_PMC_ENABLE)?;
+    match off {
+        Ok(w) if w & NV_PMC_ENABLE_PMU_BIT == 0 && on == pmc => Ok(()),
+        Ok(_) => Err(NvStatus(0xffff)),
+        Err(st) => Err(st),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1616,6 +1656,9 @@ impl Session {
             Err(err) => {
                 // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
                 unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, i2c_err_code(err)) };
+                let t = &inner.transport;
+                let flags = transport_flags(t.is_ready(), t.has_failed(), t.is_falcon_halted());
+                note_pmu_state(&mut guard, flags);
                 None
             }
         }
@@ -1759,6 +1802,12 @@ impl Session {
                     unsafe {
                         nv_rs_bringup_note(pci, NOTE_PMU_I2C_DETAIL, 0x8000_0000 | st.0);
                     }
+                    let flags = transport_flags(
+                        was_ready,
+                        transport.has_failed(),
+                        transport.is_falcon_halted(),
+                    );
+                    note_pmu_state(&mut guard, flags);
                 } else if let Ok(out) = unload_res {
                     if !out.detached && was_ready {
                         // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
@@ -3269,6 +3318,23 @@ fn sec2_err_code(e: gp106_sec2_run::Error) -> u32 {
     }
 }
 
+/// Bit 0 ready, bit 1 failed, bit 2 Falcon halt confirmed.
+fn transport_flags(ready: bool, failed: bool, halted: bool) -> u32 {
+    u32::from(ready) | u32::from(failed) << 1 | u32::from(halted) << 2
+}
+
+/// Notes [`NOTE_PMU_I2C_PMU_STATE`]: reads only, a failed read is noted as `u32::MAX`.
+fn note_pmu_state(guard: &mut LockedGpuRegisters, flags: u32) {
+    let pci = guard.pci_token();
+    for reg in [pmu_ls_start::CPUCTL, pmu_ls_start::MAILBOX0, pmu_unload::ENGINE_RESET_STATUS] {
+        let value = guard.read(reg).unwrap_or(u32::MAX);
+        // SAFETY: `pci` is valid for this GPU lease; `nv_rs_bringup_note` copies immediate diagnostic words.
+        unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_PMU_STATE, value) };
+    }
+    // SAFETY: as above.
+    unsafe { nv_rs_bringup_note(pci, NOTE_PMU_I2C_PMU_STATE, flags) };
+}
+
 fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
     use nv_rs_core::gpu::pmgr_i2c::I2cError;
     match e {
@@ -3284,6 +3350,15 @@ fn i2c_err_code(e: nv_rs_core::gpu::pmgr_i2c::I2cError) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transport_flags_pack_ready_failed_and_halted() {
+        assert_eq!(transport_flags(false, false, false), 0);
+        assert_eq!(transport_flags(true, false, false), 1);
+        assert_eq!(transport_flags(false, true, false), 2);
+        assert_eq!(transport_flags(false, true, true), 6);
+        assert_eq!(transport_flags(true, true, true), 7);
+    }
 
     #[test]
     fn carve_layout_is_aligned_and_disjoint_inside_top_band() {
@@ -3346,6 +3421,67 @@ mod tests {
         }
     }
 
+    /// The Tesla P4's PMU after it stopped during CUDA: `0x10a3c4 = 0x67` (bit 4 clear, engine
+    /// reset locked). The reset goes through the PMU bit of `NV_PMC_ENABLE` instead of returning
+    /// `NOT_SUPPORTED`, which kept the PMU unresolved and made `rmmod` return EAGAIN.
+    #[test]
+    fn a_locked_pmu_engine_reset_cycles_its_pmc_enable_bit() {
+        extern crate std;
+        use legacy_hal::pre_gsp_boot::{NV_PMC_ENABLE, NV_PMC_ENABLE_PMU_BIT};
+        struct Io {
+            pmc: u32,
+            /// The PMU bit does not go off (a write that did not take).
+            sticky: bool,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    pmu_unload::ENGINE_RESET_STATUS => 0x67,
+                    NV_PMC_ENABLE => self.pmc,
+                    pmu_ls_start::ITFEN => 0x7,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes.push((offset, value));
+                if offset == NV_PMC_ENABLE {
+                    self.pmc = if self.sticky { value | NV_PMC_ENABLE_PMU_BIT } else { value };
+                }
+                Ok(())
+            }
+        }
+        // integration/all on the P4 after OBJMC StateLoad (note 4c470026).
+        let pmc = 0x1c6c_f1e1;
+        assert_ne!(pmc & NV_PMC_ENABLE_PMU_BIT, 0);
+        let mut io = Io { pmc, sticky: false, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Ok(()));
+        assert_eq!(
+            io.writes,
+            [
+                (pmu_ls_start::ITFEN, 0x4),
+                (pmu_ls_start::IRQMCLR, u32::MAX),
+                (NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PMU_BIT),
+                (NV_PMC_ENABLE, pmc),
+            ]
+        );
+        assert_eq!(io.pmc, pmc);
+        assert!(!io.writes.iter().any(|&(r, _)| r == pmu_unload::ENGINE_RESET));
+
+        // A bit that does not go off is an error, and the register is still written back.
+        let mut io = Io { pmc, sticky: true, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Err(NvStatus(0xffff)));
+        assert_eq!(io.writes.last(), Some(&(NV_PMC_ENABLE, pmc)));
+        assert_eq!(io.pmc, pmc);
+
+        // A PMU already held off by NV_PMC_ENABLE is not turned on: RESET_NOT_ALLOWED, no writes.
+        let off = pmc & !NV_PMC_ENABLE_PMU_BIT;
+        let mut io = Io { pmc: off, sticky: false, writes: std::vec![] };
+        assert_eq!(pmu_reset_hold_release(&mut io), Err(pmu_unload::RESET_NOT_ALLOWED));
+        assert!(io.writes.is_empty());
+        assert_eq!(io.pmc, off);
+    }
+
     #[test]
     fn pmu_reset_refuses_disallowed_or_all_ones_status_with_0x1b() {
         extern crate std;
@@ -3378,8 +3514,9 @@ mod tests {
                 Err(pmu_unload::RESET_NOT_ALLOWED)
             );
             assert_eq!(pmu_unload::RESET_NOT_ALLOWED, NvStatus(0x1b));
+            // Status 0 and 0xef have bit 4 clear, so the PMC path reads NV_PMC_ENABLE too.
             assert_eq!(
-                io.reads,
+                &io.reads[..2],
                 [pmu_unload::REG_1221FC, pmu_unload::ENGINE_RESET_STATUS]
             );
             assert!(io.writes.is_empty());

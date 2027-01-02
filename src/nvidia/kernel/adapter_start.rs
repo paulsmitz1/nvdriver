@@ -201,10 +201,44 @@ impl ApiGuard {
     }
 }
 
-/// Runs a parked LS PMU power poll while holding a non-blocking `rm_api` guard so PRAMIN
-/// window (`0x1700`) moves cannot race with concurrent `rmapi_engine` accesses. Returns
-/// `None` when the lock is busy so the caller skips telemetry update on that tick rather
-/// than clobbering the previous power reading, and drops the guard before returning.
+/// The locks a parked LS PMU poll holds while it moves the PRAMIN window (`0x1700`).
+///
+/// `rmapi_engine.rs` moves the window with raw BAR0 writes (no `lock_register_io()`) under the
+/// RM node lock only: RM ioctls take `nv_rs_rmapi_lock`, not `rm_api`, and so do the fault and
+/// RC workers. `rm_api` alone let a CUDA context create move the window between the poll's
+/// window select and its PMU command writes, and the other way round (Tesla P4: stuck TSG
+/// saves, Xid 31 `HUBCLIENT_HOST` VA-limit faults, `cuCtxCreate` 401). Both locks are taken
+/// with a trylock, in RM lock order (`rm_api`, then the node lock, then the register lock that
+/// the poll takes), so a busy lock skips the tick.
+#[cfg(not(nv_rs_edu_guest))]
+struct ParkedPraminLocks {
+    // Fields drop in declaration order: the node lock goes first, then `rm_api`.
+    _node: crate::rmapi_node::RmapiNodeLockGuard,
+    _api: ApiGuard,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl ParkedPraminLocks {
+    /// # Safety
+    /// The caller holds neither `rm_api` nor the node lock, can sleep, and drops the guard on
+    /// the same task.
+    unsafe fn try_acquire() -> Option<Self> {
+        // SAFETY: the caller holds neither lock; a failed node trylock drops `api` here.
+        let api = unsafe { ApiGuard::try_acquire() }?;
+        // SAFETY: `rm_api` is held, so this follows RM lock order.
+        let node = unsafe { crate::rmapi_node::RmapiNodeLockGuard::try_acquire() }?;
+        Some(Self {
+            _node: node,
+            _api: api,
+        })
+    }
+}
+
+/// Runs a parked LS PMU power poll while holding non-blocking `rm_api` and RM node lock guards
+/// ([`ParkedPraminLocks`]) so PRAMIN window (`0x1700`) moves cannot race with concurrent
+/// `rmapi_engine` accesses. Returns `None` when a lock is busy so the caller skips telemetry
+/// update on that tick rather than clobbering the previous power reading, and drops the guard
+/// before returning.
 #[cfg(not(nv_rs_edu_guest))]
 fn poll_parked_pmu_power_with<G, T>(
     try_lock: impl FnOnce() -> Option<G>,
@@ -4350,12 +4384,13 @@ fn poll_and_publish_board_power<const FIRST: bool>(
             power
         }
         // Serialize PRAMIN window (`0x1700`) access against `rmapi_engine.rs`, which moves
-        // `0x1700` under `rm_api` without `lock_register_io()`. Skip this tick when `rm_api` is
-        // busy instead of racing or clearing the last reading.
+        // `0x1700` with raw BAR0 writes under the RM node lock only (RM ioctls, the fault and
+        // RC workers). Skip this tick when either lock is busy instead of racing or clearing
+        // the last reading.
         (Some(cfg), Some(session)) => poll_parked_pmu_power_with(
-            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked; `ApiGuard`
-            // releases it on drop.
-            || unsafe { ApiGuard::try_acquire() },
+            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked, and the parked
+            // worker holds neither lock here; the guard releases both on drop.
+            || unsafe { ParkedPraminLocks::try_acquire() },
             || session.poll_ina3221(lease, cfg),
         )?
         .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
@@ -4621,6 +4656,18 @@ const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> b
         | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => true,
         _ => false,
     }
+}
+
+/// A GP104 with its runtime firmware starts FECS and GPCCS later, in
+/// `gp104_pmu_i2c::Session::start` (notes `0x5049_0001` 04..06). Before that session
+/// PGRAPH is still gated and FECS CPUCTL reads `0xbadf1201`, so the "FECS is not running"
+/// check waits until the session has run.
+#[cfg(not(nv_rs_edu_guest))]
+const fn fecs_started_by_pmu_session(
+    id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    runtime_fw_loaded: bool,
+) -> bool {
+    matches!(id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104) && runtime_fw_loaded
 }
 
 /// Chips routed through the Pascal PMU Devinit cold-POST path (`devinit_bringup::gp104_runtime_vram`).
@@ -5306,9 +5353,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     };
 
-    // Nothing after this point starts FECS, so a FECS that does not run now means no CUDA for this
-    // whole runtime. GP100 has its own line below.
-    if runtime && profile.id.no_compute_log().is_none() {
+    // Nothing after this point starts FECS, except the GP104 PMU session (checked after it), so a
+    // FECS that does not run now means no CUDA for this whole runtime. GP100 has its own line below.
+    #[cfg(not(nv_rs_edu_guest))]
+    let fecs_deferred = fecs_started_by_pmu_session(
+        profile.id,
+        gp104_runtime_fw.as_ref().is_some_and(Result::is_ok),
+    );
+    #[cfg(nv_rs_edu_guest)]
+    let fecs_deferred = false;
+    if runtime && profile.id.no_compute_log().is_none() && !fecs_deferred {
         let cpuctl = guard
             .read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL)
             .unwrap_or(u32::MAX);
@@ -5533,6 +5587,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         nv_rs_bringup_note(pci, NOTE_LEGACY_MC_LOAD_FAIL, (-err) as u32);
                         park_err = Some(err);
                     }
+                }
+            }
+            // The check before activation waited for the GP104 PMU session, which starts FECS.
+            #[cfg(not(nv_rs_edu_guest))]
+            if fecs_deferred {
+                let cpuctl = lease
+                    .lock_register_io()
+                    .ok()
+                    .and_then(|mut g| g.read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL).ok())
+                    .unwrap_or(u32::MAX);
+                if pre_gsp_boot::fecs_is_stopped(cpuctl) {
+                    let (acr_state, acr_mailbox) = match acr {
+                        None => (1, 0),
+                        Some(Ok(mailbox)) => (0, mailbox),
+                        Some(Err(err)) => (err, 0),
+                    };
+                    nv_rs_legacy_no_compute_log(pci, cpuctl, acr_state, acr_mailbox);
                 }
             }
             // GP104 leaves PGRAPH/FECS gated until `gp104_pmu_i2c::Session::start` and
@@ -10393,6 +10464,34 @@ mod pm_verify_tests {
     }
 
     #[test]
+    fn gp104_fecs_check_waits_for_the_pmu_session_only_with_its_firmware() {
+        use super::fecs_started_by_pmu_session;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        assert!(fecs_started_by_pmu_session(ChipId::Gp104, true));
+        assert!(!fecs_started_by_pmu_session(ChipId::Gp104, false));
+        // GP106 shares the PMU session but does not boot GR in it.
+        for chip in [
+            ChipId::Gm107,
+            ChipId::Gm204,
+            ChipId::Gp100,
+            ChipId::Gp102,
+            ChipId::Gp106,
+            ChipId::Gp107,
+            ChipId::Gp108,
+        ] {
+            assert!(!fecs_started_by_pmu_session(chip, true), "{chip:?}");
+        }
+        // The deferred check reads FECS again after the session and logs with the same helper.
+        let src = include_str!("adapter_start.rs");
+        let start = &src[src.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
+        let session = start.find("gp104_pmu_i2c::Session::start(").unwrap();
+        let deferred = start.find("if fecs_deferred {").expect("no check after the session");
+        assert!(session < deferred);
+        assert!(start[deferred..].find("nv_rs_legacy_no_compute_log(").is_some());
+    }
+
+    #[test]
     fn pmu_i2c_session_admits_only_the_two_gp10x_chips_with_shared_bundles() {
         use super::pascal_pmu_i2c_chip;
         use nv_rs_core::gpu::legacy_hal::chip::ChipId;
@@ -10492,6 +10591,121 @@ mod pm_verify_tests {
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
+    }
+
+    /// The Tesla P4 race: an RM ioctl (a CUDA context create) moves the PRAMIN window
+    /// (`0x1700`) under the node lock only, with raw BAR0 writes. A parked INA3221 poll that ran
+    /// between the ioctl's window select and its write moved the window to the PMU command
+    /// buffer, so the ioctl's word landed there (or the PMU's command in the ioctl's window).
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_parked_pmu_poll_stays_off_the_pramin_window_while_an_rm_ioctl_holds_the_node_lock() {
+        use super::{ApiGuard, ParkedPraminLocks, poll_parked_pmu_power_with};
+        use crate::rmapi_node::test_locks as node;
+        use crate::uvm_interface_ffi::test_locks as api;
+        use core::cell::{Cell, RefCell};
+        use std::collections::BTreeMap;
+
+        const CTX_WINDOW: u32 = 0x1dd7;
+        const PMU_WINDOW: u32 = 0x1dfc;
+        struct Pramin {
+            window: Cell<u32>,
+            vram: RefCell<BTreeMap<u64, u32>>,
+        }
+        impl Pramin {
+            fn store(&self, offset: u32, value: u32) {
+                let at = (u64::from(self.window.get()) << 16) | u64::from(offset);
+                self.vram.borrow_mut().insert(at, value);
+            }
+        }
+        // One parked poll: select the PMU window, write a command word, restore the window.
+        // `other_cpu` is what the ioctl does on another CPU meanwhile.
+        fn pmu_poll(bar0: &Pramin, other_cpu: impl FnOnce(&Pramin)) -> Option<u32> {
+            let saved = bar0.window.get();
+            bar0.window.set(PMU_WINDOW);
+            other_cpu(bar0);
+            bar0.store(0x100, 0xc0de_0001);
+            bar0.window.set(saved);
+            Some(13_510)
+        }
+        let new_bar0 = || Pramin { window: Cell::new(0x42), vram: RefCell::new(BTreeMap::new()) };
+        let reset = || {
+            node::TRYLOCK_BUSY.set(false);
+            node::TRYLOCK_BUSY_COUNT.set(0);
+            node::AFTER_TRYLOCK.set(None);
+            api::API_TRYLOCK_BUSY_COUNT.set(0);
+        };
+        let ctx_word = (u64::from(CTX_WINDOW) << 16) | 0x208;
+        let ctx_word_in_pmu = (u64::from(PMU_WINDOW) << 16) | 0x208;
+        let pmu_word = (u64::from(PMU_WINDOW) << 16) | 0x100;
+        let ioctl_store = |bar0: &Pramin| bar0.store(0x208, 0x0000_1234);
+        reset();
+
+        // Before: `rm_api` alone admits the poll while an ioctl, which holds the node lock and
+        // not `rm_api`, has selected its window and not yet written.
+        let bar0 = new_bar0();
+        bar0.window.set(CTX_WINDOW);
+        node::TRYLOCK_BUSY.set(true);
+        // SAFETY: test stubs; the guard drops before the call returns.
+        let polled = poll_parked_pmu_power_with(
+            || unsafe { ApiGuard::try_acquire() },
+            || pmu_poll(&bar0, ioctl_store),
+        );
+        node::TRYLOCK_BUSY.set(false);
+        assert_eq!(polled, Some(Some(13_510)));
+        // The ioctl's instance-block word went into the PMU's buffer.
+        assert_eq!(bar0.vram.borrow().get(&ctx_word), None);
+        assert_eq!(bar0.vram.borrow().get(&ctx_word_in_pmu), Some(&0x0000_1234));
+
+        // Now: the node lock keeps the poll out; the ioctl's word lands in its own window and
+        // the PMU command is not written.
+        let bar0 = new_bar0();
+        bar0.window.set(CTX_WINDOW);
+        let unlocks = node::UNLOCKS.get();
+        node::TRYLOCK_BUSY.set(true);
+        // SAFETY: test stubs; neither lock is held by this task.
+        let polled = poll_parked_pmu_power_with(
+            || unsafe { ParkedPraminLocks::try_acquire() },
+            || pmu_poll(&bar0, ioctl_store),
+        );
+        assert_eq!(polled, None, "a busy node lock skips the tick");
+        ioctl_store(&bar0);
+        assert_eq!(bar0.vram.borrow().get(&ctx_word), Some(&0x0000_1234));
+        assert_eq!(bar0.vram.borrow().get(&pmu_word), None);
+        assert_eq!(bar0.window.get(), CTX_WINDOW);
+        assert_eq!(node::UNLOCKS.get(), unlocks, "a failed trylock is not unlocked");
+        reset();
+
+        // `rm_api` busy: the node lock is not even tried.
+        api::API_TRYLOCK_BUSY_COUNT.set(1);
+        node::AFTER_TRYLOCK.set(Some(|| panic!("node lock tried without rm_api")));
+        let bar0 = new_bar0();
+        // SAFETY: test stubs; neither lock is held by this task.
+        let polled = poll_parked_pmu_power_with(
+            || unsafe { ParkedPraminLocks::try_acquire() },
+            || pmu_poll(&bar0, |_| {}),
+        );
+        assert_eq!(polled, None);
+        assert!(bar0.vram.borrow().is_empty());
+        reset();
+
+        // Both free, between two ioctls: the poll runs with the node lock held and releases it
+        // before returning.
+        let bar0 = new_bar0();
+        let unlocks = node::UNLOCKS.get();
+        // SAFETY: test stubs; neither lock is held by this task.
+        let polled = poll_parked_pmu_power_with(
+            || unsafe { ParkedPraminLocks::try_acquire() },
+            || {
+                assert_eq!(node::UNLOCKS.get(), unlocks, "node lock held during the poll");
+                pmu_poll(&bar0, |_| {})
+            },
+        );
+        assert_eq!(polled, Some(Some(13_510)));
+        assert_eq!(node::UNLOCKS.get(), unlocks + 1);
+        assert_eq!(bar0.vram.borrow().get(&pmu_word), Some(&0xc0de_0001));
+        assert_eq!(bar0.window.get(), 0x42);
+        reset();
     }
 
     #[test]
