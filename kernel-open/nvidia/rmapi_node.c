@@ -1791,7 +1791,7 @@ static inline void nv_rs_io_rm_uvm_unlock(void)
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_uvm_unlock_both();
 #else
-    mutex_unlock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_node_unlock();
 #endif
 }
 

@@ -732,6 +732,7 @@ static void fire_mni_invalidate(struct mmu_interval_notifier *mni) {
 static DEFINE_MUTEX(nv_rs_rmapi_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 static void nv_rs_rmapi_lock_acquire(void) { mutex_lock(&nv_rs_rmapi_lock); }
+static void nv_rs_rmapi_node_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 static struct workqueue_struct *nv_rs_ext_release_wq;
 static void *nv_rs_rmapi_state = (void *)0x1234;
 
