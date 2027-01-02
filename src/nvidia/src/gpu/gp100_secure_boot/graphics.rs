@@ -38,7 +38,11 @@ pub const MAX_IMAGE_BYTES: u32 = 0xc0_0000;
 /// [`gp100_gr_init::init`] on the host's registers: PGRAPH's setup before GPCCS and FECS start.
 /// [`gr_golden::Io`] answers no errors, so here a read that fails answers all-ones, which `init`
 /// refuses, a write that fails is not lost, and the first failed access is the error of the setup.
-pub fn init_pgraph<H: Host>(host: &mut H, sw_nonctx: &[u8]) -> Result<(), Error> {
+/// The units it found are the result.
+pub fn init_pgraph<H: Host>(
+    host: &mut H,
+    sw_nonctx: &[u8],
+) -> Result<gp100_gr_init::Topology, Error> {
     struct Checked<'a, H> {
         host: &'a mut H,
         failed: Option<NvStatus>,
@@ -63,7 +67,7 @@ pub fn init_pgraph<H: Host>(host: &mut H, sw_nonctx: &[u8]) -> Result<(), Error>
     let result = gp100_gr_init::init(&mut io, sw_nonctx);
     match io.failed {
         Some(status) => Err(Error::Register(status)),
-        None => result.map(drop).map_err(Error::from),
+        None => result.map_err(Error::from),
     }
 }
 
