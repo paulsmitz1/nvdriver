@@ -241,6 +241,8 @@ impl FatalFaultBatch {
         }
     }
 
+    /// A source waits for recovery capacity with its interrupt off (the GV100 HUB, or the Pascal
+    /// MMU fault enable): queuing the batch requests the capacity-gated poll that turns it on again.
     pub(crate) fn mark_hub_paused(&mut self) {
         self.hub_paused = true;
     }
@@ -872,6 +874,10 @@ struct LiveIrqContext {
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
     hub_paused_for_capacity: AtomicBool,
+    /// The interrupt pass turned the Pascal MMU fault enable of `NV_PFIFO_INTR_EN_0` off because
+    /// recovery had no room ([`ServiceOutcome::pascal_mmu_paused`]).
+    /// [`LiveEngine::resume_pascal_mmu_irq_if_paused`] turns it on again.
+    pascal_mmu_paused: AtomicBool,
     quarantined_hub_fault: AtomicQuarantinedHubFault,
     // Serialized by state_lock. Only set while nvidia_rs owns the queue-1 notification.
     replayable_armed: AtomicBool,
@@ -898,6 +904,7 @@ impl LiveIrqContext {
             pgraph_fifo_restore_pending: AtomicBool::new(false),
             sm_errors: SmErrors::new(),
             hub_paused_for_capacity: AtomicBool::new(false),
+            pascal_mmu_paused: AtomicBool::new(false),
             quarantined_hub_fault: AtomicQuarantinedHubFault::new(),
             replayable_armed: AtomicBool::new(false),
             thread_servicing: AtomicBool::new(false),
@@ -1199,6 +1206,11 @@ impl LiveIrqContext {
         #[cfg(not(nv_rs_edu_guest))]
         if outcome.mmu_fault_left {
             request_pgraph_rc_poll(gpu_id, None);
+        }
+        if outcome.pascal_mmu_paused {
+            // Any attempt may have turned the enable off before a later one failed.
+            self.pascal_mmu_paused.store(true, Ordering::Release);
+            batch.mark_hub_paused();
         }
         if outcome.should_note_irq_serviced(succeeded) {
             // SAFETY: The IRQ context pins this non-null PCI handle until the thread quiesces.
@@ -4000,6 +4012,9 @@ impl LiveEngine {
             if let Some(b) = batch.as_deref_mut() {
                 b.mark_hub_paused();
             }
+        }
+        if outcome.pascal_mmu_paused {
+            self.note_pascal_mmu_paused(batch.as_deref_mut());
         }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
             && (servicer.active_mask & PMC_BIT_HUB) == 0
@@ -15106,6 +15121,67 @@ impl LiveEngine {
             return Gv100HubFaultCapture::QueuedAckFailed(fault);
         }
         Gv100HubFaultCapture::Queued(fault)
+    }
+
+    /// Records that a service on this engine turned the Pascal MMU fault enable off for lack of
+    /// recovery capacity, and requests the capacity-gated poll that turns it on again
+    /// ([`Self::resume_pascal_mmu_irq_if_paused`]).
+    fn note_pascal_mmu_paused(&self, batch: Option<&mut FatalFaultBatch>) {
+        if let Some(irq) = self.live_irq_ctx() {
+            irq.pascal_mmu_paused.store(true, Ordering::Release);
+        }
+        if let Some(batch) = batch {
+            batch.mark_hub_paused();
+        } else {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                request_pgraph_rc_poll(self.gpu_id, None);
+            }
+        }
+    }
+
+    /// Turns the Pascal MMU fault enable (`NV_PFIFO_INTR_EN_0` `0x2140` bit 28) on again after an
+    /// interrupt pass turned it off because recovery had no room for a record
+    /// ([`ServiceOutcome::pascal_mmu_paused`]). Runs from the capacity-gated RC poll. The pending
+    /// units are queued first, and the enable goes on only when none is left; a unit that still
+    /// finds no room keeps it off, and its reservation has marked another poll. The queue and the
+    /// enable write run with the live interrupt pass excluded. Returns `true` when the enable
+    /// was turned on again.
+    #[inline(never)]
+    pub fn resume_pascal_mmu_irq_if_paused(&mut self) -> bool {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        if !self.active || self.pci.is_null() || !self.arch_mode.is_pascal() {
+            return false;
+        }
+        let Some(irq) = self.live_irq_ctx() else {
+            return false;
+        };
+        if !irq.pascal_mmu_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        let resumed = self.with_pascal_mmu_fault_units_exclusive(|| {
+            if self.queue_pascal_mmu_faults_exclusive() != 0 {
+                return Some(false);
+            }
+            let en = self.read_pri_register(0x2140)?;
+            if en & MMU_FAULT == 0 && self.write_pascal_register(0x2140, en | MMU_FAULT).is_err() {
+                return None;
+            }
+            irq.pascal_mmu_paused.store(false, Ordering::Release);
+            Some(true)
+        });
+        match resumed {
+            Some(Some(true)) => true,
+            Some(Some(false)) => false,
+            _ => {
+                // The enable did not read or write, or the pass could not be excluded: try again.
+                #[cfg(not(nv_rs_edu_guest))]
+                if self.gpu_id != 0 {
+                    request_pgraph_rc_poll(self.gpu_id, Some(5));
+                }
+                false
+            }
+        }
     }
 
     /// Resumes GV100 `PMC_BIT_HUB` after a capacity-driven pause (`hub_paused_for_capacity`),
@@ -28178,6 +28254,72 @@ mod tests {
         );
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        eng.clear_and_free();
+    }
+
+    /// An interrupt pass that finds no room for a Pascal MMU fault record leaves the unit pending,
+    /// turns its enable off, and has its batch request the capacity-gated poll.
+    #[test]
+    fn a_full_recovery_ring_pauses_the_pascal_mmu_fault_interrupt() {
+        const GPU: u32 = 0x100;
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(true));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2140, 0x7fff_ffff)]);
+        mock.with(|m| {
+            m.plain_regs.insert(0x2100, MMU_FAULT);
+            m.read_seq.insert(0x2100, [MMU_FAULT, 0].into());
+        });
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(0, Ordering::Release);
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        let servicer =
+            StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        irq.sync_from_engine(mock.pci(), GPU, 1, servicer);
+        irq.armed.store(true, Ordering::Release);
+        let mut batch = FatalFaultBatch::new(GPU);
+        irq.thread_service(&mut batch);
+        assert_eq!(batch.len(), 0);
+        assert!(batch.has_pending_work());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert_eq!(mock_writes_to(0x2140), [0x7fff_ffff & !MMU_FAULT]);
+        assert!(mock_writes_to(0x259c).is_empty());
+        assert_eq!(irq.stuck_mask.load(Ordering::Acquire) & PMC_BIT_PFIFO, 0);
+        RC_RING_FULL.with(|f| f.set(false));
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        irq.armed.store(false, Ordering::Release);
+        irq.pci.store(core::ptr::null_mut(), Ordering::Release);
+        eng.clear_and_free();
+    }
+
+    /// After an interrupt pass turned the Pascal MMU fault enable off because recovery had no
+    /// room, the capacity-gated poll turns it on again only once no unit is left pending.
+    #[test]
+    fn pascal_mmu_fault_enable_is_turned_on_again_once_its_unit_is_queued() {
+        const MMU_FAULT: u32 = nv_rs_core::gpu::gv100_irq_service::PFIFO_INTR_0_MMU_FAULT;
+        let mock = MockPraminGuard::install();
+        let mut eng =
+            pascal_engine_with_mmu_fault(&mock, &[(0x2140, 0x7fff_ffff & !MMU_FAULT)]);
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        // Nothing paused: the poll leaves the enable alone.
+        irq.pascal_mmu_paused.store(false, Ordering::Release);
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        irq.pascal_mmu_paused.store(true, Ordering::Release);
+        // Still no room: unit 3 stays pending and so does the pause.
+        RC_RING_FULL.with(|f| f.set(true));
+        assert!(!eng.resume_pascal_mmu_irq_if_paused());
+        assert!(irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert!(mock_writes_to(0x2140).is_empty());
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        // Room again: the unit is queued and acknowledged, then the enable goes on.
+        RC_RING_FULL.with(|f| f.set(false));
+        assert!(eng.resume_pascal_mmu_irq_if_paused());
+        assert!(!irq.pascal_mmu_paused.load(Ordering::Acquire));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(mock_writes_to(0x2140), [0x7fff_ffff]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
         eng.clear_and_free();
     }
 
