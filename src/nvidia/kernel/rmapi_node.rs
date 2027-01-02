@@ -20,7 +20,7 @@ use core::{mem, ptr, slice};
 #[cfg(not(nv_rs_edu_guest))]
 use inforom::{
     gp100_inforom_pci_function, gp100_inforom_release_slot, gp100_inforom_slot,
-    read_legacy_inforom, seed_legacy_inforom,
+    read_legacy_inforom, seed_legacy_inforom, LegacyInfoRomSeed,
 };
 use memory_os::KernelOs;
 #[cfg(not(nv_rs_edu_guest))]
@@ -4576,13 +4576,13 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, graphics, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -4591,6 +4591,14 @@ pub(crate) unsafe fn lookup_channel(
         let node = &*ptr;
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
+        };
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
+        // On a Tesla P100 the graphics copy engine (LCE 2) shares runlist 0: only a channel with
+        // a graphics or compute object gets a graphics context there.
+        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_signed_gr()) {
+            info.has_graphics_object
+        } else {
+            info.runlist == 0
         };
         // The 0x20801210 control may have arrived before this first bind: its
         // compute mode is on the group and is written into the new MAIN image here,
@@ -4603,23 +4611,22 @@ pub(crate) unsafe fn lookup_channel(
         } else {
             0
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => eng.gr_context_buffer_for_group(
+        let (ctx_vram, ctx_size) = match engine {
+            Some(engine) if graphics => {
+                engine.gr_context_buffer_for_group(
                     info.group_id,
                     &node.classes.channels,
                     compute_preempt_mode,
-                )?,
-                None => (0, 0),
+                )?
             }
-        } else {
-            (0, 0)
+            _ => (0, 0),
         };
         Ok((
             info.runlist,
             info.group_id,
             info.id,
             info.instance.address,
+            graphics,
             ctx_vram,
             ctx_size,
         ))
@@ -4836,12 +4843,13 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return nv_rs_core::rmapi::status::INVALID_CHANNEL;
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-            if eng.active && !resources.is_empty() {
-                use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
+        use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
+        let needs_gr_object = engine
+            .as_ref()
+            .is_some_and(|engine| engine.gr_ctx_needs_gr_object(info.gpu));
+        let install = engine.filter(|engine| engine.active && !resources.is_empty()).map(|engine| {
+            move || {
                 let mut entries = [PromoteEntry {
                     gpu_phys_addr: 0,
                     gpu_virt_addr: 0,
@@ -4857,16 +4865,18 @@ pub(crate) unsafe fn bind_channel_context(
                     entries[i].gpu_virt_addr = resources[i].1;
                     entries[i].initialize = true;
                 }
-                return eng.promote_ctx(
+                engine.promote_ctx(
                     info.gpu,
                     info.group_id,
                     info.id,
                     info.instance,
                     &entries[..count],
-                );
+                )
             }
-        }
-        nv_rs_core::rmapi::status::OK
+        });
+        node.classes
+            .channels
+            .bind_context(client, handle, needs_gr_object, install)
     }
 }
 
@@ -9088,6 +9098,7 @@ mod recovery_tests {
                     0,
                     nv_rs_core::mmu::vram::legacy_vram_window(profile.id, 8 << 30),
                     false,
+                    None,
                 )
                 .unwrap_err();
             assert_eq!(
@@ -13642,7 +13653,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_bytes: u64,
     window: (u64, u64, u64),
     vram_probed: bool,
-    channels_closed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
     defer_irq_arm: bool,
 ) -> Result<(), LegacyActivationFailure> {
@@ -13666,6 +13677,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
+        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let graphics = match (&regions, signed_gr) {
+            (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+                regions,
+                pascal: &gr.topology().pascal,
+            }),
+            _ => None,
+        };
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if let Err(error) = engines.activate_legacy_with_irq_arm(
             gpu_id,
@@ -13675,16 +13694,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             window,
             vram_probed,
             !defer_irq_arm,
+            graphics.as_ref(),
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
         let pes_masks = engines
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
-        // Before the node lock is dropped, so before a client sees the engine.
-        if let (true, Some(engine)) = (channels_closed, engines.by_gpu_mut(gpu_id)) {
-            engine.channels_closed = true;
-        }
         let (_legacy_cursor, legacy_floor, legacy_video_last) = window;
         // The RM user heap stops below the UVM bridge's PMA window, if the window is on.
         let (legacy_video_last, legacy_pma_base, legacy_pma_limit) =
@@ -13728,6 +13744,49 @@ pub(crate) unsafe fn activate_legacy_runtime(
             vbios.read(pci, facts, gpu_id, prom_rd, prom_try_rd);
             inforom_seed = seed_legacy_inforom(facts, gpu_id, pci, try_rd);
         }
+        finish_legacy_activation(
+            node_guard,
+            node,
+            gpu_id,
+            pci,
+            profile,
+            total_vram,
+            (legacy_pma_base, legacy_pma_limit),
+            gp104_fb,
+            &vbios,
+            inforom_seed,
+            try_rd,
+        )?;
+    }
+    Ok(())
+}
+
+/// Second half of [`activate_legacy_runtime`]: the InfoROM read that gives the node guard back,
+/// the second facts section, and the publications. Kept in its own frame so neither half of the
+/// activation grows past the kernel gate's bounded per-function stack.
+///
+/// # Safety
+/// `pci` is a live PCI handle. The caller holds the RM API lock and hands over the node guard it
+/// took; the guard is dropped again before the publications that take it themselves.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn finish_legacy_activation(
+    node_guard: RmapiNodeLockGuard,
+    node_ptr: *mut Node,
+    gpu_id: u32,
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    total_vram: u64,
+    pma_window: (u64, u64),
+    gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
+    vbios: &LegacyVbiosTables,
+    inforom_seed: Option<LegacyInfoRomSeed>,
+    try_rd: impl Fn(u64) -> Option<u32> + Copy,
+) -> Result<(), LegacyActivationFailure> {
+    // SAFETY: The caller holds the RM API lock, which keeps the node and PCI registration live;
+    // the handed-over guard serializes the facts borrows and is dropped before the publications.
+    unsafe {
+        let node = node_ptr;
         // The read is long and must not hold the node lock: this call gives the guard back.
         let relocked = read_legacy_inforom(node_guard, node, gpu_id, pci, inforom_seed, try_rd);
         // The second facts section must not give another registration the register reads of this
@@ -13742,6 +13801,12 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 });
             }
         };
+        let mut legacy_uuid = [0u8; 16];
+        let mut legacy_pci_dev_id = 0u32;
+        let mut pascal_thermal_limits: Option<(i32, i32)> = None;
+        let mut legacy_arch = u32::from(profile.arch) << 4;
+        let mut legacy_impl = u32::from(profile.impl_id);
+        let mut legacy_ecc = false;
         // The guard covers the second facts section and the engine reads; it is dropped again
         // before the publications that take it themselves (`publish_bios_version`,
         // `publish_vbios_thermal_device`, `flush_gpu_cache`).
@@ -13807,6 +13872,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .gpus
             .facts(gpu_id)
             .map_or(0, |f| f.active_nvlink_mask);
+        let (legacy_pma_base, legacy_pma_limit) = pma_window;
         (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).vbios_inforom_absent = vbios_inforom_absent;
         let retired_pages =
             apply_live_inforom_retired_pages(&mut *node, gpu_id, legacy_ecc_enabled, pci, flash_list);
@@ -17249,6 +17315,25 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
     }
 }
 
+/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` under the RM API node lock, without
+/// the IRQ quiesce of `nv_rs_rmapi_service_interrupts_for_gpu`: the GP100 IRQ thread already
+/// owns the stall service (`gp100_events.rs`) and only needs the engine-side service.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
+    let (outcome, runtime_gen) = {
+        // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
+        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
+    };
+    // SAFETY: no engine is borrowed any more, and the lock is still held.
+    unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
+    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
+}
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it

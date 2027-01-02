@@ -573,6 +573,12 @@ pub trait Engine {
         false
     }
 
+    /// Whether UVM gives a channel of `gpu`'s graphics runlist a graphics context only when the
+    /// channel has a graphics or compute object at `UVM_REGISTER_CHANNEL`.
+    fn gr_ctx_needs_gr_object(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// True while `gpu` holds an active or unconfirmed-retired RM GR context
     /// mapped into hardware page directory `space_pdb` (`0` = `rm_default_pdb`).
     fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, _space_pdb: u64) -> bool {
@@ -2408,6 +2414,9 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
+    /// The channel is [context-bound](Self::context_bound), and the bind has installed no graphics
+    /// context ([`Table::bind_context`]). Objects that come or go later do not change that.
+    pub bound_without_graphics: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
     /// Physical channel +0x378: bound, enabled, member of the submitted runlist.
@@ -4109,6 +4118,7 @@ impl<A: RmAlloc> Table<A> {
             entries,
             physical,
             context_bound: false,
+            bound_without_graphics: false,
             disables: 0,
             bound: false,
             enabled: false,
@@ -4758,6 +4768,15 @@ impl<A: RmAlloc> Table<A> {
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
+            // UVM has bound this channel without a graphics context, and nothing installs one later.
+            if external_space
+                && engine.gr_ctx_needs_gr_object(ch_gpu)
+                && self
+                    .channel(request.client, request.parent)
+                    .is_some_and(|channel| channel.bound_without_graphics)
+            {
+                return status::INVALID_STATE;
+            }
             rm_managed_gr = !external_space;
             let first_rm_in_group =
                 !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
@@ -8059,11 +8078,46 @@ impl<A: RmAlloc> Table<A> {
     pub fn set_context_bound(&mut self, client: u32, channel: u32, bound: bool) -> bool {
         match self.channel_mut(client, channel) {
             Some(channel) => {
+                if bound != channel.context_bound {
+                    channel.bound_without_graphics = bound;
+                }
                 channel.context_bound = bound;
                 true
             }
             None => false,
         }
+    }
+
+    /// `nvGpuOpsBindChannelResources`: sets `bIsContextBound`, then runs `install`, which gives the
+    /// channel its graphics context. None: UVM retained no context buffers, or there is no engine to
+    /// install them. UVM asks for the buffers before it binds, so the channel's objects can have
+    /// changed since. With `needs_gr_object` ([`Engine::gr_ctx_needs_gr_object`]) a channel that got
+    /// a graphics or compute object in between is refused, and nothing changes: it would run without
+    /// a context.
+    pub fn bind_context(
+        &mut self,
+        client: u32,
+        channel: u32,
+        needs_gr_object: bool,
+        install: Option<impl FnOnce() -> NvStatus>,
+    ) -> NvStatus {
+        if self.channel(client, channel).is_none() {
+            return status::INVALID_CHANNEL;
+        }
+        if install.is_none() && needs_gr_object && self.has_graphics_object(client, channel) {
+            return status::INVALID_STATE;
+        }
+        self.set_context_bound(client, channel, true);
+        let Some(install) = install else {
+            return status::OK;
+        };
+        let result = install();
+        if result == status::OK {
+            if let Some(channel) = self.channel_mut(client, channel) {
+                channel.bound_without_graphics = false;
+            }
+        }
+        result
     }
 
     /// `nvGpuOpsStopChannel` on a channel the engine has just disabled and preempted: clears
@@ -8077,6 +8131,7 @@ impl<A: RmAlloc> Table<A> {
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 channel.context_bound = false;
+                channel.bound_without_graphics = false;
                 channel.set_enabled(false);
                 true
             }
@@ -8101,11 +8156,13 @@ impl<A: RmAlloc> Table<A> {
             space: channel.space,
             instance: channel.instance,
             context_bound: channel.context_bound,
-            has_graphics_object: self.objects.iter().flatten().any(|object| {
-                object.client == client
-                    && object.channel == channel.handle
-                    && object.engine == ENGINE_GR0
-            }),
+            has_graphics_object: self.has_graphics_object(client, channel.handle),
+        })
+    }
+
+    fn has_graphics_object(&self, client: u32, channel: u32) -> bool {
+        self.objects.iter().flatten().any(|object| {
+            object.client == client && object.channel == channel && object.engine == ENGINE_GR0
         })
     }
 
@@ -8518,6 +8575,7 @@ mod unit_tests {
                 enable_owed: false,
                 compute_preemption_restore_pending: false,
                 context_bound: false,
+                bound_without_graphics: false,
                 rm_group: 0,
                 retire_pending: false,
                 fault_rc_queued: None,
@@ -8931,6 +8989,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9241,6 +9300,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9489,6 +9549,7 @@ mod unit_tests {
                 enable_owed: false,
                 compute_preemption_restore_pending: false,
                 context_bound: false,
+                bound_without_graphics: false,
                 rm_group: 0,
                 retire_pending: false,
                 fault_rc_queued: None,
@@ -9749,6 +9810,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -9837,6 +9899,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10201,6 +10264,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10254,6 +10318,7 @@ mod unit_tests {
             enable_owed: false,
             compute_preemption_restore_pending: false,
             context_bound: false,
+            bound_without_graphics: false,
             rm_group: 0,
             retire_pending: false,
             fault_rc_queued: None,
@@ -10390,6 +10455,7 @@ mod unit_tests {
                     enable_owed: false,
                     compute_preemption_restore_pending: false,
                     context_bound: true,
+                    bound_without_graphics: false,
                     rm_group: 0,
                     retire_pending: false,
                     fault_rc_queued: None,
