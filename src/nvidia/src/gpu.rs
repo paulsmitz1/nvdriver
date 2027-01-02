@@ -124,9 +124,9 @@ pub mod gp100_cold_post;
 pub mod gp100_gr_init;
 pub mod gp100_gr_reset;
 pub mod gp100_inforom;
-pub mod gp100_nonstall;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
+pub mod gp100_pfifo_intr;
 pub mod gp100_power_sensor;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
@@ -138,7 +138,6 @@ pub mod gp100_vbios_tables;
 pub mod gp100_vfe;
 pub mod gp100_voltage;
 pub mod gp102_clock_gating;
-pub mod gp102_nonstall;
 pub mod gp104_ce;
 pub mod gp104_framebuffer;
 pub mod gp104_gr_boot;
