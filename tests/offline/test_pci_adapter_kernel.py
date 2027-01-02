@@ -25,6 +25,8 @@ kernel-open/common/nv_rs_trace_emit.h headers, verifying:
 - 64-bit kernel BAR0/BAR2/BAR1 & BAR1-WC MMIO paths (bar0_read64/write64/is_zero64/fill32/
   write_vram_ptes/write_sysmem_ptes, bar1_zero_wc/zero/wc_map/wc_read64/wc_read_block/
   wc_write64_batch/wc_zero64_batch, function_present, read_config32)
+- Peer BAR1 IOMMU mapping (map_peer_mmio / unmap_peer_mmio, SD-3566): bounds against the owner's
+  BAR1 resource, the accessing GPU's device, -EIO on a refused mapping, -ENODEV for a removed GPU
 """
 
 from __future__ import annotations
@@ -370,6 +372,13 @@ int dma_set_mask_and_coherent(struct device *dev, u64 mask);
 int dma_set_mask(struct device *dev, u64 mask);
 u64 dma_get_mask(struct device *dev);
 int dma_set_max_seg_size(struct device *dev, unsigned int size);
+enum dma_data_direction { DMA_BIDIRECTIONAL = 0, DMA_TO_DEVICE = 1, DMA_FROM_DEVICE = 2 };
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys, size_t size, enum dma_data_direction dir,
+                            unsigned long attrs);
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir,
+                        unsigned long attrs);
+int dma_mapping_error(struct device *dev, dma_addr_t addr);
 #endif
 """
 
@@ -663,6 +672,15 @@ static struct {
     bool retry_dma_leases_ok;
     struct nv_rs_pci *retire_race_pci;
     struct nv_rs_pci *bar1_zero_aer;
+    bool map_resource_fail;
+    int map_resource_calls;
+    int unmap_resource_calls;
+    struct device *resource_dev;
+    phys_addr_t resource_phys;
+    dma_addr_t resource_addr;
+    size_t resource_size;
+    int resource_dir;
+    unsigned long resource_attrs;
 } M;
 
 static void assert_bar1_zero_holds_access(void)
@@ -977,6 +995,32 @@ int dma_set_mask(struct device *dev, u64 mask) {
 }
 u64 dma_get_mask(struct device *dev) { return dev->dma_mask; }
 int dma_set_max_seg_size(struct device *dev, unsigned int size) { dev->max_seg_size = size; return 0; }
+
+#define MOCK_PEER_IOVA 0x7f0000000000ULL
+#define MOCK_DMA_MAPPING_ERROR (~(dma_addr_t)0)
+dma_addr_t dma_map_resource(struct device *dev, phys_addr_t phys, size_t size, enum dma_data_direction dir,
+                            unsigned long attrs) {
+    M.map_resource_calls++;
+    M.resource_dev = dev;
+    M.resource_phys = phys;
+    M.resource_size = size;
+    M.resource_dir = (int)dir;
+    M.resource_attrs = attrs;
+    return M.map_resource_fail ? MOCK_DMA_MAPPING_ERROR : MOCK_PEER_IOVA;
+}
+void dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size, enum dma_data_direction dir,
+                        unsigned long attrs) {
+    M.unmap_resource_calls++;
+    M.resource_dev = dev;
+    M.resource_addr = addr;
+    M.resource_size = size;
+    M.resource_dir = (int)dir;
+    M.resource_attrs = attrs;
+}
+int dma_mapping_error(struct device *dev, dma_addr_t addr) {
+    (void)dev;
+    return addr == MOCK_DMA_MAPPING_ERROR ? -ENOMEM : 0;
+}
 
 bool pm_runtime_enabled(struct device *dev) { (void)dev; return M.pm_rt_enabled > 0; }
 void pm_runtime_disable(struct device *dev) { (void)dev; M.pm_rt_enabled--; }
@@ -1577,6 +1621,73 @@ static void test_retention_and_aer_recovery_hooks(void)
     assert(M.bus_notifiers_registered == 0);
 }
 
+/* SD-3566: a peer's BAR1 range is mapped into the accessing GPU's DMA space only inside the owner's BAR1 resource,
+ * on the accessing device, and never for a removed GPU; a refused mapping is -EIO; the unmap uses the same device. */
+static void test_peer_mmio_map(void)
+{
+    struct pci_dev pdev_a, pdev_b;
+    struct pci_bus bus_a, bus_b;
+    struct nv_rs_pci *a = NULL, *b = NULL;
+    const u64 bar1 = 0x90000000ULL, bar1_len = sizeof(g_bar1_mem);
+    u64 dma = 0;
+
+    reset_mock();
+    init_pdev(&pdev_a, &bus_a, true);
+    init_pdev(&pdev_b, &bus_b, true);
+    pdev_b.dev.init_name = "0000:02:00.0";
+    assert(nv_rs_pci_open(&pdev_a, &a) == 0);
+    assert(nv_rs_pci_open(&pdev_b, &b) == 0);
+
+    /* bad arguments and ranges outside the owner's BAR1 map nothing */
+    assert(nv_rs_pci_map_peer_mmio(NULL, b, bar1, 0x1000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, NULL, bar1, 0x1000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, a, bar1, 0x1000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1, 0x1000, NULL) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1, 0, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, ~0ULL - 0xfff, 0x2000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1 - 0x1000, 0x1000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1 + bar1_len, 0x1000, &dma) == -EINVAL);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1 + 0x1000, bar1_len, &dma) == -EINVAL);
+    assert(M.map_resource_calls == 0 && dma == 0);
+
+    /* the whole BAR1 window, mapped on the accessing GPU's device */
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1, bar1_len, &dma) == 0);
+    assert(dma == MOCK_PEER_IOVA && M.map_resource_calls == 1);
+    assert(M.resource_dev == &pdev_a.dev && M.resource_phys == bar1 && M.resource_size == bar1_len);
+    assert(M.resource_dir == DMA_BIDIRECTIONAL && M.resource_attrs == DMA_ATTR_SKIP_CPU_SYNC);
+    assert(mock_active_mutex_locks == 0);
+
+    nv_rs_pci_unmap_peer_mmio(a, dma, bar1_len);
+    assert(M.unmap_resource_calls == 1 && M.resource_dev == &pdev_a.dev);
+    assert(M.resource_addr == MOCK_PEER_IOVA && M.resource_size == bar1_len);
+    assert(M.resource_dir == DMA_BIDIRECTIONAL && M.resource_attrs == DMA_ATTR_SKIP_CPU_SYNC);
+    nv_rs_pci_unmap_peer_mmio(NULL, dma, bar1_len);
+    nv_rs_pci_unmap_peer_mmio(a, dma, 0);
+    assert(M.unmap_resource_calls == 1);
+
+    /* a mapping the DMA API refuses leaves *dma alone */
+    dma = 0;
+    M.map_resource_fail = true;
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1 + 0x1000, 0x1000, &dma) == -EIO);
+    assert(dma == 0 && M.map_resource_calls == 2);
+    M.map_resource_fail = false;
+
+    /* a removed owner, or a removed accessing GPU, gets no new mapping */
+    nv_rs_pci_mark_removed(b);
+    assert(nv_rs_pci_map_peer_mmio(a, b, bar1, 0x1000, &dma) == -ENODEV);
+    assert(M.map_resource_calls == 2);
+    nv_rs_pci_mark_removed(a);
+    assert(nv_rs_pci_map_peer_mmio(b, a, bar1, 0x1000, &dma) == -ENODEV);
+    assert(M.map_resource_calls == 2);
+    /* the unmap still runs once the accessing GPU is marked removed: its lease holds the device */
+    nv_rs_pci_unmap_peer_mmio(a, MOCK_PEER_IOVA, 0x1000);
+    assert(M.unmap_resource_calls == 2 && M.resource_dev == &pdev_a.dev);
+    assert(mock_active_mutex_locks == 0);
+
+    nv_rs_pci_put(b);
+    nv_rs_pci_put(a);
+}
+
 int main(void)
 {
     test_bar_index_open_and_ro();
@@ -1590,6 +1701,8 @@ int main(void)
     test_aer_drains_bar1_zero();
     assert(mock_active_mutex_locks == 0);
     test_retention_and_aer_recovery_hooks();
+    assert(mock_active_mutex_locks == 0);
+    test_peer_mmio_map();
     assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;
