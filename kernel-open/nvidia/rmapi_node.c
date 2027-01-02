@@ -17347,21 +17347,6 @@ static int nv_rs_rmapi_gpu_misc_open_entry(struct inode *inode, struct file *fil
     nv_rs_gate_exit();
     return result;
 }
-/* The same node as a misc device (nv_rs_rmapi_gpu_devnode_create): misc_open() holds misc_mtx around this call, so it
- * must not sleep on the gate and gets -EAGAIN while the gate is closed, as the node did before it had a major number of
- * its own (stock divergence SD-5243). misc_open() left the miscdevice in private_data. */
-static int nv_rs_rmapi_gpu_misc_open_entry(struct inode *inode, struct file *file)
-{
-    struct nv_rs_rmapi_gpu_node *node = container_of(file->private_data, struct nv_rs_rmapi_gpu_node, misc);
-    int result = nv_rs_gate_try_enter();
-
-    if (result)
-        return result;
-    file->private_data = NULL;
-    result = nv_rs_rmapi_gpu_open_index((int)(node - nv_rs_rmapi_gpu_nodes), inode, file);
-    nv_rs_gate_exit();
-    return result;
-}
 static int nv_rs_rmapi_gpu_cdev_open_entry(struct inode *inode, struct file *file)
 {
     int result = nv_rs_gate_enter();
