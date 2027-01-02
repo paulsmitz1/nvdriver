@@ -3682,6 +3682,61 @@ fn stop_ba_power(lease: &GpuLease, meter: &nv_rs_core::gpu::ba_power::Meter) {
     }
 }
 
+/// GP104 CUDA start diagnostic (local only): the FECS/GPCCS/PGRAPH/PFIFO words a context create
+/// waits on, read-only, as bringup notes `0x5034_00nn` (nn = index in [`Self::REGS`]) each time one
+/// of them changes, at most [`Self::MAX_LINES`] times a session. Writes nothing.
+#[cfg(not(nv_rs_edu_guest))]
+struct Gp104FecsProbe {
+    last: [u32; 12],
+    lines: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Gp104FecsProbe {
+    const NOTE: u32 = 0x5034_0000;
+    const MAX_LINES: u32 = 48;
+    /// FECS CPUCTL, MAILBOX0, MAILBOX1, CURRENT_CTX, NEW_CTX, HOST_INT_STATUS, GPCCS CPUCTL,
+    /// PGRAPH_STATUS, PGRAPH_INTR, PGRAPH_FECS_INTR, PFIFO_INTR_0, PFIFO sched/runlist 0x2280.
+    const REGS: [u32; 12] = [
+        0x40_9100, 0x40_9800, 0x40_9804, 0x40_9b00, 0x40_9b04, 0x40_9c18, 0x41_a100, 0x40_0700,
+        0x40_0100, 0x40_0118, 0x00_2100, 0x00_2280,
+    ];
+
+    fn new() -> Self {
+        Self { last: [0xdead_0000; 12], lines: 0 }
+    }
+
+    #[inline(never)]
+    fn sample(&mut self, lease: &GpuLease) {
+        if self.lines >= Self::MAX_LINES {
+            return;
+        }
+        // SAFETY: the runtime worker holds the lease for its park session; reads only.
+        let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+            return;
+        };
+        let mut now = [0u32; 12];
+        for (word, &reg) in now.iter_mut().zip(&Self::REGS) {
+            *word = guard.read(reg).unwrap_or(u32::MAX);
+        }
+        drop(guard);
+        let mut changed = false;
+        for i in 0..now.len() {
+            changed |= now[i] != self.last[i];
+        }
+        if !changed {
+            return;
+        }
+        self.lines += 1;
+        let pci = lease.pci_token();
+        for (i, &word) in now.iter().enumerate() {
+            // SAFETY: the lease keeps its PCI token live for the call.
+            unsafe { nv_rs_bringup_note(pci, Self::NOTE | i as u32, word) };
+        }
+        self.last = now;
+    }
+}
+
 /// One reading of the counter in mW. `None` also when it is outside the range of a board.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -4742,6 +4797,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 #[cfg(nv_rs_edu_guest)]
                 let gm107_gddr5_err: Option<i32> = None;
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut gp104_probe = (profile.id == ChipId::Gp104).then(Gp104FecsProbe::new);
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(probe) = gp104_probe.as_mut() {
+                    probe.sample(lease);
+                }
                 if let Some(err) = gm107_elcg_err.or(gm107_cg_err).or(gm107_gddr5_err) {
                     park_err = Some(err);
                 } else {
@@ -4787,6 +4848,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 #[cfg(not(nv_rs_edu_guest))]
                                 if gp102_events_started {
                                     crate::gp102_events::recheck_parked_stall(pci);
+                                }
+                                #[cfg(not(nv_rs_edu_guest))]
+                                if let Some(probe) = gp104_probe.as_mut() {
+                                    probe.sample(lease);
                                 }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
