@@ -17726,6 +17726,9 @@ fn runtime_hshub_seq(pci: *mut c_void) -> u64 {
     }
     #[cfg(not(test))]
     {
+        // SAFETY: `pci` is the live `nv_rs_pci` token of this engine. The C side looks its
+        // owner up under `runtime_owner_lock` (a mutex, so process context), returns 0 for an
+        // unknown token, reads the sequence under the owner's spinlock and keeps no pointer.
         unsafe { nv_rs_runtime_hshub_seq(pci) }
     }
 }
@@ -17742,6 +17745,9 @@ fn runtime_request_hshub_update(
         return rc;
     }
     // The fourth HSHUB configuration word is zero on GV100 (`nvl::hshub_update_rpc`).
+    // SAFETY: `pci` is the live `nv_rs_pci` token of this engine; an unknown token returns
+    // -ENODEV. The call can sleep (it waits up to 2 x 5 s for the runtime worker), so the
+    // callers run in process context. The words go by value and the pointer is not kept.
     unsafe { nv_rs_runtime_request_hshub_update(pci, c0, c1, c2, 0, seq) }
 }
 
