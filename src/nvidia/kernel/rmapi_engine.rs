@@ -14610,8 +14610,10 @@ impl LiveEngine {
             let _ = (inst_ptr, va_lo, va_hi, info);
             queued |= 1 << unit;
         }
-        if queued != 0 {
-            let _ = self.write_pascal_register(0x259c, queued);
+        if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
+            // Not acknowledged: every unit may still be pending. A channel start then goes on to
+            // the drop of its own units, which retries the acknowledgement or refuses the start.
+            return units;
         }
         units & !queued
     }
@@ -27527,6 +27529,27 @@ mod tests {
         );
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        eng.clear_and_free();
+    }
+
+    /// A Pascal channel start whose queue path cannot acknowledge `0x259c` is refused with
+    /// `BUSY_RETRY`: the queued unit may still be latched, and a later capture would give it the
+    /// new restart number. The queue path reports every unit as pending, so the start goes on to
+    /// the drop of its own unit, whose acknowledgement fails too.
+    #[test]
+    fn pascal_channel_start_is_refused_when_the_mmu_fault_ack_fails() {
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        mock.with(|m| m.fail_reg_writes.push(0x259c));
+        assert_eq!(
+            eng.end_mmu_faults_waiting(0x1063, 0x1234_5000, &mut || {}),
+            status::BUSY_RETRY
+        );
+        // Both the queue path and the drop path tried to acknowledge unit 3.
+        assert_eq!(mock_writes_to(0x259c), [1 << 3, 1 << 3]);
+        mock.with(|m| m.fail_reg_writes.clear());
+        assert_eq!(eng.queue_pascal_mmu_faults_exclusive(), 0);
         eng.clear_and_free();
     }
 
