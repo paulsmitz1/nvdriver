@@ -2822,7 +2822,7 @@ const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
 const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
 /// `install_legacy_golden_gr` rejected the GP104 golden GR handoff; the session is stopped immediately.
 #[cfg(not(nv_rs_edu_guest))]
-const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00bf;
+const NOTE_LEGACY_GOLDEN_GR_REJECT: u32 = 0x4c47_00c0;
 
 #[cfg(any(not(nv_rs_edu_guest), test))]
 #[inline(never)]
