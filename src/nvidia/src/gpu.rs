@@ -128,6 +128,7 @@ pub mod gp100_ltc_ecc;
 pub mod gp100_operating_point;
 pub mod gp100_perf_tables;
 pub mod gp100_pfifo_intr;
+pub mod gp100_pmu_tables;
 pub mod gp100_power_sensor;
 #[cfg(test)]
 mod gp100_rails_rom_tests;
