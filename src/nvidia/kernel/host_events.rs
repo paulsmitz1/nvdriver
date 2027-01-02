@@ -442,7 +442,7 @@ impl HostEvents {
             if ack != 0 && !is_pri_fault_word(s) {
                 wr(pci, 0x40_0120, ack);
                 got |= 1;
-                acked |= 1 << self.gr_bit;
+                acked |= 1 << gr_bit;
             } else {
                 stuck |= 1 << gr_bit;
             }
