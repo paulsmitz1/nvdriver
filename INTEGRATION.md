@@ -115,6 +115,7 @@ Round 2 (this build). The round-1 resolutions above were replayed by git rerere 
 - a26c45c04: #5489's MCLK snapshot and #5499's `P4Clock` on the heap (`on_heap_if`): both live across the runtime loop and took `boot_maxwell_pascal_pre_gsp_inner` to 1160 bytes. `P4Clock::stop` takes `&mut self`. The gate passes.
 - 976ca9c0e: `a_pascal_poll_keeps_a_pfifo_error_until_it_can_report_it` (#5015's test) binds a kernel-unit IRQ slot instead of the mock PCI pointer. With #5011 the poll quiesces that handle around the MMU fault units, and the fixture aborts on a pointer that is not one of its IRQ slots (`as_test_irq`). Bisected on c6400-node2: master+#5014+#5015 passes, +#5011 aborts. A fixture problem of the combination, not a driver bug.
 - ce05c33ae: offline tests the PR heads leave behind: `test_gp100_open_loop_teardown.py` reads #5484's new `retire_with` (the #5484 head fails this test too); `test_gpu_owner_host.py`'s `struct pci_dev` mock gets `subsystem_vendor`, `subsystem_device` and `pci_name()`, which #5459's V100 DBI check uses.
+- 5ec6ae7e5: `test_pmu_startup_budget.py` extracts the runtime start between `runtime_prepare_ce_and_video` and the energy sample and compiles it alone; in the joined tree #5459's `v100_dbi_workaround` call lands in that extract and needs `main_ctx_size`/`tick_aux` from the full function (E0425). The extract drops that block. (#5459's head alone passes this test.)
 
 ## Linux checks (c6400-node2, no KCFLAGS)
 
