@@ -3792,6 +3792,9 @@ fn poll_and_publish_board_power(
         // Serialize PRAMIN window (`0x1700`) access against `rmapi_engine.rs`, which moves
         // `0x1700` under `rm_api` without `lock_register_io()`. Skip this tick when `rm_api` is
         // busy instead of racing or clearing the last reading.
+        // EXPERIMENT (local/p4-exp-nopoll, never upstream): no INA3221 poll after the first,
+        // to test whether the parked LS PMU I2C transactions make the Tesla P4's context save hang.
+        (Some(_cfg), Some(_session)) if chip == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104 => None,
         (Some(cfg), Some(session)) => poll_parked_pmu_power_with(
             // SAFETY: `nv_rs_runtime_park_wait` released `rm_api` while parked; `ApiGuard`
             // releases it on drop.
