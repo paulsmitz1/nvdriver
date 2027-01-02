@@ -339,6 +339,10 @@ Existing entries keep their original numbers.
     If teardown is unconfirmed, the driver retains the DMA mapping and lease (`RETAINED_PENDING`, `-EBUSY`).
     A deferred UVM detach rechecks the VA space and root before UNSET. Even after DMA stops, a channel
     may still hold the old root. Its peer PTEs must be cleared before release so they cannot return on restart.
+    A GPU removed without confirmed DMA quiescence (failed stop or cleanup, or a PM quarantine) cannot retire
+    them: its `RETAINED_PENDING` owners' DMA maps leave the registry still mapped and keep their leases until
+    reboot (`nv_rs_io_mem_keep_retained_for_dev`), so the device's teardown does not unmap an IOVA the GPU may
+    still use. The kernel log says `stays mapped and leased until reboot`.
 - **Why** the [provider contract](../kernel-open/nvidia/io_mem_provider.h) matters. Holding a file or PCI device
   reference alone cannot prevent a peer driver from disabling BAR decode, resetting the device or reassigning
   the extent. The provider keeps the extent valid until the last release callback completes.

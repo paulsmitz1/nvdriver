@@ -135,6 +135,7 @@ u64 nv_rs_rmapi_bar1_sample_begin(const struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_bar1_sample_update(u64 ticket, const u64 *verified_bytes);
 int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes);
 void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
+void nv_rs_rmapi_keep_unquiesced_io_dma(struct nv_rs_pci *pci);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);

@@ -548,6 +548,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
 
         if (lease) {
             if (!nv_rs_rmapi_defer_pci_dma_unmap(lease)) {
+                /* Peer I/O maps the GPU may still use stay mapped (SD-323). */
+                if (!gpu_dma_quiesced)
+                    nv_rs_rmapi_keep_unquiesced_io_dma(lease);
                 nv_rs_rmapi_unmap_pci_dma(lease);
                 if (gpu_dma_quiesced)
                     nv_rs_rmapi_gpu_io_quiesced_unlocked(gpu_id);

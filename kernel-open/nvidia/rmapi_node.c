@@ -1633,6 +1633,9 @@ struct nv_rs_io_mem_owner {
     u8 state;
     bool revoked;
     bool release_queued;
+    /* nv_rs_rmapi_alloc_lock: a GPU was removed without confirmed DMA quiescence while this owner was
+     * RETAINED_PENDING. Its maps left the registry still mapped, and retirement never runs. */
+    bool stranded;
     /* The pending list holds an AllocLedger reference until DMA teardown succeeds. */
     struct nv_rs_rmapi_alloc *retained_alloc;
     struct list_head provider_node;   /* on provider->owners until ops.release completes */
@@ -1865,7 +1868,8 @@ static bool nv_rs_io_mem_try_retire_locked(struct nv_rs_io_mem_owner *owner,
     if (!owner || !nv_rs_rmapi_state)
         return false;
     mutex_lock(&nv_rs_rmapi_alloc_lock);
-    if (owner->state == NV_RS_IO_STATE_RETAINED_PENDING && owner->retained_alloc) {
+    if (owner->state == NV_RS_IO_STATE_RETAINED_PENDING && owner->retained_alloc &&
+        !owner->stranded) {
         alloc = owner->retained_alloc;
         token = owner->token;
     }
@@ -9339,6 +9343,53 @@ void nv_rs_rmapi_os_abandon_pages(u64 token)
     mutex_lock(&nv_rs_rmapi_alloc_lock);
     nv_rs_rmapi_abandon_pages_locked(token);
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
+}
+
+struct nv_rs_io_dev_match {
+    struct device *dev;
+    bool found;
+};
+
+static void nv_rs_io_dm_matches_dev(void *dm_ptr, void *ctx)
+{
+    struct nv_rs_io_dev_match *match = ctx;
+
+    if (((struct nv_rs_rmapi_dma_map *)dm_ptr)->dev == match->dev)
+        match->found = true;
+}
+
+/* PCI removal of `dev` whose GPU DMA was not confirmed stopped (SD-323). A RETAINED_PENDING
+ * owner's DMA maps on `dev` may still be used by the GPU, so they must not reach
+ * nv_rs_rmapi_allocs_unmap_dev(dev). As nv_rs_rmapi_abandon_pages_locked does, the allocation's
+ * maps leave the registry mapped, device reference included, and the owner keeps its ledger
+ * reference and provider lease until reboot: no later retry can unmap them. Serialized with
+ * nv_rs_io_mem_try_retire_locked by the RM and UVM locks. */
+static void nv_rs_io_mem_keep_retained_for_dev(struct device *dev)
+{
+    struct nv_rs_io_mem_owner *owner;
+
+    if (!dev || !READ_ONCE(nv_rs_io_mem_pending_count))
+        return;
+    nv_rs_io_rm_uvm_lock();
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    list_for_each_entry(owner, &nv_rs_io_mem_pending_retire_list, pending_node) {
+        struct nv_rs_io_dev_match match = { .dev = dev, .found = false };
+        u64 maps = 0;
+
+        if (owner->state != NV_RS_IO_STATE_RETAINED_PENDING || !owner->retained_alloc ||
+            owner->stranded)
+            continue;
+        nv_rs_dma_reg_for_each_alloc(owner->retained_alloc, nv_rs_io_dm_matches_dev, &match);
+        if (!match.found)
+            continue;
+        owner->stranded = true;
+        while (nv_rs_dma_reg_pop_for_alloc(owner->retained_alloc))
+            maps++;
+        pr_warn("nvidia_rs: GPU removed without confirmed DMA quiescence: peer I/O memory it may still access stays mapped and leased until reboot (token %llx, phys %llx, %llu DMA maps)\n",
+                owner->token, owner->phys, maps);
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    nv_rs_io_rm_uvm_unlock();
 }
 
 void nv_rs_rmapi_os_release_retained(u64 token)
@@ -19988,6 +20039,8 @@ static int nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct p
         if (!pdev)
 #endif
         {
+            if (stop_err != 0)
+                nv_rs_io_mem_keep_retained_for_dev(dev);
             nv_rs_rmapi_allocs_unmap_dev(dev);
             nv_rs_uvm_unmap_gpu_dev(dev);
             if (stop_err == 0)
@@ -20033,6 +20086,12 @@ void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)
     if (err)
         pr_warn("nvidia_rs: rmapi gpu remove %04x:%02x:%02x failed (%d)\n",
                 domain, bus, slot, err);
+}
+
+/* PCI removal without confirmed GPU DMA quiescence calls this before nv_rs_rmapi_unmap_pci_dma. */
+void nv_rs_rmapi_keep_unquiesced_io_dma(struct nv_rs_pci *pci)
+{
+    nv_rs_io_mem_keep_retained_for_dev(nv_rs_pci_device(pci));
 }
 
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci)

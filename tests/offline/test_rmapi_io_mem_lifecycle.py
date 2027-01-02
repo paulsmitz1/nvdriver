@@ -232,7 +232,8 @@ typedef uint64_t phys_addr_t;
 #define noinline __attribute__((noinline))
 #define unlikely(x) (x)
 #define pr_err(fmt, ...) do { (void)(fmt); } while (0)
-#define pr_warn(fmt, ...) do { (void)(fmt); } while (0)
+static inline void nv_rs_test_warn_args(int unused, ...) { (void)unused; }
+#define pr_warn(fmt, ...) do { (void)(fmt); nv_rs_test_warn_args(0, ##__VA_ARGS__); } while (0)
 
 #define NV_RS_STATUS_INVALID_ADDRESS 0x1eu
 #define NV_RS_STATUS_INVALID_ARGUMENT 0x1fu
@@ -749,7 +750,10 @@ struct nv_rs_rmapi_alloc {
     _Atomic int dma_unmaps;
 };
 
+struct device { int tag; };
+
 struct nv_rs_rmapi_dma_map {
+    struct device *dev;
     u64 count;
     u64 map_bytes;
     u64 encoded[1];
@@ -828,6 +832,25 @@ static void nv_rs_rmapi_alloc_unmap_dma(struct nv_rs_rmapi_alloc *alloc) {
     if (alloc->token < LEDGER_CAP)
         atomic_fetch_add(&g_tok_dma_unmap_cnt[alloc->token], 1);
     atomic_fetch_add(&g_dma_unmap_total, 1);
+}
+
+/* DMA map registry for nv_rs_io_mem_keep_retained_for_dev: at most one map per token, on g_tok_dev. */
+static struct device *g_tok_dev[LEDGER_CAP];
+static struct nv_rs_rmapi_dma_map g_tok_dm[LEDGER_CAP];
+static bool g_tok_dm_registered[LEDGER_CAP];
+static void nv_rs_dma_reg_for_each_alloc(void *alloc_ptr, void (*cb)(void *, void *), void *ctx) {
+    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
+    if (alloc->token < LEDGER_CAP && g_tok_dm_registered[alloc->token]) {
+        g_tok_dm[alloc->token].dev = g_tok_dev[alloc->token];
+        cb(&g_tok_dm[alloc->token], ctx);
+    }
+}
+static void *nv_rs_dma_reg_pop_for_alloc(void *alloc_ptr) {
+    struct nv_rs_rmapi_alloc *alloc = alloc_ptr;
+    if (alloc->token >= LEDGER_CAP || !g_tok_dm_registered[alloc->token])
+        return NULL;
+    g_tok_dm_registered[alloc->token] = false;
+    return &g_tok_dm[alloc->token];
 }
 
 static u32 nv_rs_rmapi_revoke_io_decide(void *node, u64 token) {
@@ -1376,6 +1399,62 @@ static void test_scenario_5_retained_pending_retry_and_file_reuse(struct pci_dev
     nv_rs_io_mem_provider_unregister(prov);
 }
 
+/* PCI removal without confirmed GPU DMA quiescence: RETAINED_PENDING owners mapped on the removed
+ * device leave the registry mapped and keep their leases; later retries retire only the others. */
+static void test_scenario_9_unquiesced_removal_keeps_retained_maps(struct pci_dev *pdev, struct module *mod) {
+    struct file f = { .refcnt = 1, .tag = 900 };
+    struct test_priv tp = { .magic = 0x50ee7001ULL };
+    struct nv_rs_io_mem_provider *prov = make_provider(pdev, &f, &tp, mod);
+    struct device gone = { .tag = 1 }, live = { .tag = 2 };
+    struct nv_rs_io_mem_owner *owner;
+    int unmaps_before[4];
+    u64 toks[4];
+
+    g_walk_file = &f;
+    g_walk_phys = pdev->bar_start[2];
+    atomic_store(&g_revoke_decision, NV_RS_IO_REVOKE_RETAIN);
+    atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_RETAIN);
+    for (int i = 0; i < 4; i++) {
+        assert(nv_rs_rmapi_os_lookup_user_io(0x900000 + (u64)i * PAGE_SIZE, PAGE_SIZE >> 12, true, &toks[i]) == 0);
+        g_tok_dev[toks[i]] = (i & 1) ? &live : &gone;
+        g_tok_dm_registered[toks[i]] = true;
+    }
+    assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
+    for (int i = 0; i < 4; i++)
+        drop_user_token(toks[i]);
+    assert(atomic_load(&tp.releases) == 0);
+
+    nv_rs_io_mem_keep_retained_for_dev(&gone);
+    for (int i = 0; i < 4; i++) {
+        assert(g_tok_dm_registered[toks[i]] == ((i & 1) != 0));
+        unmaps_before[i] = atomic_load(&g_tok_dma_unmap_cnt[toks[i]]);
+    }
+    /* Kept twice is still one strand, and the maps stay out of the registry. */
+    nv_rs_io_mem_keep_retained_for_dev(&gone);
+
+    atomic_store(&g_retry_decision, NV_RS_IO_REVOKE_CLEANUP);
+    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_retry_io_retire_for_gpu_checked(1, true);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    assert(nv_rs_io_mem_provider_revoke(prov) == -EBUSY);
+    assert(atomic_load(&tp.releases) == 2);
+    for (int i = 0; i < 4; i++)
+        assert(atomic_load(&g_tok_dma_unmap_cnt[toks[i]]) == unmaps_before[i] + ((i & 1) ? 1 : 0));
+    assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 10) == -ETIMEDOUT);
+
+    /* The kept owners stay until reboot. Model it so the harness ends with nothing live. */
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    list_for_each_entry(owner, &nv_rs_io_mem_pending_retire_list, pending_node)
+        owner->stranded = false;
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    mutex_lock(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_retry_io_retire_for_gpu_checked(1, true);
+    mutex_unlock(&nv_rs_rmapi_lock);
+    assert(nv_rs_io_mem_provider_wait_drained_timeout(prov, 2000) == 0);
+    assert(atomic_load(&tp.releases) == 4);
+    nv_rs_io_mem_provider_unregister(prov);
+}
+
 static void test_scenario_7_page_units(struct pci_dev *pdev, struct module *mod) {
     struct file f = { .refcnt = 1, .tag = 700 };
     struct test_priv tp = { .magic = 0x50ee7001ULL };
@@ -1891,6 +1970,7 @@ int main(void) {
     test_scenario_6_final_put_vs_revoke_storm(&pdev, &mod);
     test_scenario_7_page_units(&pdev, &mod);
     test_scenario_8_variable_data_multiprovider_stress(&pdev, &mod);
+    test_scenario_9_unquiesced_removal_keeps_retained_maps(&pdev, &mod);
 
     wq_destroy(nv_rs_io_revoke_wq);
     wq_destroy(nv_rs_ext_release_wq);
@@ -1930,6 +2010,9 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
             "static const struct mmu_interval_notifier_ops nv_rs_io_mem_mni_ops = { .invalidate = nv_rs_io_mem_mni_invalidate };",
             extract_c_function(c_src, "nv_rs_rmapi_os_lookup_user_io"),
             extract_c_function(c_src, "nv_rs_rmapi_io_dma_read_4k"),
+            extract_c_block(c_src, r"^struct nv_rs_io_dev_match \{", r"^\};"),
+            extract_c_function(c_src, "nv_rs_io_dm_matches_dev"),
+            extract_c_function(c_src, "nv_rs_io_mem_keep_retained_for_dev"),
         ]
         # The host harness supplies the kernel types.
         h_clean = re.sub(r"^#include\s+<linux/types\.h>\s*$", "", h_src, flags=re.M)
