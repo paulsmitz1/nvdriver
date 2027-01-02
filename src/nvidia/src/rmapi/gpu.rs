@@ -7714,17 +7714,12 @@ pub fn ce_all_caps_for_arch(
                 let cap: u16 = if arch[1] == 0 && active_nvlink_mask == 0 {
                     // GP100 PCIe (verified on 2x Tesla P100-PCIE-16GB stock 580.178.04, #286):
                     // CE0=0x0364 (SYSMEM_READ), CE1=0x0368 (SYSMEM_WRITE), CE2=0x0361 (GRCE),
-                    // no BL_SIZE_GT_64K (0x80) bit.
+                    // no BL_SIZE_GT_64K (0x80) bit. CE2 has no shared form: the mapping keeps a
+                    // GRCE word only for LCE0 and LCE1 (`GRCE_COUNT`), and stock reports 0x0361.
                     match lce {
                         0 => 0x0364,
                         1 => 0x0368,
-                        2 => {
-                            if mapping.grce_shared(2) {
-                                0x0363
-                            } else {
-                                0x0361
-                            }
-                        }
+                        2 => 0x0361,
                         _ => 0x0360,
                     }
                 } else if arch[1] != 0 {
@@ -7819,17 +7814,22 @@ pub fn ce_all_caps_for_arch(
     }
 }
 
+/// The copy-engine map of this GPU: the loaded one, or the architecture default while the load
+/// has not been seen. No map is NOT_SUPPORTED, an invalidated one INVALID_STATE.
+fn ce_mapping_of(gpu: &GpuFacts) -> Result<CeMapping, NvStatus> {
+    match gpu.ce {
+        CeState::Loaded(mapping) => Ok(mapping),
+        CeState::Unknown => CeMapping::default_for_arch(gpu.arch()).ok_or(status::NOT_SUPPORTED),
+        CeState::NotLoaded => Err(status::NOT_SUPPORTED),
+        CeState::Invalidated => Err(status::INVALID_STATE),
+    }
+}
+
 /// [`ce_all_caps_for_arch`] for the copy-engine state of this GPU.
 fn ce_all_caps_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
-    let mapping = match gpu.ce {
-        CeState::Loaded(mapping) => Some(mapping),
-        CeState::Unknown => CeMapping::default_for_arch(gpu.arch()),
-        CeState::NotLoaded => None,
-        CeState::Invalidated => return status::INVALID_STATE,
-    };
-    match mapping {
-        Some(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
-        None => status::NOT_SUPPORTED,
+    match ce_mapping_of(gpu) {
+        Ok(mapping) => ce_all_caps_for_arch(gpu.arch(), gpu.active_nvlink_mask, &mapping, params),
+        Err(refused) => refused,
     }
 }
 
@@ -7857,6 +7857,99 @@ pub fn ce_caps_v2(all: &[u8], params: &mut [u8]) -> NvStatus {
     params[4] = all[2 * lce];
     params[5] = all[2 * lce + 1];
     status::OK
+}
+
+/// Engine descriptor of the FIFO classes in the class database (`ENG_FIFO`).
+const GP100_ENGINE_FIFO: u32 = 0xf3e1_5500;
+
+/// `0x20800147` `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (144 bytes): in `engineType@0`,
+/// `partnershipClassId@4`, `runqueue@8`; out `numPartners@0xc`, `partnerList[32]@0x10`.
+/// Stock GM107+ HAL returns the engines sharing the input engine runlist/PBDMA, excluding the
+/// input. On GP100 PCIe the graphics engine (type 1) shares its runlist with the dedicated
+/// GRCE (LCE2 = COPY2 = engineType 11), and COPY2 names GR back; async CE0/CE1 have none, and
+/// an async CE whose LCE is stubbed is an engine that is not there: stock answers `0x57` for
+/// an engine that is not there (the SD-3535 stock record). `partnershipClassId` must be a FIFO
+/// class of the GP100 class database: an unlisted class is INVALID_CLASS, and a listed class
+/// that is not a FIFO class is NOT_SUPPORTED.
+pub fn gp100_engine_partnerlist(
+    arch: [u32; 3],
+    stage: Stage,
+    active_nvlink_mask: u32,
+    mapping: &CeMapping,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 144 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let engine = get(params, 0);
+    let class = get(params, 4);
+    let runqueue = get(params, 8);
+    if runqueue != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    clear(&mut params[0xc..0x90]);
+    // Only the PCIe GR <-> GRCE (COPY2, LCE2) partnership is modelled here.
+    if active_nvlink_mask != 0 {
+        return status::NOT_SUPPORTED;
+    }
+    let present = (!mapping.stubbed()) & 0x07;
+    let partners: &[u32] = match engine {
+        1 | 11 => {
+            // The GR <-> GRCE partnership needs the dedicated GRCE (COPY2, LCE2).
+            if present & 0x04 == 0 {
+                return status::NOT_SUPPORTED;
+            }
+            if engine == 1 {
+                &[11]
+            } else {
+                &[1]
+            }
+        }
+        9 | 10 => {
+            // An async CE depends only on its own LCE, not on COPY2: it keeps its empty list
+            // while that LCE exists, and a stubbed LCE is an engine that is not there
+            // (stock: `0x57`), not an engine without partners.
+            if present & (1 << (engine - 9)) == 0 {
+                return status::OBJECT_NOT_FOUND;
+            }
+            &[]
+        }
+        _ => return status::NOT_SUPPORTED,
+    };
+    let mut listed = false;
+    let mut fifo = false;
+    for (record_class, descriptor) in class_db::records_for_arch(arch, stage) {
+        if record_class == class {
+            listed = true;
+            fifo |= descriptor == GP100_ENGINE_FIFO;
+        }
+    }
+    if !listed {
+        return status::INVALID_CLASS;
+    }
+    if !fifo {
+        return status::NOT_SUPPORTED;
+    }
+    put(params, 0xc, partners.len() as u32);
+    for (i, &p) in partners.iter().enumerate() {
+        put(params, 0x10 + 4 * i, p);
+    }
+    status::OK
+}
+
+/// [`gp100_engine_partnerlist`] for the class stage and copy-engine state of this GPU. Out of
+/// line: inlined into the control dispatch, its two copy-engine maps pushed that function's
+/// frame past the 1024-byte bound of `tools/check_kernel_module.py`.
+#[inline(never)]
+fn gp100_engine_partnerlist_loaded(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let Some(stage) = gpu.class_stage() else {
+        return status::NOT_SUPPORTED;
+    };
+    let mapping = match ce_mapping_of(gpu) {
+        Ok(mapping) => mapping,
+        Err(refused) => return refused,
+    };
+    gp100_engine_partnerlist(gpu.arch(), stage, gpu.active_nvlink_mask, &mapping, params)
 }
 
 /// GV100 `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` facts: the present mask and the cap word of each
@@ -21561,6 +21654,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 ctrl_ext3::gv100_gr_partnerlist(partners, params)
             }
+            // GP100 (Pascal, pre-GSP): partner list of the GR engine and its dedicated GRCE (COPY2).
+            // Stock divergence SD-5249: other engines and active NVLink are refused. P100-SXM2
+            // with active links is unmodelled and refused.
+            ctrl_ext3::CMD_GPU_0147 if gpu.is_gp100() => {
+                gp100_engine_partnerlist_loaded(gpu, params)
+            }
             ctrl_ext3::CMD_CE_2A02 if gpu.ce == CeState::Invalidated => status::INVALID_STATE,
             ctrl_ext3::CMD_CE_2A02 if let CeState::Loaded(mapping) = gpu.ce => {
                 if params.len() < 8 {
@@ -21580,9 +21679,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_CE_ALL_CAPS => ce_all_caps_loaded(gpu, params),
             // NV2080_CTRL_CMD_CE_GET_CAPS_V2: one copy engine of the reply above. Stock 580.178.04
-            // run offline on GM107, GP102 and GV100; other chips keep the refusal of `ctrl_ext6`.
+            // run offline on GM107, GP100, GP102 and GV100; other chips keep the refusal of
+            // `ctrl_ext6`. The GP100 PCIe answers (CE0=0x0364, CE1=0x0368, CE2=GRCE) come from the
+            // same `ce_all_caps_for_arch` words the GET_ALL_CAPS reply writes (#5119 extraction).
             ctrl_ext6::CMD_CE_2A03
-                if matches!(gpu.arch(), [0x110, 7, _] | [0x130, 2, _] | [0x140, 0, _]) =>
+                if matches!(
+                    gpu.arch(),
+                    [0x110, 7, _] | [0x130, 0, _] | [0x130, 2, _] | [0x140, 0, _]
+                ) =>
             {
                 // hygiene-allow: black_box (136 bytes of zero would become a memset call)
                 let mut all = [core::hint::black_box([0u8; 8]); 17];
