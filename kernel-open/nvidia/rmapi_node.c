@@ -7117,14 +7117,10 @@ int nv_rs_io_mem_provider_revoke(struct nv_rs_io_mem_provider *provider)
      * so each pass stamp has exclusive ownership of provider->owners rotation. */
     while (provider->activating > 0 || provider->revoke_in_progress) {
         mutex_unlock(&nv_rs_io_mem_provider_lock);
-        wait_event(provider->drain_wq, ({
-            bool ready;
-
-            mutex_lock(&nv_rs_io_mem_provider_lock);
-            ready = provider->activating == 0 && !provider->revoke_in_progress;
-            mutex_unlock(&nv_rs_io_mem_provider_lock);
-            ready;
-        }));
+        /* wait_event evaluates the predicate after setting the task state, so it must not
+         * sleep: read without the lock and let the loop recheck under it. */
+        wait_event(provider->drain_wq, READ_ONCE(provider->activating) == 0 &&
+                                       !READ_ONCE(provider->revoke_in_progress));
         mutex_lock(&nv_rs_io_mem_provider_lock);
     }
     provider->revoke_in_progress = true;
@@ -7198,22 +7194,30 @@ EXPORT_SYMBOL(nv_rs_io_mem_provider_revoke);
 int nv_rs_io_mem_provider_wait_drained_timeout(struct nv_rs_io_mem_provider *provider,
                                                unsigned long timeout_jiffies)
 {
-    long rem;
+    unsigned long rem = timeout_jiffies;
 
     if (!provider)
         return -EINVAL;
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
 #endif
-    rem = wait_event_timeout(provider->drain_wq, ({
+    for (;;) {
         bool drained;
+        /* Unlocked predicate: it runs after the task state is set and must not sleep. */
+        long left = wait_event_timeout(provider->drain_wq,
+                                       READ_ONCE(provider->leases) == 0 &&
+                                       READ_ONCE(provider->activating) == 0,
+                                       rem);
 
         mutex_lock(&nv_rs_io_mem_provider_lock);
         drained = provider->leases == 0 && provider->activating == 0;
         mutex_unlock(&nv_rs_io_mem_provider_lock);
-        drained;
-    }), timeout_jiffies);
-    return rem > 0 ? 0 : -ETIMEDOUT;
+        if (drained)
+            return 0;
+        if (left <= 0)
+            return -ETIMEDOUT;
+        rem = (unsigned long)left;
+    }
 }
 EXPORT_SYMBOL(nv_rs_io_mem_provider_wait_drained_timeout);
 

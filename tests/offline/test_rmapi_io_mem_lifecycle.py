@@ -1997,6 +1997,25 @@ class RmapiIoMemLifecycleStressTests(unittest.TestCase):
                 )
                 run_probe(exe, f"peer_io_mem_lifecycle_{page_shift}", timeout=60)
 
+    def test_provider_wait_predicates_do_not_sleep(self):
+        # wait_event*() evaluates its condition after setting the task state, so the condition
+        # must not take a mutex (CONFIG_DEBUG_ATOMIC_SLEEP warns). The lock is taken after the wait.
+        c_src = RMAPI_NODE_C.read_text(encoding="utf-8")
+        for name in (
+            "nv_rs_io_mem_provider_revoke",
+            "nv_rs_io_mem_provider_wait_drained_timeout",
+        ):
+            fn = extract_c_function(c_src, name)
+            waits = list(re.finditer(r"\bwait_event(?:_timeout)?\(", fn))
+            self.assertTrue(waits, name)
+            for m in waits:
+                idx, depth = m.end(), 1
+                while depth:
+                    depth += {"(": 1, ")": -1}.get(fn[idx], 0)
+                    idx += 1
+                self.assertNotIn("mutex_lock", fn[m.end() : idx], name)
+                self.assertIn("mutex_lock(&nv_rs_io_mem_provider_lock)", fn[idx:], name)
+
     def test_os_lock_user_pages_fast_rejects_io_vma_without_alloc_or_budget(self):
         c_src = RMAPI_NODE_C.read_text(encoding="utf-8")
         fn = extract_c_function(c_src, "nv_rs_rmapi_os_lock_user_pages")
