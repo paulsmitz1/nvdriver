@@ -10517,7 +10517,8 @@ mod pm_verify_tests {
         // The deferred check reads FECS again after the session and logs with the same helper.
         let src = include_str!("adapter_start.rs");
         let start = &src[src.find("fn boot_maxwell_pascal_pre_gsp_inner(").unwrap()..];
-        let session = start.find("gp104_pmu_i2c::Session::start(").unwrap();
+        // #5142 starts the session out of line, in `start_pmu_i2c_session`.
+        let session = start.find("match start_pmu_i2c_session(").unwrap();
         let deferred = start.find("if fecs_deferred {").expect("no check after the session");
         assert!(session < deferred);
         assert!(start[deferred..].find("nv_rs_legacy_no_compute_log(").is_some());
