@@ -122,7 +122,7 @@ static inline void _ignore_warn(const char *fmt, ...) { (void)fmt; }
 #define time_after_eq(a, b) ((a) >= (b))
 #define msecs_to_jiffies(ms) (ms)
 #define jiffies_to_msecs(j) ((unsigned int)(j))
-#define msleep(ms) assert(false)
+#define msleep(ms) do { (void)(ms); assert(false); } while (0)
 #define wake_up(q) wake_runtime(q)
 #define reinit_completion(p) (*(p) = 0)
 #define NV_RS_WAIT_TIMEOUT(module, expired, ...) (expired)

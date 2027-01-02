@@ -350,7 +350,7 @@ MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right aft
 unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
 static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
-MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA does not run with it yet (default: 0)");
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04, which CUDA needs (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 /* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
  * count: the machine runs again before its devices resume. */
@@ -2942,7 +2942,10 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
         nv_rs_pci_publish_signed_gr_cancel(owner->pci);
         while (!mutex_trylock(&owner->runtime_lock)) {
+            /* One clock sample decides both the timeout and the sleep: a second
+             * read past the deadline would make the remainder wrap around. */
             unsigned long now = jiffies;
+            unsigned int left_ms;
 
             if (time_after_eq(now, deadline)) {
                 dev_warn(nv_rs_pci_device(owner->pci),
@@ -2950,7 +2953,8 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
                          timeout_ms);
                 return false;
             }
-            msleep(min_t(unsigned int, jiffies_to_msecs(deadline - now), 10U));
+            left_ms = jiffies_to_msecs(deadline - now);
+            msleep(left_ms < 10U ? (left_ms ? left_ms : 1U) : 10U);
         }
     }
     stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,
@@ -2984,7 +2988,6 @@ int nv_rs_gpu_owner_runtime_stop_detail(struct nv_rs_gpu_owner *owner, bool *out
     if (had_runtime && !retired && stop_err == 0)
         stop_err = -EBUSY;
     if (had_runtime && retired && out_stopped) *out_stopped = true;
-    nv_rs_pci_clear_signed_gr_cancel(owner->pci);
     mutex_unlock(&owner->runtime_lock);
     return stop_err;
 }
@@ -3156,8 +3159,8 @@ void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_
 {
     if (!pci)
         return;
-    dev_warn(nv_rs_pci_device(pci),
-             "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x. CUDA does not run on GP100 yet: nvidia-smi can work, but this driver lets no channel run, so creating a CUDA context fails\n",
+    dev_info(nv_rs_pci_device(pci),
+             "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x\n",
              main_bytes, zcull_bytes, pm_bytes);
 }
 void nv_rs_open_trace(const char *where)

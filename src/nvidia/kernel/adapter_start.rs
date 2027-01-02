@@ -3833,13 +3833,10 @@ fn board_power(
 ///
 /// The first poll notes every result. A later poll goes on silently, with one exception: it ends
 /// the polling, with the note, when it finds that the CPU may not write the port. The first poll
-/// misses that when it cannot read the port's mask.
+/// misses that when it cannot read the port's mask. [`board_power`] makes the power of a reading.
 ///
 /// With `signed_gr` NVIDIA's firmware runs on the PMU and may use the same I2C bus, so the CPU
 /// leaves the port alone (stock divergence SD-262).
-///
-/// [`board_power`] makes the power of a reading, from `topology` when it has rows that are
-/// known, and otherwise from the sum of the inputs.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn poll_cpu_board_power(
@@ -4558,6 +4555,51 @@ fn restore_gp104_mc_engines_with_io(
         restore_pmc_exact(io, target)?;
     }
     Ok(())
+}
+
+/// Starts the LS PMU board-power session (`gp104_pmu_i2c`) with the carve-out constraints of the
+/// GPU. `Ok(None)`: the start was refused and left nothing behind. `Err`: the error of a start that
+/// left something unresolved.
+///
+/// Out of line, so the carve-out lists and the start's arguments stay out of the frame of
+/// `boot_maxwell_pascal_pre_gsp_inner`, which `tools/check_kernel_module.py` bounds at 1,024 bytes.
+///
+/// # Safety
+/// `lease` keeps `pci` live, and the caller holds the RM API lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn start_pmu_i2c_session(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    fw: &Result<LoadedPack, crate::firmware_pack::Error>,
+    probed_vram_bytes: Option<u64>,
+    vram_bytes: u64,
+) -> Result<Option<crate::gp104_pmu_i2c::Session>, i32> {
+    let mut retired_pages =
+        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<
+        nv_rs_core::gpu::pmu_i2c::ReservedRange,
+    >::new());
+    // SAFETY: the caller's contract.
+    let constraints_ok = unsafe {
+        crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+            pci,
+            &mut retired_pages.0,
+            &mut reserved_ranges.0,
+        )
+    };
+    match crate::gp104_pmu_i2c::Session::start(
+        lease,
+        fw,
+        probed_vram_bytes,
+        vram_bytes,
+        constraints_ok.then_some(retired_pages.0.as_slice()),
+        reserved_ranges.0.as_slice(),
+    ) {
+        Ok(session) => Ok(Some(session)),
+        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => Ok(None),
+        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => Err(err),
+    }
 }
 
 /// Pre-GSP Pascal chips that run the LS PMU board-power session (`gp104_pmu_i2c`).
@@ -5381,7 +5423,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     vram_bytes,
                 ),
                 userd_eligible,
-                signed.as_ref().is_some_and(|slot| slot.as_ref().is_running()),
+                signed.as_ref().and_then(|slot| slot.as_ref().running()),
                 gp104_fb,
                 defer_gp104_irq_arm,
             ) {
@@ -5408,26 +5450,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
-                    let mut retired_pages =
-                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
-                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
-                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
-                    );
-                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
-                        pci,
-                        &mut retired_pages.0,
-                        &mut reserved_ranges.0,
-                    );
-                    let res = crate::gp104_pmu_i2c::Session::start(
-                        lease,
-                        fw,
-                        probed_vram_bytes,
-                        vram_bytes,
-                        constraints_ok.then_some(retired_pages.0.as_slice()),
-                        reserved_ranges.0.as_slice(),
-                    );
-                    match res {
-                        Ok(session) => {
+                    match start_pmu_i2c_session(lease, pci, fw, probed_vram_bytes, vram_bytes) {
+                        Ok(Some(session)) => {
                             #[cfg(not(nv_rs_edu_guest))]
                             {
                                 let (attached, stop_err) =
@@ -5442,8 +5466,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 Some(session)
                             }
                         }
-                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                        Ok(None) => None,
+                        Err(err) => {
                             pmu_i2c_err = Some(err);
                             None
                         }
@@ -5916,10 +5940,6 @@ impl SignedState {
             Self::Firmware(_) => None,
         }
     }
-
-    fn is_running(&self) -> bool {
-        matches!(self, Self::Running(_))
-    }
 }
 
 /// The signed state lives on the heap, so the start function's stack frame keeps its size.
@@ -5940,7 +5960,7 @@ fn new_signed_slot(state: SignedState) -> Option<SignedSlot> {
 }
 
 /// Requests the signed firmware and keeps it in a heap slot. On a refusal the retained memory
-/// baselines are put back, as at the refusal without a memory size below.
+/// and PCIe baselines are put back, as at the refusal without a memory size below.
 ///
 /// # Safety
 /// As [`crate::gp100_signed_gr::request`].
@@ -5956,8 +5976,8 @@ unsafe fn request_signed_slot(
     let firmware = match unsafe { crate::gp100_signed_gr::request(pci, pack, gp100_hbm_ndiv) } {
         Ok(firmware) => firmware,
         Err(error) => {
-            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
-            // an earlier session left changed must not stay so because every open fails here.
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
             restore_retained_refusal_baselines_unlocked(lease, pci);
             return Err(error);
         }
@@ -5965,8 +5985,8 @@ unsafe fn request_signed_slot(
     match new_signed_slot(SignedState::Firmware(firmware)) {
         Some(slot) => Ok(slot),
         None => {
-            // As at the refusal without a memory size below: a memory clock or PCIe baseline that
-            // an earlier session left changed must not stay so because every open fails here.
+            // As at the refusal without a memory size below: a memory clock or PCIe baseline
+            // that an earlier session left changed must not stay so because every open fails here.
             restore_retained_refusal_baselines_unlocked(lease, pci);
             Err(-12)
         }
