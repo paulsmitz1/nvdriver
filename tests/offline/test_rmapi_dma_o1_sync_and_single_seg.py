@@ -377,7 +377,7 @@ enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE };
 #define pci_physfn(p) (p)
 #define pci_domain_nr(bus) (*(bus))
 #define pci_upstream_bridge(p) ((p)->upstream)
-static unsigned int force_p2p = 0x11;
+static unsigned int nv_rs_force_p2p = 0x11;
 static unsigned int topo_override;
 static int distance, resource_maps, resource_unmaps, topo_warns;
 static bool translating, resource_error;
@@ -1302,7 +1302,7 @@ static void check_peer_resource(void)
         for (unsigned int ov = 0; ov <= 1; ++ov) {
             reset_lifecycle(&gpu.dev, &a);
             a.writable = true;
-            force_p2p = 0x11;
+            nv_rs_force_p2p = 0x11;
             topo_override = ov;
             topo_warns = 0;
             distance = -1;
@@ -1335,7 +1335,7 @@ static void check_peer_resource(void)
     for (int i = OFF; i <= INSERT; ++i) {
         reset_lifecycle(&gpu.dev, &a);
         a.writable = true;
-        force_p2p = i == OFF ? 0 : 0x11;
+        nv_rs_force_p2p = i == OFF ? 0 : 0x11;
         topo_override = i == TOPO_REFUSED ? 2 : 0;
         distance = 1;
         downstream.redirect = i == ACS_ERROR ? -1 : 1;
@@ -2496,7 +2496,7 @@ struct pci_dev {
     int acs_reads;
     bool read_error;
 };
-static unsigned int force_p2p = 0x11;
+static unsigned int nv_rs_force_p2p = 0x11;
 static unsigned int g_topo_override = 0;
 static int g_p2pdma_distance = -1;
 static bool g_in_vm = false;
@@ -2623,7 +2623,7 @@ int main(void) {
     assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_THRU_HOST_BRIDGE);
 
     /* force_p2p=0 still refuses regardless of override. */
-    force_p2p = 0; g_topo_override = 1;
+    nv_rs_force_p2p = 0; g_topo_override = 1;
     assert(nv_rs_io_mem_p2p_domain(&nvme_sock1, &gpu) == NV_RS_P2P_DOMAIN_NOT_SUPPORTED);
     return 0;
 }

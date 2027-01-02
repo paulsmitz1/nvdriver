@@ -7770,7 +7770,6 @@ u32 nv_rs_rmapi_os_io_memory_phys(u64 token, u64 *phys_out)
     return rc;
 }
 
-static bool nv_rs_dev_has_translating_iommu(struct device *dev);
 
 enum nv_rs_p2p_map_domain {
     NV_RS_P2P_DOMAIN_NOT_SUPPORTED = 0,
@@ -7804,7 +7803,7 @@ static noinline enum nv_rs_p2p_map_domain nv_rs_io_mem_p2p_domain(struct pci_dev
     unsigned int topo_override = nv_rs_dmabuf_topo_check_override();
     int side;
 
-    if ((force_p2p & 0x11u) == 0)
+    if ((nv_rs_force_p2p & 0x11u) == 0)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
     if (!peer_pdev || !gpu_pdev || peer_pdev == gpu_pdev)
         return NV_RS_P2P_DOMAIN_NOT_SUPPORTED;
@@ -21211,7 +21210,7 @@ int nv_rs_rmapi_node_init(void)
     if (!nv_rs_io_revoke_wq) {
         nv_rs_bar1_lost_flush();
         nv_rs_dmabuf_flush_aer_invalidations();
-        destroy_workqueue(nv_rs_ext_release_wq);
+        flush_workqueue(nv_rs_ext_release_wq);
         nv_rs_ext_release_wq = NULL;
         kvfree(state);
         return -ENOMEM;
@@ -21488,13 +21487,14 @@ void nv_rs_rmapi_stop_backing_reclaim(void)
 
 static void nv_rs_rmapi_destroy_io_wqs(void)
 {
-    /* Destroy revoke_wq first because revoke_work schedules onto ext_release_wq. */
+    /* Destroy revoke_wq first because revoke_work schedules onto ext_release_wq. That one is
+     * the system per-CPU queue: flush it, it is not ours to destroy. */
     if (nv_rs_io_revoke_wq) {
         destroy_workqueue(nv_rs_io_revoke_wq);
         nv_rs_io_revoke_wq = NULL;
     }
     if (nv_rs_ext_release_wq) {
-        destroy_workqueue(nv_rs_ext_release_wq);
+        flush_workqueue(nv_rs_ext_release_wq);
         nv_rs_ext_release_wq = NULL;
     }
 }

@@ -5229,7 +5229,7 @@ where
                 SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
                 SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
                     let page = start_page + cur / PAGE_4K;
-                    if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                    if let Err(st) = memory_os::fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
                         return Err(ExternalHostMapFailure {
                             status: st,
                             stage: c"host-dma",
