@@ -46,7 +46,7 @@ class StartupBudgetTests(unittest.TestCase):
             "let (nvlink_ready, hbm_verified, fan_alive) = (false, true, true);",
             # #5459's V100 DBI step (after the CE/video start) is not part of this budget.
             re.sub(
-                r"#\[cfg\(not\(nv_rs_edu_guest\)\)\]\s*let ce_ready = ce_ready && match v100_dbi_workaround\(.*?\n\s*\};\n",
+                r"#\[cfg\(not\(nv_rs_edu_guest\)\)\]\s*let ce_ready = (?:ce_ready && match v100_dbi_workaround\(.*?\n\s*\};|v100_dbi_startup\(.*?\n\s*\);)\n",
                 "",
                 between("let ce_ready = runtime_prepare_ce_and_video(", "let now =", runtime),
                 flags=re.S,
