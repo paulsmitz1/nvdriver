@@ -2154,7 +2154,7 @@ static void test_runtime_kthread_and_requests(void)
 
     /* Requests fail with -ENODEV before runtime worker is parked. */
     assert(nv_rs_runtime_request_gr_reset(&pci) == -ENODEV);
-    assert(nv_rs_runtime_request_hshub_update(&pci, 1, 2, 3, 4) == -ENODEV);
+    assert(nv_rs_runtime_request_hshub_update(&pci, 1, 2, 3, 4, nv_rs_runtime_hshub_seq(&pci)) == -ENODEV);
 
     /* Start live runtime worker thread; a fresh start clears any earlier cancellation. */
     M.signed_gr_cancel = true;
@@ -2205,7 +2205,7 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_runtime_gr_reset_in_flight(&pci) == false);
 
     /* Normal HSHUB update round-trip verifies all 4 arguments reach worker and PM refs stay balanced */
-    assert(nv_rs_runtime_request_hshub_update(&pci, 0x11, 0x22, 0x33, 0x44) == 0);
+    assert(nv_rs_runtime_request_hshub_update(&pci, 0x11, 0x22, 0x33, 0x44, nv_rs_runtime_hshub_seq(&pci)) == 0);
     assert(__atomic_load_n(&pci.power_refs, __ATOMIC_SEQ_CST) == 0);
 
     /* In-flight GR reset timeout returns -EINPROGRESS strictly after worker claims ev==1,
