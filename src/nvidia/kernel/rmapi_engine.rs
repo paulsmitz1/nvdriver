@@ -1985,6 +1985,11 @@ static LIVE_IRQ_OPS: IrqCallbacks = IrqCallbacks {
 };
 
 const NOTE_CILP_APPLY_FAILED: u32 = 0x4349_0001;
+/// The first copy of a golden image that `gp104_pmu_i2c` saved carried a context-switch header word
+/// other than the one a new context gets. Two notes per word: its MAIN offset, then the old value.
+const NOTE_SAVED_GOLDEN_HEADER: u32 = 0x4c47_00c1;
+/// [`NOTE_SAVED_GOLDEN_HEADER`] is written once per module load.
+static SAVED_GOLDEN_HEADER_NOTED: AtomicBool = AtomicBool::new(false);
 const NOTE_GOLDEN: u32 = 0x474f_0001;
 const NOTE_GOLDEN_STEP: u32 = 0x474f_0002;
 const NOTE_GOLDEN_MB0: u32 = 0x474f_0003;
@@ -11148,6 +11153,10 @@ impl LiveEngine {
                     return Err(NvStatus(0x65));
                 }
             }
+            if !self.finish_saved_golden_clone(vram) {
+                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                return Err(NvStatus(0x65));
+            }
             self.apply_stored_compute_preempt(vram, compute_preempt_mode);
             self.tsg_gr_ctxs.as_mut_slice()[pos] = TsgGrCtx {
                 active: true,
@@ -11202,6 +11211,17 @@ impl LiveEngine {
                 return Err(NvStatus(0x65));
             }
         }
+        if !self.finish_saved_golden_clone(vram) {
+            let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                active: false,
+                retire_unconfirmed: false,
+                release_requested: false,
+                join_recovery_pending: false,
+                group_id: 0,
+                vram,
+            });
+            return Err(NvStatus(0x65));
+        }
         self.apply_stored_compute_preempt(vram, compute_preempt_mode);
         let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
             active: true,
@@ -11212,6 +11232,46 @@ impl LiveEngine {
             vram,
         });
         Ok((vram, main_sz))
+    }
+
+    /// Gives a copy of a golden image that `gp104_pmu_i2c` saved ([`Self::install_saved_golden`])
+    /// the header of a context that has not run yet, and reads it back. The words are the GP100
+    /// ones (`gr_golden::gp100::CLONED_CONTEXT_HEADER`): GP104 has the same GP10x context-switch
+    /// header (nvgpu `hw_ctxsw_prog_gp10b.h`), and nvgpu's `gr_gk20a_load_golden_ctx_image` resets
+    /// the same words after its copy. A raw copy keeps the golden's save and restore counts, patch
+    /// list, zcull and PM modes and pointers, access-map address and compute preemption word. True,
+    /// with nothing written, for every other golden image.
+    fn finish_saved_golden_clone(&self, vram: u64) -> bool {
+        if self.global_cb_va[0] == 0 {
+            return true;
+        }
+        let header = &nv_rs_core::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        if !SAVED_GOLDEN_HEADER_NOTED.swap(true, Ordering::Relaxed) {
+            for &(offset, value) in header {
+                match self.pramin_read32_checked(vram + offset) {
+                    Some(old) if old == value => {}
+                    old => {
+                        // SAFETY: `pci` is this engine's PCI device pointer (the callee returns
+                        // early on null); the note only prints through dev_info.
+                        unsafe {
+                            nv_rs_bringup_note(self.pci, NOTE_SAVED_GOLDEN_HEADER, offset as u32);
+                            nv_rs_bringup_note(
+                                self.pci,
+                                NOTE_SAVED_GOLDEN_HEADER,
+                                old.unwrap_or(u32::MAX),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        header
+            .iter()
+            .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok())
+            && self.flush_bus_checked().is_ok()
+            && header
+                .iter()
+                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
     }
 
     #[inline(never)]
@@ -27623,6 +27683,83 @@ mod tests {
         );
         mock.with(|p| assert_eq!(p.vram.get(&(reused + 0x84)).copied(), Some(1)));
         eng.clear_and_free();
+    }
+
+    /// A copy of the golden image that `gp104_pmu_i2c` saved gets the header of a context that has
+    /// not run yet (the GP100 words: compute preemption CTA, no save/restore counts, no patch list,
+    /// zcull not switched, no PM or access-map pointers); the golden itself is left as it is. Without
+    /// the handoff the copy stays raw, as before.
+    #[test]
+    fn a_copy_of_a_gp104_saved_golden_gets_the_header_of_a_new_context() {
+        use nv_rs_core::gpu::gr_golden::gp100::CLONED_CONTEXT_HEADER;
+        struct DummyRunlists;
+        impl RunlistOwner for DummyRunlists {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> NvStatus {
+                status::OK
+            }
+        }
+        let runlists = DummyRunlists;
+        // The mock drops a word written as 0.
+        let read = |p: &MockPramin, phys: u64| p.vram.get(&phys).copied().unwrap_or(0);
+        let golden = 0x10_0000u64;
+        // What a FECS golden save leaves in the header (values only for the test).
+        let saved = [(0x10u64, 3u32), (0x14, 0xdead_0000), (0x1c, 0), (0x84, 0), (0xa4, 0x1234), (0xf4, 5), (0xf8, 7)];
+        for handoff_installed in [true, false] {
+            let mock = MockPraminGuard::install();
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.gpu_id = 0x100;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp104);
+            if handoff_installed {
+                let handoff = crate::gp104_pmu_i2c::GoldenGrHandoff {
+                    ctx_phys: golden,
+                    main_ctx_bytes: 0x1000,
+                    bundle_va: 0x0000_00f0_0020_0000,
+                    bundle_phys: 0x1_ff21_0000,
+                    bundle_bytes: 0x3000,
+                    pagepool_va: 0x0000_00f0_0020_3000,
+                    pagepool_phys: 0x1_ff21_3000,
+                    pagepool_bytes: 0x2_0000,
+                    attrib_va: 0x0000_00f0_0022_3000,
+                    attrib_phys: 0x1_ff23_3000,
+                    attrib_bytes: 0x62_8000,
+                };
+                assert!(eng.install_saved_golden(&handoff));
+            } else {
+                eng.gr_ctx_vram = golden;
+                eng.gr_ctx_sizes[0] = ContextBuffer {
+                    size: 0x1000,
+                    alignment: 0x1000,
+                };
+                eng.gr_golden_ready = true;
+            }
+            mock.with(|p| {
+                for (off, v) in saved {
+                    p.vram.insert(golden + off, v);
+                }
+            });
+            let (vram, size) = eng
+                .gr_context_buffer_for_group(7, &runlists, 0)
+                .expect("a context image");
+            assert_eq!(size, 0x1000);
+            assert_ne!(vram, golden);
+            mock.with(|p| {
+                for (off, v) in saved {
+                    assert_eq!(read(p, golden + off), v, "golden +{off:#x}");
+                }
+                if handoff_installed {
+                    for (off, v) in CLONED_CONTEXT_HEADER {
+                        assert_eq!(read(p, vram + off), v, "copy +{off:#x}");
+                    }
+                } else {
+                    for (off, v) in saved {
+                        assert_eq!(read(p, vram + off), v, "raw copy +{off:#x}");
+                    }
+                }
+            });
+            eng.clear_and_free();
+        }
     }
 
     /// A group stored with a mode on a non-GV100 chip (`gp100_cilp`) gets no MAIN+0x84 write at
