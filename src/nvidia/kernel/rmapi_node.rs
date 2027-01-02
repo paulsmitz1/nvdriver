@@ -17386,25 +17386,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
     }
 }
 
-/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` under the RM API node lock, without
-/// the IRQ quiesce of `nv_rs_rmapi_service_interrupts_for_gpu`: the GP100 IRQ thread already
-/// owns the stall service (`gp100_events.rs`) and only needs the engine-side service.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
-    let mut faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
-    let (outcome, runtime_gen) = {
-        // SAFETY: the caller holds `nv_rs_rmapi_lock`, which serializes `LIVE_ENGINES`; the borrow ends here.
-        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-        let outcome = engines.service_interrupts_for_gpu_outcome(gpu_id, &mut faults);
-        (outcome, engines.by_gpu(gpu_id).map_or(0, |engine| engine.runtime_gen))
-    };
-    // SAFETY: no engine is borrowed any more, and the lock is still held.
-    unsafe { crate::rmapi_engine::schedule_pgraph_rc_batch(gpu_id, runtime_gen, &mut faults) };
-    crate::rmapi_engine::poll_for_outcome(gpu_id, outcome);
-}
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
