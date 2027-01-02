@@ -3707,6 +3707,18 @@ fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter)
         .filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw))
 }
 
+/// The inputs of [`poll_and_publish_board_power`] that are not the power sources it reads. One
+/// argument, so that its calls from [`boot_maxwell_pascal_pre_gsp_inner`] pass nothing on the
+/// stack, which the 1 KiB bound of that frame counts.
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct BoardPowerPoll<'a> {
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    signed_gr: Option<&'a crate::gp100_signed_gr::SignedGr>,
+    topology: Option<&'a crate::rmapi_node::PowerTopologyRef>,
+    first: bool,
+}
+
 /// One poll of the board power by the runtime worker, published as live telemetry: through the LS
 /// PMU when its `session` is up, else by the CPU's own I2C. A GM107 without a sensor has the GPU's
 /// own `counter` for it. `first` is the poll at startup. With `signed_gr` the CPU leaves its I2C
@@ -3718,14 +3730,12 @@ fn poll_ba_power(lease: &GpuLease, meter: &mut nv_rs_core::gpu::ba_power::Meter)
 #[inline(never)]
 fn poll_and_publish_board_power(
     lease: &GpuLease,
-    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
-    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
+    poll: &BoardPowerPoll<'_>,
     session: Option<&mut crate::gp104_pmu_i2c::Session>,
     sensor: &mut Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221>,
-    topology: Option<&crate::rmapi_node::PowerTopologyRef>,
     counter: Option<&mut nv_rs_core::gpu::ba_power::Meter>,
-    first: bool,
 ) -> Option<Option<u32>> {
+    let BoardPowerPoll { chip, signed_gr, topology, first } = *poll;
     let pci = lease.pci_token();
     let power = match (*sensor, session) {
         (None, _) if first => {
@@ -4698,13 +4708,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 };
                 let init_power_mw = poll_and_publish_board_power(
                     lease,
-                    profile.id,
-                    signed.as_ref().and_then(|slot| slot.as_ref().running()),
+                    &BoardPowerPoll {
+                        chip: profile.id,
+                        signed_gr: signed.as_ref().and_then(|slot| slot.as_ref().running()),
+                        topology: power_topology.as_ref(),
+                        first: true,
+                    },
                     pmu_i2c.as_mut(),
                     &mut legacy_ina3221,
-                    power_topology.as_ref(),
                     ba_power.as_mut().map(BaPowerMeter::get_mut),
-                    true,
                 )
                 .flatten();
                 #[cfg(not(nv_rs_edu_guest))]
@@ -4820,13 +4832,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             2 => {
                                 if let Some(_power_mw) = poll_and_publish_board_power(
                                     lease,
-                                    profile.id,
-                                    signed.as_ref().and_then(|slot| slot.as_ref().running()),
+                                    &BoardPowerPoll {
+                                        chip: profile.id,
+                                        signed_gr: signed.as_ref().and_then(|slot| slot.as_ref().running()),
+                                        topology: power_topology.as_ref(),
+                                        first: false,
+                                    },
                                     pmu_i2c.as_mut(),
                                     &mut legacy_ina3221,
-                                    power_topology.as_ref(),
                                     ba_power.as_mut().map(BaPowerMeter::get_mut),
-                                    false,
                                 ) {
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
@@ -6460,13 +6474,15 @@ fn gm107_gddr5_has_pending_candidate(
 /// `gp104_mclk_p0=1` on a Tesla P4: reads the memory clock, FBPA training and rank words,
 /// parses the VBIOS Memory Clock Table and notes the P0-switch verdict
 /// (`gp104_mclk_check::preflight`). Writes no register. Returns the snapshot for the
-/// teardown comparison, or `None` when the check is off or could not read the card.
+/// teardown comparison, or `None` when the check is off or could not read the card. The
+/// snapshot is kept on the heap: it lives across [`boot_maxwell_pascal_pre_gsp_inner`],
+/// whose frame must stay within the 1 KiB stack bound.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn gp104_mclk_check_start(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-) -> Option<nv_rs_core::gpu::gp104_mclk_check::Snapshot> {
+) -> Option<crate::ga10x_gsp::Heap<nv_rs_core::gpu::gp104_mclk_check::Snapshot>> {
     use nv_rs_core::gpu::gp104_mclk_check::{self as check, Mode};
     // SAFETY: reads a module parameter; no preconditions.
     match Mode::from_param(unsafe { nv_rs_gp104_mclk_p0() }) {
@@ -6529,7 +6545,11 @@ fn gp104_mclk_check_start(
         nv_rs_bringup_note(pci, NOTE_GP104_MCLK_RANGE, range);
         nv_rs_bringup_note(pci, NOTE_GP104_MCLK_VERDICT, verdict);
     }
-    Some(snap)
+    // SAFETY: all-zero is a valid `Snapshot`: integers only. Without heap room the
+    // teardown comparison is skipped; the start notes above are already written.
+    let mut kept = unsafe { crate::ga10x_gsp::Heap::<check::Snapshot>::zeroed() }?;
+    *kept.get() = snap;
+    Some(kept)
 }
 
 /// Parses the PROM VBIOS Memory Clock Table and runs the preflight. Kept out of line so
@@ -6593,9 +6613,10 @@ fn gp104_mclk_parse_table(
 fn gp104_mclk_check_end(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-    start: &nv_rs_core::gpu::gp104_mclk_check::Snapshot,
+    start: &crate::ga10x_gsp::Heap<nv_rs_core::gpu::gp104_mclk_check::Snapshot>,
 ) {
     use nv_rs_core::gpu::gp104_mclk_check as check;
+    let start = start.as_ref();
     // SAFETY: called from the runtime worker with a valid `GpuLease` and no register lock held.
     let end = match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => check::Snapshot::read(&mut guard),
