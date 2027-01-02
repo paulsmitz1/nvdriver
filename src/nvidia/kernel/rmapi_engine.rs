@@ -10906,13 +10906,18 @@ impl LiveEngine {
                 }
             }
         }
+        // EXPERIMENT (local/p4-exp-cilp, never upstream): compute preemption CILP (2) instead of
+        // the header's CTA, as stock gives CUDA on Pascal, to test whether CTA-level preempts of the
+        // Tesla P4's running groups are what never finish.
         header
             .iter()
             .all(|&(offset, value)| self.pramin_write32_checked(vram + offset, value).is_ok())
+            && self.pramin_write32_checked(vram + 0x84, 2).is_ok()
             && self.flush_bus_checked().is_ok()
-            && header
-                .iter()
-                .all(|&(offset, value)| self.pramin_read32_checked(vram + offset) == Some(value))
+            && header.iter().all(|&(offset, value)| {
+                self.pramin_read32_checked(vram + offset)
+                    == Some(if offset == 0x84 { 2 } else { value })
+            })
     }
 
     #[inline(never)]
@@ -27288,6 +27293,7 @@ mod tests {
                 }
                 if handoff_installed {
                     for (off, v) in CLONED_CONTEXT_HEADER {
+                        let v = if off == 0x84 { 2 } else { v };
                         assert_eq!(read(p, vram + off), v, "copy +{off:#x}");
                     }
                 } else {
