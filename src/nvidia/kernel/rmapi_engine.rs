@@ -50840,7 +50840,6 @@ mod tests {
             (2, 0x0000_4000, 0x0000_1f04)
         );
     }
-}
 
     fn install_hshub_stock_regs(mock: &MockPraminGuard) {
         mock.with(|m| {
