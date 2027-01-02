@@ -1251,6 +1251,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_EN_0`.
+pub const PFIFO_INTR_EN_0: u32 = 0x0000_2140;
 /// Pascal: follows the units in [`PFIFO_INTR_MMU_FAULT_ID`]; a write does not clear it.
 pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
 pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
@@ -1558,6 +1560,11 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// A Pascal MMU fault unit stayed pending because recovery had no room for its record. Its
+    /// enable in [`PFIFO_INTR_EN_0`] is now off, so the unit does not interrupt again while it
+    /// waits. The caller requests the capacity-gated poll, which queues the record and turns the
+    /// enable on again. The other PFIFO sources stay armed.
+    pub pascal_mmu_paused: bool,
 }
 
 impl ServiceOutcome {
@@ -2707,6 +2714,9 @@ impl StormGuardedServicer {
                     defer_mmu = true;
                     unserviced_fifo |= PFIFO_INTR_0_MMU_FAULT;
                     deferred_for_batch = true;
+                    // The unit stays pending and PFIFO is rearmed below: without this the level
+                    // interrupt would come back at once, every pass, until recovery has room.
+                    Self::pause_pascal_mmu_intr(io, outcome)?;
                 }
             }
             if (fifo & 0x0000_0001) != 0
@@ -2787,6 +2797,24 @@ impl StormGuardedServicer {
             }
         }
         Ok((drained, deferred_for_batch))
+    }
+
+    /// Turns the MMU fault enable of [`PFIFO_INTR_EN_0`] off while a Pascal unit waits for
+    /// recovery capacity (see [`ServiceOutcome::pascal_mmu_paused`]). An unreadable enable
+    /// fails the PFIFO service, as an unreadable `PFIFO_INTR_0` does.
+    fn pause_pascal_mmu_intr(
+        io: &mut impl RegisterIo,
+        outcome: &mut ServiceOutcome,
+    ) -> Result<(), NvStatus> {
+        let en = io.read32(PFIFO_INTR_EN_0)?;
+        if is_pri_fault_word(en) {
+            return Err(NvStatus(0x40));
+        }
+        if (en & PFIFO_INTR_0_MMU_FAULT) != 0 {
+            io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT)?;
+        }
+        outcome.pascal_mmu_paused = true;
+        Ok(())
     }
 
     #[inline]
@@ -9999,6 +10027,78 @@ mod tests {
         assert_eq!(gpu.inner.units, 1 << 2);
         assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
         assert!(sink.seen.is_empty());
+    }
+
+    /// With no room for a record the unit stays pending and its enable in `PFIFO_INTR_EN_0` goes
+    /// off, so the level interrupt does not come back on every pass while recovery is full.
+    /// PFIFO stays armed for its other sources and is not quarantined. An enable that does not
+    /// read fails the PFIFO service instead.
+    #[test]
+    fn pascal_mmu_fault_without_room_turns_its_enable_off() {
+        struct WithEnable {
+            inner: PascalFaults,
+            en: u32,
+        }
+        impl RegisterIo for WithEnable {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PFIFO_INTR_EN_0 => Ok(self.en),
+                    PMC_INTR_0 if self.en & PFIFO_INTR_0_MMU_FAULT == 0 => Ok(0),
+                    _ => self.inner.read32(offset),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PFIFO_INTR_EN_0 {
+                    self.en = value;
+                    return Ok(());
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        let mut gpu = WithEnable {
+            inner: PascalFaults {
+                units: 1 << 1,
+                records,
+            },
+            en: 0x7fff_ffff,
+        };
+        let mut sink = PascalFaultSink {
+            room: 0,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert!(out.pascal_mmu_paused);
+        assert_eq!(gpu.en, 0x7fff_ffff & !PFIFO_INTR_0_MMU_FAULT);
+        assert_eq!(
+            (gpu.inner.units, svc.active_mask, svc.stuck_mask),
+            (1 << 1, PMC_BIT_PFIFO, 0)
+        );
+        assert_eq!(out.rearmed_mask, PMC_BIT_PFIFO);
+        assert!(sink.seen.is_empty());
+        // Room again: a later service takes the record. The enable stays off; the poll turns
+        // it on again.
+        sink.room = 1;
+        let mut out = ServiceOutcome::default();
+        svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .unwrap();
+        assert_eq!((gpu.inner.units, sink.seen.len()), (0, 1));
+        assert!(!out.pascal_mmu_paused);
+        // An enable that does not read: a PFIFO source error, the unit stays pending.
+        gpu.inner.units = 1 << 1;
+        gpu.en = u32::MAX;
+        sink.room = 0;
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        assert!(svc
+            .thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+            .is_err());
+        assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
+        assert_eq!(gpu.inner.units, 1 << 1);
     }
 
     /// A units word that does not read takes no record and clears no unit: they all stay
