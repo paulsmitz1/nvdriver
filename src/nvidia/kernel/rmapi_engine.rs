@@ -12953,6 +12953,16 @@ impl LiveEngine {
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
     /// `busDestroyMailbox_GP100`/`GV100`).
     #[inline(never)]
+    /// The first P2P slot in `range` with no peer and no mailbox cleanup debt. A slot whose
+    /// clear failed stays out of allocation until `retry_pending_p2p_mailbox_clears` clears
+    /// it. Both endpoints of a new pair take their slot from here.
+    fn free_p2p_slot(&self, range: core::ops::Range<usize>) -> Option<usize> {
+        range.into_iter().find(|&peer_id| {
+            self.p2p_peers[peer_id].remote_gpu_id == 0
+                && self.p2p_mailbox_cleanup_pending & (1u8 << peer_id) == 0
+        })
+    }
+
     pub fn destroy_p2p_mailbox_slot_checked(&self, peer_id: u8) -> bool {
         if self.pci.is_null() || peer_id >= 8 {
             return false;
@@ -20271,35 +20281,15 @@ impl LiveEnginePool {
                 self.retry_pending_p2p_mailbox_clears(idx_b);
                 let slot_range = |is_gv100: bool| {
                     if use_nvlink {
-                        (0usize, 4usize)
+                        0..4
                     } else if is_gv100 {
-                        (4usize, 8usize)
+                        4..8
                     } else {
-                        (0usize, 8usize)
+                        0..8
                     }
                 };
-                let (lo_a, hi_a) = slot_range(a_gv100);
-                let (lo_b, hi_b) = slot_range(b_gv100);
-                let peer_a = lo_a
-                    + self.engines[idx_a].p2p_peers[lo_a..hi_a]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_a].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_a + i)))
-                                    == 0
-                        })?;
-                let peer_b = lo_b
-                    + self.engines[idx_b].p2p_peers[lo_b..hi_b]
-                        .iter()
-                        .enumerate()
-                        .position(|(i, s)| {
-                            s.remote_gpu_id == 0
-                                && (self.engines[idx_b].p2p_mailbox_cleanup_pending
-                                    & (1u8 << (lo_b + i)))
-                                    == 0
-                        })?;
+                let peer_a = self.engines[idx_a].free_p2p_slot(slot_range(a_gv100))?;
+                let peer_b = self.engines[idx_b].free_p2p_slot(slot_range(b_gv100))?;
                 (peer_a, peer_b, true)
             }
         };
@@ -48048,6 +48038,23 @@ mod tests {
         mock.with(|m| m.read_seq.entry(HSHUB_LTCS).or_default().push_back(0xbad0_0100));
         assert!(!restore_hshub_snapshot(eng, &want));
         set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn free_p2p_slot_skips_taken_slots_and_slots_with_cleanup_debt() {
+        let mut pool = LiveEnginePool::new();
+        let eng = &mut pool.engines[0];
+        assert_eq!(eng.free_p2p_slot(0..4), Some(0));
+        assert_eq!(eng.free_p2p_slot(4..8), Some(4));
+        eng.p2p_peers[4].remote_gpu_id = 7;
+        eng.p2p_mailbox_cleanup_pending = 1 << 5;
+        assert_eq!(eng.free_p2p_slot(4..8), Some(6));
+        assert_eq!(eng.free_p2p_slot(0..8), Some(0));
+        eng.p2p_peers[6].remote_gpu_id = 8;
+        eng.p2p_peers[7].remote_gpu_id = 9;
+        assert_eq!(eng.free_p2p_slot(4..8), None);
+        eng.p2p_mailbox_cleanup_pending = 0;
+        assert_eq!(eng.free_p2p_slot(4..8), Some(5));
     }
 
     #[test]
